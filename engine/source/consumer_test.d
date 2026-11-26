@@ -165,7 +165,8 @@ int main() {
             try runWriterTests();
             catch (Throwable error) {
                 ++failed;
-                stderr.writeln("consumer-write-test failed: ", error.msg);
+                try stderr.writeln("consumer-write-test failed: ", error.msg);
+                catch (Exception) {}
             }
             exitEventLoop();
         });
