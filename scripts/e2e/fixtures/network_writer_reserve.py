@@ -149,7 +149,7 @@ def run(args, case_dir, stack):
           "--nounixsocket", "--setParameter", "diagnosticDataCollectionEnabled=false")
     start("holder", args.holder)
     wait("holder status", lambda: holder("--status"), processes)
-    start("engine", args.engine)
+    engine_process = start("engine", args.predecessor_engine or args.engine)
     start("gateway", args.gateway)
 
     base = f"http://{HOST}:{gateway_port}"
@@ -209,19 +209,42 @@ def run(args, case_dir, stack):
     settings = ("host", "port", "tls", "name", "nick", "realName", "autoJoinChannels", "routing")
     print("PASS: both independent real holder sessions registered and responding to upstream PINGs", flush=True)
 
+    def writer_acknowledged():
+        roster = set(redis("SMEMBERS", WRITERS).splitlines())
+        assert TOKENS <= roster, "historical evidence was removed"
+        assert redis("TTL", WRITERS) == "-1", "writer history acquired TTL"
+        return roster == TOKENS
+
     def preserved():
         rows = networks()
         for ident in (target, sibling):
             assert all(rows[ident][field] == original[ident][field] for field in settings), ident
-        assert set(redis("SMEMBERS", WRITERS).splitlines()) == TOKENS, "writer history changed"
-        assert redis("TTL", WRITERS) == "-1", "writer history acquired TTL"
+        assert writer_acknowledged(), "an unresolved fixture writer is still present"
         assert held(sibling) == sibling_held, "sibling holder identity changed"
         row = registered(sibling_irc)
         assert row and row["id"] == sibling_socket["id"] and len(upstream(sibling_irc)) == sibling_attempts
         assert paused(networks()[sibling], False)
 
-    assert redis("SCARD", WRITERS) == "0"
+    wait("initial provisioning writers to acknowledge", lambda: redis("SCARD", WRITERS) == "0", processes)
     assert redis("SADD", WRITERS, *sorted(TOKENS)) == "256"
+    if args.predecessor_engine:
+        assert holder("--status")["attached"] == 2
+        engine_process.terminate()
+        assert engine_process.wait(timeout=25) == 0, "predecessor must detach through graceful SIGTERM"
+        del processes["engine"]
+        wait("both original sockets detached from predecessor", lambda: holder("--status")["detached"] == 2,
+             processes)
+        assert held(target) == target_held and held(sibling) == sibling_held
+        assert registered(target_irc)["id"] == target_socket["id"]
+        initial_pongs = tuple(registered(s)["pongs"] for s in (target_irc, sibling_irc))
+        start("engine-successor", args.engine)
+        wait("original sockets reattached and both still answering upstream", lambda: holder("--status")["attached"] == 2
+             and all(registered(s) and registered(s)["pongs"] > n
+                     for s, n in zip((target_irc, sibling_irc), initial_pongs)), processes)
+        assert held(target) == target_held and held(sibling) == sibling_held
+        assert registered(target_irc)["id"] == target_socket["id"] and len(upstream(target_irc)) == target_attempts
+        preserved()
+        print("PASS: SIGTERM engine handoff retained both physical socket identities and the full writer ledger", flush=True)
     admin_pause = f"/api/admin/servers/host/{HOST}/disconnect/{target}"
     blocked = request("PUT", f"/api/networks/{target}", {"name": "not-admitted"}, status=503)
     assert blocked["code"] == "network_write_unavailable"
@@ -244,6 +267,7 @@ def run(args, case_dir, stack):
     assert reply.get("networkId") == target and reply.get("engineHealthy") is True, reply
     wait("target disabled and holder/upstream closure", lambda: held(target) is None
          and all(not row["open"] for row in upstream(target_irc)) and paused(networks()[target], True), processes)
+    wait("engine to acknowledge the pause and release only its token", writer_acknowledged, processes)
     preserved()
     before_pongs = registered(sibling_irc)["pongs"]
     for _ in range(6):
@@ -258,19 +282,25 @@ def run(args, case_dir, stack):
     wait("explicit owner reconnect and a new physical registration",
          lambda: paused(networks()[target], False) and registered(target_irc)
          and registered(target_irc)["id"] != target_socket["id"] and held(target) not in (None, target_held), processes)
+    wait("engine to acknowledge the reconnect", writer_acknowledged, processes)
     assert len(upstream(target_irc)) == target_attempts + 1
     preserved()
     request("POST", f"/api/networks/{target}/disconnect", {"reason": "fixture pause"})
     wait("owner pause physically closes its own replacement socket", lambda: held(target) is None
          and all(not row["open"] for row in upstream(target_irc)) and paused(networks()[target], True), processes)
+    wait("engine to acknowledge the owner pause", writer_acknowledged, processes)
     preserved()
     print("PASS: owner reconnect and pause worked with all 256 original writers unchanged", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if not __debug__:
+        parser.error("the fixture requires runtime assertions; remove Python's optimized mode")
     for name in ("gateway", "engine", "holder", "mongod", "redis-server", "redis-cli"):
         parser.add_argument(f"--{name}", type=lambda value: str(Path(value).resolve(strict=True)), required=True)
+    parser.add_argument("--predecessor-engine", type=lambda value: str(Path(value).resolve(strict=True)),
+                        help="start with this engine, then hand off live sockets to --engine at saturation")
     parser.add_argument("--scratch", type=lambda value: Path(value).resolve(strict=True), required=True,
                         help="existing local scratch directory for private fixture logs and data")
     parser.add_argument("--expect-baseline-refusal", action="store_true")
