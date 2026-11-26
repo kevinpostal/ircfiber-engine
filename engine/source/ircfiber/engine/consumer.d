@@ -134,23 +134,27 @@ void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
             && db.scard(NETWORK_WRITERS_KEY) == standardCapacity + 1,
             "Admitted control must hold a new real token above standard capacity");
     };
-    string execute(string action) {
+    string execute(string action, bool explicitRequest = false) {
         // Only admission is under test. No network ID means an admitted
         // lifecycle control does not read Mongo or touch any IRC connection.
-        auto msg = ControlMessage(action, "", "", Json.emptyObject);
+        auto wire = ControlMessage(action, "", "", Json.emptyObject).toJson();
+        if (explicitRequest) wire["connectionLifecycle"] = Json(true);
+        auto msg = ControlMessage.fromJson(wire);
         try executeNetworkControl(ctx, msg);
         catch (NetworkWriteUnavailableException e) { return e.code; }
         return "";
     }
     enum standard = ["addNetwork", "removeNetwork", "updateConfig", "retargetEgress", "migrateNetwork"];
     enum lifecycle = ["disconnectNetwork", "reconnectNetwork"];
+    foreach (action; standard ~ lifecycle)
+        enforce(execute(action) == "network_write_unavailable", action ~ " without an explicit request must remain refused");
     foreach (action; standard)
-        enforce(execute(action) == "network_write_unavailable", action ~ " must remain refused at 256 writers");
+        enforce(execute(action, true) == "network_write_unavailable", action ~ " cannot use the lifecycle marker");
     // A real collector only acquires exclusion with no outstanding writers.
     // Seed the key directly to exercise precedence when both conditions hold.
     db.set(NETWORK_WRITE_EXCLUSION_KEY, operation);
     foreach (action; standard ~ lifecycle)
-        enforce(execute(action) == "network_maintenance", action ~ " must prioritize maintenance over capacity");
+        enforce(execute(action, true) == "network_maintenance", action ~ " must prioritize maintenance over capacity");
     enforce(admissions == 0 && db.scard(NETWORK_WRITERS_KEY) == standardCapacity,
         "Refused controls must not admit a writer");
     db.del(NETWORK_WRITE_EXCLUSION_KEY);
@@ -158,7 +162,7 @@ void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
     string failures;
     foreach (action; lifecycle) {
         const before = admissions;
-        const code = execute(action);
+        const code = execute(action, true);
         if (code.length) failures ~= action ~ " refused: " ~ code ~ "\n";
         else enforce(admissions == before + 1 && db.scard(NETWORK_WRITERS_KEY) == standardCapacity
                 && !db.sisMember(NETWORK_WRITERS_KEY, tokens[$ - 1]),
@@ -553,7 +557,7 @@ private void executeNetworkControl(ref EngineContext ctx, ControlMessage msg) {
     }
     try runNetworkWrite!void(ctx.redis, (ref NetworkWriter writer) {
         handleAdmittedControlMessage(ctx, msg, writer);
-    }, msg.action == "disconnectNetwork" || msg.action == "reconnectNetwork"
+    }, msg.connectionLifecycle && (msg.action == "disconnectNetwork" || msg.action == "reconnectNetwork")
         ? NetworkWriteAdmission.connectionLifecycle : NetworkWriteAdmission.standard);
     catch (NetworkWriteUnavailableException e) {
         logJsonMap("warn", "consumer", "Network control refused",
