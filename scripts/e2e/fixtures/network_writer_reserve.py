@@ -4,6 +4,8 @@
 Run with already built gateway, engine and holder binaries, and a mongod binary.
 All services, sockets, credentials and writer records belong to this invocation.
 The upstream mock reports observations from accepted sockets, not app snapshots.
+Use --capacity 512 16 for the provisioning and explicit reserve boundary checks.
+Without it, run the original Support #20 pause/resume scenario at 256 writers.
 """
 
 import argparse
@@ -27,7 +29,7 @@ from routed_fixture import IRC, TCP, lock, serve, state
 
 WRITERS = "irc:holder:maintenance:writers"
 EXCLUSION = "irc:holder:maintenance:write-exclusion"
-TOKENS = {f"fixture-historical-writer-{number:03d}" for number in range(256)}
+HISTORICAL_COUNT = 256
 HOST = "127.0.0.1"
 
 
@@ -87,8 +89,10 @@ def run(args, case_dir, stack):
     (case_dir / "archive").mkdir(mode=0o700)
     ipc_path = case_dir / "holder.sock"
     assert len(os.fsencode(ipc_path)) < 100, "use a shorter scratch directory for the Unix socket"
-    target_irc, sibling_irc = [stack.enter_context(TCP((HOST, 0), IRC)) for _ in range(2)]
-    for server in (target_irc, sibling_irc):
+    servers = [stack.enter_context(TCP((HOST, 0), IRC)) for _ in range(3 if args.capacity else 2)]
+    target_irc, sibling_irc = servers[:2]
+    default_irc = servers[-1]
+    for server in servers:
         assert server.server_address[1] != 16669, "reserved TLS port in mock upstream"
         serve(server)
         stack.callback(server.shutdown)
@@ -113,9 +117,9 @@ def run(args, case_dir, stack):
         "IRCFIBER_ARCHIVE_DIR": str(case_dir / "archive"),
         "IRCFIBER_REDIS_URL": f"redis://{HOST}:{redis_port}/0",
         "IRCFIBER_MONGO_URL": f"mongodb://{HOST}:{mongo_port}/ircfiber_writer_reserve_fixture",
-        "IRCFIBER_DIAL_PRIVATE_HOSTS": HOST,
+        "IRCFIBER_DIAL_PRIVATE_HOSTS": f"{HOST},localhost" if args.capacity else HOST,
         "IRCFIBER_DEFAULT_NETWORK_HOST": "localhost",
-        "IRCFIBER_DEFAULT_NETWORK_PORT": str(sibling_irc.server_address[1]),
+        "IRCFIBER_DEFAULT_NETWORK_PORT": str(default_irc.server_address[1]),
         "IRCFIBER_DEFAULT_NETWORK_TLS": "disabled",
         "IRCFIBER_ADMIN_PASSWORD": password,
     }
@@ -176,7 +180,8 @@ def run(args, case_dir, stack):
 
     wait("gateway over loopback", lambda: request("GET", "/admin/login", status=None) == 200, processes)
     request("POST", "/admin/login", {"username": "admin", "password": password}, status=(302, 303), form=True)
-    assert request("GET", "/api/admin/me")["isAdmin"]
+    admin = request("GET", "/api/admin/me")
+    assert admin["isAdmin"]
     wait("engine Redis heartbeat with routing capability", lambda: redis(
         "HGET", "irc:server:writer-reserve-fixture", "routingPolicyVersion") == "1", processes)
 
@@ -187,8 +192,15 @@ def run(args, case_dir, stack):
             "routing": {"order": ["direct"], "preferredExit": ""},
         }, status=(200, 201, 202))["id"]
 
-    def networks():
-        return {row["id"]: row for row in request("GET", "/api/networks")}
+    def networks(*, fresh=False):
+        if fresh:
+            # Evict only this loopback invocation's owner-list cache so the
+            # gateway reads the actual Mongo rows for persistence checks.
+            redis("DEL", f"irc:user-networks:{admin['id']}")
+        rows = request("GET", "/api/networks")
+        by_id = {row["id"]: row for row in rows}
+        assert len(by_id) == len(rows), "duplicate network ID in owner list"
+        return by_id
 
     def held(ident):
         return next(((row["id"], row["connectedAtMs"]) for row in holder("--list")["connections"]
@@ -209,11 +221,18 @@ def run(args, case_dir, stack):
     settings = ("host", "port", "tls", "name", "nick", "realName", "autoJoinChannels", "routing")
     print("PASS: both independent real holder sessions registered and responding to upstream PINGs", flush=True)
 
+    retained = set()
+
+    def seed_writers(count):
+        additional = {f"fixture-historical-writer-{number:03d}" for number in range(count)} - retained
+        assert redis("SADD", WRITERS, *sorted(additional)) == str(len(additional))
+        retained.update(additional)
+
     def writer_acknowledged():
         roster = set(redis("SMEMBERS", WRITERS).splitlines())
-        assert TOKENS <= roster, "historical evidence was removed"
+        assert retained <= roster, "historical evidence was removed"
         assert redis("TTL", WRITERS) == "-1", "writer history acquired TTL"
-        return roster == TOKENS
+        return roster == retained
 
     def preserved():
         rows = networks()
@@ -226,7 +245,7 @@ def run(args, case_dir, stack):
         assert paused(networks()[sibling], False)
 
     wait("initial provisioning writers to acknowledge", lambda: redis("SCARD", WRITERS) == "0", processes)
-    assert redis("SADD", WRITERS, *sorted(TOKENS)) == "256"
+    seed_writers(HISTORICAL_COUNT)
     if args.predecessor_engine:
         assert holder("--status")["attached"] == 2
         engine_process.terminate()
@@ -246,13 +265,62 @@ def run(args, case_dir, stack):
         preserved()
         print("PASS: SIGTERM engine handoff retained both physical socket identities and the full writer ledger", flush=True)
     admin_pause = f"/api/admin/servers/host/{HOST}/disconnect/{target}"
+    if args.capacity:
+        path = "/api/networks/default-fiber"
+        assert writer_acknowledged() and not upstream(default_irc)
+        assert redis("SET", "irc:config:fiberEnabled", "1") == "OK"
+        assert redis("EXISTS", EXCLUSION) == "0"
+        assert set(networks(fresh=True)) == {target, sibling}
+        reply = request("POST", path)
+        default_id = reply["id"]
+        assert default_id not in original and reply["host"] == "localhost", reply
+        wait("new default network registered and returning PONG on a held socket",
+             lambda: held(default_id) and registered(default_irc)
+             and networks()[default_id]["connected"], processes)
+        default_held, default_socket = held(default_id), registered(default_irc)
+        assert default_socket["nick"] == reply["nick"]
+        assert holder("--status")["attached"] == 3
+        new_row = networks(fresh=True)[default_id]
+
+        def preserved_default():
+            rows = networks(fresh=True)
+            assert set(rows) == {target, sibling, default_id}, "network rows changed unexpectedly"
+            assert all(rows[default_id][field] == new_row[field] for field in settings)
+            assert held(default_id) == default_held, "default holder socket changed"
+            row = registered(default_irc)
+            assert row and row["id"] == default_socket["id"] and len(upstream(default_irc)) == 1
+            assert paused(rows[default_id], False)
+
+        def preserved_target():
+            assert held(target) == target_held and paused(networks()[target], False)
+            row = registered(target_irc)
+            assert row and row["id"] == target_socket["id"] and len(upstream(target_irc)) == target_attempts
+
+        wait("default provisioning writers acknowledged", writer_acknowledged, processes)
+        assert request("POST", path)["id"] == default_id
+        wait("idempotent retry writers acknowledged", writer_acknowledged, processes)
+        preserved()
+        preserved_target()
+        preserved_default()
+        print("PASS: authenticated default POST at 256 writers registered a third holder socket with PONG; retry reused it", flush=True)
+
+        seed_writers(args.capacity[0])
+        assert request("POST", path, status=503)["code"] == "network_write_unavailable"
+        preserved_target()
+        preserved_default()
+
     blocked = request("PUT", f"/api/networks/{target}", {"name": "not-admitted"}, status=503)
     assert blocked["code"] == "network_write_unavailable"
     assert redis("SET", EXCLUSION, "fixture-only-maintenance", "NX") == "OK"
     fenced = request("POST", admin_pause, {}, status=503)
     assert fenced["code"] == "network_maintenance" and held(target) == target_held
+    if args.capacity:
+        assert request("POST", path, status=503)["code"] == "network_maintenance"
     assert redis("DEL", EXCLUSION) == "1"
     preserved()
+    if args.capacity:
+        preserved_target()
+        preserved_default()
     print("PASS: full standard ledger blocks settings writes and active maintenance blocks disconnect", flush=True)
 
     if args.expect_baseline_refusal:
@@ -290,7 +358,25 @@ def run(args, case_dir, stack):
          and all(not row["open"] for row in upstream(target_irc)) and paused(networks()[target], True), processes)
     wait("engine to acknowledge the owner pause", writer_acknowledged, processes)
     preserved()
-    print("PASS: owner reconnect and pause worked with all 256 original writers unchanged", flush=True)
+    print(f"PASS: owner reconnect and pause worked with all {len(retained)} seeded writers unchanged", flush=True)
+
+    if args.capacity:
+        preserved_default()
+        assert registered(default_irc)["pongs"] > default_socket["pongs"]
+        seed_writers(sum(args.capacity))
+        unaffected = (sibling_irc, default_irc)
+        before_pongs = [registered(server)["pongs"] for server in unaffected]
+        refused = request("POST", f"/api/networks/{target}/reconnect", {}, status=503)
+        assert refused["code"] == "network_write_unavailable"
+        wait("unaffected sockets continue to answer after reserve refusal", lambda: all(
+            (row := registered(server)) and row["pongs"] > before
+            for server, before in zip(unaffected, before_pongs)), processes)
+        assert held(target) is None and len(upstream(target_irc)) == target_attempts + 1
+        assert paused(networks()[target], True)
+        preserved()
+        preserved_default()
+        print(f"PASS: explicit lifecycle used reserve at {args.capacity[0]}, but refused at {sum(args.capacity)}; "
+              "all seeded records and unaffected sockets survived", flush=True)
 
 
 def main():
@@ -303,8 +389,13 @@ def main():
                         help="start with this engine, then hand off live sockets to --engine at saturation")
     parser.add_argument("--scratch", type=lambda value: Path(value).resolve(strict=True), required=True,
                         help="existing local scratch directory for private fixture logs and data")
-    parser.add_argument("--expect-baseline-refusal", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--expect-baseline-refusal", action="store_true")
+    mode.add_argument("--capacity", type=int, nargs=2, metavar=("STANDARD", "RESERVE"),
+                      help="verify default-network provisioning at 256, then the supplied capacity boundaries (512 16)")
     args = parser.parse_args()
+    if args.capacity and (args.capacity[0] <= HISTORICAL_COUNT or args.capacity[1] < 1):
+        parser.error("--capacity requires a standard limit above 256 and a positive reserve")
     case_dir = Path(tempfile.mkdtemp(prefix="writers-", dir=args.scratch))
     print(f"Private fixture logs: {case_dir}", flush=True)
     with contextlib.ExitStack() as stack:

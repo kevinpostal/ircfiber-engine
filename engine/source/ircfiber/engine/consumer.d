@@ -100,13 +100,13 @@ version (RoutingPolicyTest)
 void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
     import std.exception : enforce;
     import std.uuid : randomUUID;
-    import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
+    import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY, NETWORK_WRITER_LIMIT,
         networkMutationAdmittedForTest;
 
     auto db = redis.getDb();
     enforce(!db.exists(NETWORK_WRITE_EXCLUSION_KEY) && db.scard(NETWORK_WRITERS_KEY) == 0,
         "Control admission proof requires dedicated quiescent Redis");
-    enum standardCapacity = 256;
+    enum standardCapacity = NETWORK_WRITER_LIMIT;
     const operation = randomUUID().toString();
     string[] tokens;
     scope(exit) {
@@ -121,7 +121,7 @@ void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
             retainNetworkWriteUncertainty(writer);
         });
     enforce(tokens.length == standardCapacity && db.scard(NETWORK_WRITERS_KEY) == standardCapacity,
-        "Expected 256 real outstanding standard writer tokens");
+        "Expected a full ledger of real outstanding standard writer tokens");
 
     EngineContext ctx;
     ctx.redis = redis;
