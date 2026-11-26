@@ -21,7 +21,7 @@ import core.time : seconds, Duration, msecs;
 import ircfiber.observability : recordHistogram;
 import ircfiber.irc.routing_policy : routingPreferencesFromJson, RoutingValidationException;
 import ircfiber.engine.state : writeStateSnapshotForNetwork;
-import ircfiber.network_write_gate : NetworkWriter, runNetworkWrite,
+import ircfiber.network_write_gate : NetworkWriteAdmission, NetworkWriter, runNetworkWrite,
     NetworkWriteUnavailableException, retainNetworkWriteUncertainty;
 import ircfiber.db.network : NetworkRepository;
 
@@ -94,6 +94,77 @@ unittest {
     assert(isReconnectInFlight(id, "saved-config"));
     finishReconnect(id, pending);
     assert(!isReconnectInFlight(id, "saved-config"));
+}
+
+version (RoutingPolicyTest)
+void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
+    import std.exception : enforce;
+    import std.uuid : randomUUID;
+    import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
+        networkMutationAdmittedForTest;
+
+    auto db = redis.getDb();
+    enforce(!db.exists(NETWORK_WRITE_EXCLUSION_KEY) && db.scard(NETWORK_WRITERS_KEY) == 0,
+        "Control admission proof requires dedicated quiescent Redis");
+    enum standardCapacity = 256;
+    const operation = randomUUID().toString();
+    string[] tokens;
+    scope(exit) {
+        networkMutationAdmittedForTest = null;
+        db.eval!long("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
+            [NETWORK_WRITE_EXCLUSION_KEY], operation);
+        foreach (token; tokens) db.srem(NETWORK_WRITERS_KEY, token);
+    }
+    networkMutationAdmittedForTest = (string token) { tokens ~= token; };
+    foreach (i; 0 .. standardCapacity)
+        runNetworkWrite!void(redis, (ref NetworkWriter writer) {
+            retainNetworkWriteUncertainty(writer);
+        });
+    enforce(tokens.length == standardCapacity && db.scard(NETWORK_WRITERS_KEY) == standardCapacity,
+        "Expected 256 real outstanding standard writer tokens");
+
+    EngineContext ctx;
+    ctx.redis = redis;
+    ctx.localServer.serverId = "consumer-admission-test";
+    size_t admissions;
+    networkMutationAdmittedForTest = (string token) {
+        tokens ~= token;
+        ++admissions;
+        enforce(db.sisMember(NETWORK_WRITERS_KEY, token)
+            && db.scard(NETWORK_WRITERS_KEY) == standardCapacity + 1,
+            "Admitted control must hold a new real token above standard capacity");
+    };
+    string execute(string action) {
+        // Only admission is under test. No network ID means an admitted
+        // lifecycle control does not read Mongo or touch any IRC connection.
+        auto msg = ControlMessage(action, "", "", Json.emptyObject);
+        try executeNetworkControl(ctx, msg);
+        catch (NetworkWriteUnavailableException e) { return e.code; }
+        return "";
+    }
+    enum standard = ["addNetwork", "removeNetwork", "updateConfig", "retargetEgress", "migrateNetwork"];
+    enum lifecycle = ["disconnectNetwork", "reconnectNetwork"];
+    foreach (action; standard)
+        enforce(execute(action) == "network_write_unavailable", action ~ " must remain refused at 256 writers");
+    // A real collector only acquires exclusion with no outstanding writers.
+    // Seed the key directly to exercise precedence when both conditions hold.
+    db.set(NETWORK_WRITE_EXCLUSION_KEY, operation);
+    foreach (action; standard ~ lifecycle)
+        enforce(execute(action) == "network_maintenance", action ~ " must prioritize maintenance over capacity");
+    enforce(admissions == 0 && db.scard(NETWORK_WRITERS_KEY) == standardCapacity,
+        "Refused controls must not admit a writer");
+    db.del(NETWORK_WRITE_EXCLUSION_KEY);
+
+    string failures;
+    foreach (action; lifecycle) {
+        const before = admissions;
+        const code = execute(action);
+        if (code.length) failures ~= action ~ " refused: " ~ code ~ "\n";
+        else enforce(admissions == before + 1 && db.scard(NETWORK_WRITERS_KEY) == standardCapacity
+                && !db.sisMember(NETWORK_WRITERS_KEY, tokens[$ - 1]),
+            action ~ " must admit and release exactly one additional writer");
+    }
+    enforce(!failures.length, failures);
 }
 
 version (RoutingPolicyTest)
@@ -482,7 +553,8 @@ private void executeNetworkControl(ref EngineContext ctx, ControlMessage msg) {
     }
     try runNetworkWrite!void(ctx.redis, (ref NetworkWriter writer) {
         handleAdmittedControlMessage(ctx, msg, writer);
-    });
+    }, msg.action == "disconnectNetwork" || msg.action == "reconnectNetwork"
+        ? NetworkWriteAdmission.connectionLifecycle : NetworkWriteAdmission.standard);
     catch (NetworkWriteUnavailableException e) {
         logJsonMap("warn", "consumer", "Network control refused",
             ["networkId": msg.networkId, "action": msg.action,

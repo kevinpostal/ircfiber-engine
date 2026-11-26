@@ -9,6 +9,8 @@
 /// `consumer-write-test` also executes the real Redis/Mongo, held-reader journal
 /// replay and tailscaled-provider writer regressions. It requires explicit
 /// isolated fixture admission and never skips a missing dependency.
+/// Pass `--control-admission-only` to run the lifecycle reserve regression
+/// with just an explicitly admitted, empty loopback Redis fixture.
 ///
 /// Run with: `make consumer-test`.
 module consumer_test;
@@ -100,6 +102,23 @@ void runStaleTTLTests() {
 }
 
 version (RoutingPolicyTest) {
+    private void runControlAdmissionTest() {
+        import std.exception : enforce;
+        import std.process : environment;
+        import ircfiber.testing.isolated_db : isolatedTestRedis;
+        import ircfiber.engine.consumer : runConsumerControlAdmissionRegressionChecks;
+        enforce(environment.get("IRCFIBER_CONSUMER_TEST_ISOLATED", "") == "1",
+            "Consumer control admission test requires explicit isolated-fixture admission");
+        auto redis = isolatedTestRedis("consumer control admission test");
+        scope(exit) if (redis !is null) redis.close();
+        enforce(redis !is null && redis.getDb().request!long("DBSIZE") == 0,
+            "Consumer control admission test requires an explicitly configured empty isolated Redis");
+        runConsumerControlAdmissionRegressionChecks(redis);
+        enforce(redis.getDb().request!long("DBSIZE") == 0,
+            "Consumer control admission fixture leaked Redis keys");
+        writeln("consumer-write-test: lifecycle reserve, standard refusal and maintenance priority PASS");
+    }
+
     private void runWriterTests() {
         import std.exception : enforce;
         import std.process : environment;
@@ -155,14 +174,22 @@ version (RoutingPolicyTest) {
     }
 }
 
-int main() {
+int main(string[] args) {
     stderr.writeln("ircfiber.engine.consumer reconnect-dedup smoke tests");
     runDedupTests();
     runStaleTTLTests();
     version (RoutingPolicyTest) {
         import vibe.core.core : runTask, runEventLoop, exitEventLoop;
+        const admissionOnly = args.length == 2 && args[1] == "--control-admission-only";
+        if (args.length != 1 && !admissionOnly) {
+            stderr.writeln("Usage: consumer-write-test [--control-admission-only]");
+            return 2;
+        }
         runTask(() nothrow {
-            try runWriterTests();
+            try {
+                runControlAdmissionTest();
+                if (!admissionOnly) runWriterTests();
+            }
             catch (Throwable error) {
                 ++failed;
                 try stderr.writeln("consumer-write-test failed: ", error.msg);
