@@ -29,6 +29,7 @@ from routed_fixture import IRC, TCP, lock, serve, state
 
 WRITERS = "irc:holder:maintenance:writers"
 EXCLUSION = "irc:holder:maintenance:write-exclusion"
+ASSIGNMENTS = "irc:assignments"
 HISTORICAL_COUNT = 256
 HOST = "127.0.0.1"
 
@@ -227,6 +228,7 @@ def run(args, case_dir, stack):
         additional = {f"fixture-historical-writer-{number:03d}" for number in range(count)} - retained
         assert redis("SADD", WRITERS, *sorted(additional)) == str(len(additional))
         retained.update(additional)
+        return additional
 
     def writer_acknowledged():
         roster = set(redis("SMEMBERS", WRITERS).splitlines())
@@ -271,6 +273,23 @@ def run(args, case_dir, stack):
         assert redis("SET", "irc:config:fiberEnabled", "1") == "OK"
         assert redis("EXISTS", EXCLUSION) == "0"
         assert set(networks(fresh=True)) == {target, sibling}
+
+        extra = seed_writers(args.capacity[0])
+        assignment_rows = redis("HGETALL", ASSIGNMENTS).splitlines()
+        assignments = dict(zip(assignment_rows[::2], assignment_rows[1::2], strict=True))
+        assert set(assignments) == {target, sibling}
+        assert request("POST", path, status=503)["code"] == "network_write_unavailable"
+        assert set(networks(fresh=True)) == {target, sibling} and not upstream(default_irc)
+        assert held(target) == target_held and held(sibling) == sibling_held
+        after = redis("HGETALL", ASSIGNMENTS).splitlines()
+        assert dict(zip(after[::2], after[1::2], strict=True)) == assignments
+        assert writer_acknowledged()
+        # Only undo this fixture's extra pressure, not the 256 incident records.
+        assert redis("SREM", WRITERS, *sorted(extra)) == str(len(extra))
+        retained.difference_update(extra)
+        assert len(retained) == HISTORICAL_COUNT and writer_acknowledged()
+        print(f"PASS: a fresh default POST at {args.capacity[0]} was refused before creating a row or IRC socket", flush=True)
+
         reply = request("POST", path)
         default_id = reply["id"]
         assert default_id not in original and reply["host"] == "localhost", reply
