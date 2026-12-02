@@ -5878,8 +5878,8 @@ final class PersistentIRCClient {
         string              ownHostmask;
         /// Unix ms of the last paced write, for the relax-after-quiet rule.
         long                lastPacedWriteMs;
-        /// Unix ms of the last genuine flood complaint, for the decay rule.
-        long                lastFloodComplaintMs;
+        /// Start of the next one-minute quiet window for pacing decay.
+        long                floodQuietSinceMs;
         /// True once 903 RPL_SASLSUCCESS arrived on this connection: we are
         /// identified to services, so the server's looser `known-users`
         /// flood limits apply.
@@ -13177,24 +13177,16 @@ private void processEvents() {
                          "from": event.nick,
                          "to": to,
                          "event": "notice"]);
-                    // Server-sourced flood warnings ("Message to #chan
-                    // throttled due to flooding", "You must wait…") are the
-                    // only notice we act on; a user saying "flood" is not a
-                    // signal, so this requires a server prefix. The parser
-                    // has no "no prefix" case for a bare hostname — with no
-                    // `!user@host` to split off, `event.nick` ends up
-                    // holding the whole prefix (e.g. a real server sent
-                    // `:openwater.supernets.org NOTICE Zodiac :slow down
-                    // nerd`, and `event.nick` reads
-                    // "openwater.supernets.org") — so `nick.length == 0`
-                    // alone misses every real-world server notice and the
-                    // pacer never arms.
-                    if (isServerPrefix(event) && isFloodNotice(event.text))
-                        onFloodComplaint("notice", event.text);
-                    // Reply to our `MODE <chan> f` probe. This is the only
-                    // way to read the numbers behind `+F <profile>`, whose
-                    // limits are otherwise server-side config.
-                    if (isServerPrefix(event)) applyEffectiveFloodNotice(event.text);
+                    if (isServerPrefix(event)) {
+                        // Channel-wide alerts (including UnrealIRCd's %#chan)
+                        // do not say this client sent too fast. Require direct
+                        // feedback, not just text containing a flood keyword.
+                        if (to.length && sameNick(to, sessionNick) && isFloodNotice(event.text))
+                            onFloodComplaint("notice", event.text);
+                        // MODE <chan> f replies are settings, not complaints.
+                        // Still learn the effective limit behind +F <profile>.
+                        applyEffectiveFloodNotice(event.text);
+                    }
                 }
                 break;
 
@@ -15396,17 +15388,18 @@ private void processEvents() {
                 && !(state == ConnectionState.connecting && observed001AtMs > 0)) return;
         const passAt = unixMsNow();
         expireOptionalReads(passAt);
+        // Decay is driven by elapsed time since feedback, even when there
+        // are no pending commands. Catch up after a late tick; the pacer
+        // has at most four tightening steps to undo.
+        enum long FLOOD_RELAX_INTERVAL_MS = 60_000;
+        while (pacer.penaltySteps() > 0 && floodQuietSinceMs > 0
+                && passAt - floodQuietSinceMs >= FLOOD_RELAX_INTERVAL_MS) {
+            pacer.relax();
+            floodQuietSinceMs += FLOOD_RELAX_INTERVAL_MS;
+        }
         if (!pacedQueue.length) {
             finishPacing(passAt);
             return;
-        }
-        // Walk the tightening back once a minute has passed since the last
-        // COMPLAINT, not since the last write. Keying it on write activity
-        // meant a busy connection could never relax: one 707 pinned it at
-        // the penalty cap until reconnect.
-        if (lastFloodComplaintMs > 0 && passAt - lastFloodComplaintMs > 60_000) {
-            pacer.relax();
-            lastFloodComplaintMs = passAt;   // one step per minute of quiet
         }
         const startedWith = pacedQueue.length;
 
@@ -15589,16 +15582,20 @@ private void processEvents() {
         emitLog("flood_pacing_done", "Outbound pacing is complete; no queued commands remain.");
     }
 
-    /// Server NOTICE texts that mean "you are sending too fast". Deliberately
-    /// narrow: only phrases ircds emit for rate limiting, never a user's
-    /// chatter (the caller also requires a server prefix).
+    /// Explicit send-rate feedback, not informational notices about flood
+    /// settings or a channel-wide alert. Also used for SuperNets' 405, which
+    /// reuses the too-many-channels numeric for a formatted slow-down error.
     private static bool isFloodNotice(string text) {
-        auto t = text.toLower();
-        return t.canFind("flood")
-            || t.canFind("throttl")
-            || t.canFind("too fast")
-            || t.canFind("slow down")
-            || t.canFind("rate limit");
+        auto t = stripMircFormatting(text).strip().toLower();
+        if (t.startsWith("***")) t = t[3 .. $].stripLeft();
+        return t.startsWith("slow down")
+            || t.startsWith("you are flooding")
+            || t.startsWith("flood limit exceeded")
+            || t.startsWith("rate limit exceeded")
+            || ((t.startsWith("you are ") || t.startsWith("you're ")) && t.canFind(" too fast"))
+            || (t.startsWith("you have exceeded ") && (t.canFind("flood limit") || t.canFind("rate limit")))
+            || (t.startsWith("you must wait ") && (t.canFind(" before sending ") || t.canFind(" before you can send ")))
+            || (t.startsWith("message to ") && t.canFind(" throttled due to flooding"));
     }
 
     /// True when `event.prefix` names a server rather than a user: empty
@@ -15725,7 +15722,7 @@ private void processEvents() {
     /// Excess Flood). Backs the pacer off and records why.
     private void onFloodComplaint(string signal, string detail) {
         const nowMs = unixMsNow();
-        lastFloodComplaintMs = nowMs;
+        floodQuietSinceMs = nowMs;
         pacer.tighten(nowMs);
         reportPacing(nowMs, pacedQueue.length);
         logJsonMap("warn", "connection",
@@ -18506,6 +18503,87 @@ Ircv3Check[] slowdownWireChecks(out string[] wire) {
         if (sent.canFind("#lane")) laneWire ~= sent;
     check("queued typed lines reach the wire ahead of automatic reads, in the same order",
         laneWire == ["PRIVMSG #lane :typed one", "PRIVMSG #lane :typed two", "NAMES #lane", "NAMES #lane2"]);
+
+    string[] takePacingPhases() {
+        string[] phases;
+        IRCRawEvent ev;
+        while (events.bufferFill && events.tryConsumeOne(ev, 0.msecs)) {
+            const phase = ev.getTag("phase");
+            if (phase == "flood_pacing" || phase == "flood_pacing_done") phases ~= phase;
+        }
+        return phases;
+    }
+    void resetFixturePacing() {
+        client.pacer = FakeLagPacer.init;
+        client.floodQuietSinceMs = 0;
+        client.processOutboundQueue();
+        pump();
+        takePacingPhases();
+    }
+
+    resetFixturePacing();
+    reply(":irc.example.net NOTICE %#room :*** Channel msg/noticeflood detected (limit is 30 per 15 seconds), setting mode +M. See channel flood protection.");
+    enum afterChannelAlert = "PRIVMSG #room :after a channel alert";
+    client.sendRaw(afterChannelAlert, true);
+    pump();
+    const alertPhases = takePacingPhases();
+    check("a channel-op flood alert neither queues chat nor emits pacing status",
+        occurrences(afterChannelAlert) == 1 && !client.pacer.isArmed() && !alertPhases.length);
+
+    resetFixturePacing();
+    client.channelState["#flood-mode"] = "";
+    reply(":irc.example.net NOTICE me :Channel '#flood-mode' has effective flood setting '[5t]:15' (custom settings via +f)");
+    check("the effective channel flood setting is still learned",
+        client.chanFloodLimit.get("#flood-mode", ChannelLineLimit.init) == ChannelLineLimit(5, 15));
+    enum afterSettingsReply = "PRIVMSG #flood-mode :after a flood settings reply";
+    client.sendRaw(afterSettingsReply, true);
+    pump();
+    const settingsPhases = takePacingPhases();
+    check("a direct flood settings reply neither queues chat nor emits pacing status",
+        occurrences(afterSettingsReply) == 1 && !client.pacer.isArmed() && !settingsPhases.length);
+
+    resetFixturePacing();
+    reply(":bob!u@example.net NOTICE me :slow down nerd");
+    reply(":irc.example.net NOTICE SomeoneElse :slow down nerd");
+    const otherPhases = takePacingPhases();
+    check("slow-down text from a user or addressed to another nick does not arm pacing",
+        !client.pacer.isArmed() && !otherPhases.length);
+
+    resetFixturePacing();
+    reply(":irc.example.net NOTICE ME :\x1F\x0304slow down nerd\x0F");
+    reply(":irc.example.net NOTICE me :*** Message to #room throttled due to flooding");
+    reply(":irc.example.net NOTICE me :slow down nerd");
+    check("direct server slow-down notices still arm and tighten pacing",
+        client.pacer.isArmed() && client.pacer.penaltySteps() == 3);
+    enum duringCooldown = "PRIVMSG #room :during a real cooldown";
+    client.sendRaw(duringCooldown, true);
+    pump();
+    check("a real cooldown retains the typed line before it reaches the IRC server",
+        occurrences(duringCooldown) == 0 && client.pacedQueue.length == 1);
+    client.pacer.resetAccrual();
+    client.processOutboundQueue();
+    pump();
+    check("the retained line reaches the IRC server exactly once after cooldown",
+        occurrences(duringCooldown) == 1 && !client.pacedQueue.length);
+
+    // Backdate the complaint's decay clock and advance the real outbound
+    // loop with no pending lines, without sleeping for minutes.
+    client.floodQuietSinceMs -= 61_000;
+    client.processOutboundQueue();
+    check("one minute of quiet removes one pacing step with an empty queue",
+        client.pacer.penaltySteps() == 2 && !client.pacedQueue.length);
+    client.floodQuietSinceMs -= 120_000;
+    client.processOutboundQueue();
+    check("missed quiet ticks decay all elapsed steps without requiring new chat",
+        !client.pacer.isArmed() && !client.pacedQueue.length);
+    takePacingPhases();
+    enum afterQuiet = "PRIVMSG #room :after a quiet connection";
+    client.sendRaw(afterQuiet, true);
+    pump();
+    const quietPhases = takePacingPhases();
+    check("the first chat after quiet goes to the wire without stale pacing status",
+        occurrences(afterQuiet) == 1 && !quietPhases.length);
+
     foreach (line; received)
         wire ~= line.startsWith("PRIVMSG NickServ :IDENTIFY ")
             ? "PRIVMSG NickServ :IDENTIFY [fixture-redacted]" : line;
