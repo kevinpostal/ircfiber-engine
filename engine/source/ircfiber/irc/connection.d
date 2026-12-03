@@ -49,7 +49,8 @@ import ircfiber.irc.reconnect : ExponentialBackoff;
 import ircfiber.irc.sasl : buildSaslPlainPayload, ScramSha256Client;
 import ircfiber.irc.ban_classify : isBanError, isThrottleError;
 import ircfiber.storage.buffer : sanitizeUtf8;
-import ircfiber.engine.session_snapshot : SessionSnapshot, ServerFeaturesSnapshot, SESSION_SNAPSHOT_SCHEMA, toJSON;
+import ircfiber.engine.session_snapshot : SessionSnapshot, ServerFeaturesSnapshot,
+    SESSION_SNAPSHOT_SCHEMA, MAX_JOIN_CAPACITY_DENIALS, toJSON;
 import ircfiber.irc.history_recovery : HistoryRecoveryMixin;
 public import ircfiber.irc.history_recovery : HistoryRequestResult;
 import ircfiber.irc.bnc_connection : BncConnectionMixin;
@@ -5275,6 +5276,10 @@ final class PersistentIRCClient {
         /// JOIN echo) or refused (471/473/474/…). Bounded; cleared per
         /// connection. Drives the JOIN-throttle retry.
         string[]            joinsAwaitingConfirm;
+        string[]            joinCapacityDenials;
+        bool                joinCapacityDenialsFull;
+        string[uint]        targetedJoinRetries;
+        uint                nextTargetedJoinRetry;
         /// Throttle retry rounds already used on this connection, and whether
         /// one is waiting out the window right now. Bounded so a server that
         /// keeps answering "wait" cannot become a JOIN loop.
@@ -6158,6 +6163,8 @@ final class PersistentIRCClient {
         foreach (channel; channelState.byKey)
             if (foldNick(channel) in confirmedMembership) s.confirmedChannels ~= channel;
         s.joinsAwaitingConfirm = joinsAwaitingConfirm.dup;
+        s.joinCapacityDenials = joinCapacityDenials.dup;
+        s.joinCapacityDenialsFull = joinCapacityDenialsFull;
         s.automaticJoins = automaticJoinLines.dup;
         s.initialAutomaticJoins = initialAutomaticJoins.keys;
         s.pendingJoinIntent = pendingJoinIntent.dup;
@@ -6399,6 +6406,7 @@ final class PersistentIRCClient {
         foreach (channel; s.confirmedChannels)
             if (channel in channelState) confirmedMembership[foldNick(channel)] = true;
         joinsAwaitingConfirm = s.joinsAwaitingConfirm.dup;
+        restoreJoinCapacityDenials(s);
         pendingJoinIntent = s.pendingJoinIntent.dup;
         pendingPartIntent = s.pendingPartIntent.dup;
         bncFloodCredit = s.bncFloodCredit;
@@ -7449,6 +7457,9 @@ final class PersistentIRCClient {
         // A new socket gets a fresh throttle budget; pending JOINs from the
         // old one are meaningless (the reconnect re-sends the auto-joins).
         joinsAwaitingConfirm = [];
+        joinCapacityDenials = null;
+        joinCapacityDenialsFull = false;
+        targetedJoinRetries = null;
         pendingJoinIntent = null;
         pendingPartIntent = null;
         confirmedMembership = null;
@@ -7710,8 +7721,74 @@ final class PersistentIRCClient {
         try {
             auto norm = normalizeChannelName(chan);
             removeChannelIntent(joinsAwaitingConfirm, norm);
-            pendingJoinIntent.remove(channelIntentKey(norm));
+            const mapping = casemapping();
+            foreach (key; pendingJoinIntent.keys)
+                if (nicksEqualMapped(key, norm, mapping)) pendingJoinIntent.remove(key);
+            foreach (token; targetedJoinRetries.keys)
+                if (nicksEqualMapped(targetedJoinRetries[token], norm, mapping))
+                    targetedJoinRetries.remove(token);
         } catch (Exception) {}
+    }
+
+    /// IRC numerics have a server name, not a user mask. Bare server names
+    /// are valid here too; the vendor-specific 500 adds a DNS check below.
+    private bool liveJoinNumeric(ref IRCRawEvent event, const string[] params) {
+        if (state != ConnectionState.connected || fiberHistorical(event)
+                || !event.prefix.length || event.prefix.indexOf('!') >= 0
+                || event.prefix.indexOf('@') >= 0 || !sessionNick.length
+                || params.length != (event.hasTrailingParam ? 3 : 2))
+            return false;
+        return nicksEqualMapped(params[0], sessionNick, casemapping());
+    }
+
+    private string correlatedJoinTarget(string channel) {
+        if (channel.length < 2 || channel.length > 512 || channelTypes().indexOf(channel[0]) < 0)
+            return "";
+        foreach (c; channel)
+            if (c <= ' ' || c == ',' || c == ':' || c == 0x7f) return "";
+        const mapping = casemapping();
+        if (confirmedMembership.byKey.canFind!(confirmed =>
+                nicksEqualMapped(confirmed, channel, mapping))) return "";
+        foreach (pending; joinsAwaitingConfirm)
+            if (nicksEqualMapped(pending, channel, mapping)) return pending;
+        return "";
+    }
+
+    private static bool isSupernetsHostname(string name) {
+        import std.ascii : isAlphaNum;
+        const lower = name.toLower();
+        if (lower == "supernets.org") return true;
+        if (!lower.endsWith(".supernets.org")) return false;
+        foreach (label; lower.split(".")) {
+            if (!label.length || label.length > 63 || label[0] == '-' || label[$ - 1] == '-')
+                return false;
+            foreach (c; label)
+                if (!isAlphaNum(c) && c != '-') return false;
+        }
+        return lower.length <= 253;
+    }
+
+    private bool joinSuppressedByCapacity(string channel, bool retry, string mapping) {
+        // If the bounded table fills, stop independent automatic admission
+        // on this socket; unrelated wire-pending retries can still resolve.
+        return (joinCapacityDenialsFull && !retry) || joinCapacityDenials.canFind!(denied =>
+            nicksEqualMapped(denied, channel, mapping));
+    }
+
+    private void refuseJoinAtCapacity(string target, ref IRCRawEvent event) {
+        clearPendingJoin(target);
+        if (!joinSuppressedByCapacity(target, true, casemapping())) {
+            if (joinCapacityDenials.length < MAX_JOIN_CAPACITY_DENIALS)
+                joinCapacityDenials ~= target;
+            else joinCapacityDenialsFull = true;
+        }
+        event.joinFailedChannelLimit = true;
+        markMetaDirty();
+    }
+
+    private void restoreJoinCapacityDenials(ref const SessionSnapshot snapshot) {
+        joinCapacityDenials = snapshot.joinCapacityDenials.dup;
+        joinCapacityDenialsFull = snapshot.joinCapacityDenialsFull;
     }
 
     /// Only an admission refusal for an outstanding JOIN retires reconnect
@@ -7727,12 +7804,8 @@ final class PersistentIRCClient {
                 nicksEqualMapped(pending, chan, mapping))) return false;
 
         captureChannelIntent(event, chan, true);
-        pendingJoinIntent.remove(channelIntentKey(chan));
+        clearPendingJoin(chan);
         size_t keep;
-        foreach (pending; joinsAwaitingConfirm)
-            if (!nicksEqualMapped(pending, chan, mapping))
-                joinsAwaitingConfirm[keep++] = pending;
-        joinsAwaitingConfirm.length = keep;
         if (!event.channelIntentUnsaved && channelIntentUnchanged(event, chan)) {
             keep = 0;
             foreach (configured; config.autoJoinChannels)
@@ -7789,6 +7862,7 @@ final class PersistentIRCClient {
         foreach (configured; config.autoJoinChannels) {
             auto chan = normalizeChannelName(configured.strip());
             if (!chan.length) continue;
+            if (joinSuppressedByCapacity(chan, false, mapping)) continue;
             if (foldNick(chan) in confirmedMembership || chan in channelState) continue;
             if (config.partedChannels.canFind!(p => nicksEqualMapped(p, chan, mapping))) continue;
             if (config.disabledChannels.canFind!(d => nicksEqualMapped(d, chan, mapping))) continue;
@@ -7934,6 +8008,7 @@ final class PersistentIRCClient {
     }
 
     private bool automaticJoinStillWanted(string channel, bool retry, string mapping) {
+        if (joinSuppressedByCapacity(channel, retry, mapping)) return false;
         if (config.bncUnsavedChannels.canFind!(c => nicksEqualMapped(c, channel, mapping))) {
             if (retry)
                 if (auto pending = channelIntentKey(channel) in pendingJoinIntent)
@@ -8133,6 +8208,7 @@ final class PersistentIRCClient {
         if (joinThrottleRetryInFlight) return;
         if (joinThrottleRounds >= MAX_JOIN_THROTTLE_ROUNDS) return;
         if (joinsAwaitingConfirm.length == 0) return;
+        const targets = joinsAwaitingConfirm.dup;
         joinThrottleRounds++;
         joinThrottleRetryInFlight = true;
         // +1s cushion: the window is measured server-side from its own view
@@ -8162,11 +8238,12 @@ final class PersistentIRCClient {
                     // Anything confirmed or refused while we waited is gone
                     // from the pending set — never re-ask for it. A further
                     // round picks up whatever does not fit in one line.
-                    auto batches = joinBatches(joinsAwaitingConfirm);
+                    auto pending = untargetedPendingJoins(targets);
+                    auto batches = joinBatches(pending);
                     if (batches.length == 0) return;
                     logInfo("Re-sending throttled JOIN(s) for %s as one command: %s",
                         config.name, batches[0]);
-                    sendAutomaticJoins(joinsAwaitingConfirm, true);
+                    sendAutomaticJoins(pending, true);
                 } catch (Exception e) {
                     if (joinRetryEpoch == epoch) joinThrottleRetryInFlight = false;
                     logWarn("JOIN throttle retry failed for %s: %s", config.name, e.msg);
@@ -8177,76 +8254,46 @@ final class PersistentIRCClient {
         }
     }
 
-    /// SuperNets' and similar servers' channel-targeted flood complaint
-    /// rides numeric 405 (isFloodNotice(event.text) matched, not a genuine
-    /// ERR_TOOMANYCHANNELS — see the case "405" handler). Unlike the 421
-    /// throttle window (an explicit "wait N seconds from connect" the
-    /// server states), a flood complaint gives no explicit window, so the
-    /// wait is computed from the pacer's own documented fake-lag/recvq
-    /// model (pacer.d) via its real `waitMs()` — not guessed — using the
-    /// exact bytes the re-sent JOIN batch will cost. `onFloodComplaint`
-    /// (called just before this) already ran `tighten()`, which primes
-    /// `minIntervalMs` (doubled per complaint, capped at 4s) and
-    /// `lastSendMs`, so `waitMs()` here returns that modelled floor
-    /// immediately — the same quantity the paced PRIVMSG/NOTICE queue
-    /// already waits on in `drainPacedQueue`, applied to JOIN for once.
-    /// Reuses the same bounded-rounds safety net as
-    /// scheduleJoinThrottleRetry (shared joinThrottleRounds counter: a
-    /// server that will not stop complaining must never turn into a JOIN
-    /// loop either way) and the same one-batched-JOIN re-send.
-    ///
-    /// Prod incident 2026-11-02: 9 SuperNets auto-join channels batched
-    /// into one JOIN; the server's flood complaint named #superbowl in a
-    /// 405 and the old handler dropped it from joinsAwaitingConfirm with
-    /// no retry — 8 of 9 channels landed, #superbowl never did.
-    private void scheduleFloodJoinRetry() nothrow {
-        prunePendingJoins();
-        if (joinThrottleRetryInFlight) return;
+    private bool hasTargetedJoinRetry(string channel) {
+        return targetedJoinRetries.byValue.canFind!(target =>
+            nicksEqualMapped(target, channel, casemapping()));
+    }
+
+    private string[] untargetedPendingJoins(const string[] targets) {
+        string[] pending;
+        foreach (target; targets) {
+            const chan = correlatedJoinTarget(target);
+            if (chan.length && !hasTargetedJoinRetry(chan)) pending ~= chan;
+        }
+        return pending;
+    }
+
+    /// 500 includes no retry interval. Back off locally and spend one of
+    /// the existing per-socket retry rounds, without changing message pacing.
+    private void scheduleTargetedJoinRetry(string channel) {
         if (joinThrottleRounds >= MAX_JOIN_THROTTLE_ROUNDS) return;
-        if (joinsAwaitingConfirm.length == 0) return;
+        if (hasTargetedJoinRetry(channel)) return;
+        const token = ++nextTargetedJoinRetry;
+        targetedJoinRetries[token] = channel;
         joinThrottleRounds++;
-        joinThrottleRetryInFlight = true;
-        long waitMs = 2000;
         try {
-            auto batches = joinBatches(joinsAwaitingConfirm);
-            if (batches.length > 0) {
-                // "JOIN " + batch + CRLF — the exact bytes writeRaw charges.
-                const cmdBytes = ("JOIN " ~ batches[0]).length + 2;
-                const modeled = pacer.waitMs(cmdBytes, nowMsSafe());
-                waitMs = modeled > 0 ? modeled : pacer.limits().penaltyMs;
-            }
-        } catch (Exception) {}
-        if (waitMs < 500) waitMs = 500;
-        try {
-            logJsonMap("warn", "connection",
-                "JOIN flood-complained — retrying after the pacer's backoff",
-                ["network": config.name,
-                 "channels": joinsAwaitingConfirm.join(","),
-                 "round": joinThrottleRounds.to!string,
-                 "waitMs": waitMs.to!string,
-                 "event": "join_flood_retry"]);
             const epoch = joinRetryEpoch;
             runTask({
                 try {
-                    sleep(waitMs.msecs);
-                    // A newer socket owns the retry state now.
+                    sleep(2000.msecs);
                     if (joinRetryEpoch != epoch) return;
-                    scope(exit) joinThrottleRetryInFlight = false;
+                    const target = targetedJoinRetries.get(token, "");
+                    targetedJoinRetries.remove(token);
                     if (state != ConnectionState.connected) return;
-                    // Anything confirmed or refused while we waited is gone
-                    // from the pending set — never re-ask for it.
-                    auto batches = joinBatches(joinsAwaitingConfirm);
-                    if (batches.length == 0) return;
-                    logInfo("Re-sending flood-complained JOIN(s) for %s as one command: %s",
-                        config.name, batches[0]);
-                    sendAutomaticJoins(joinsAwaitingConfirm, true);
+                    const pending = correlatedJoinTarget(target);
+                    if (pending.length) sendAutomaticJoins([pending], true);
                 } catch (Exception e) {
-                    if (joinRetryEpoch == epoch) joinThrottleRetryInFlight = false;
-                    logWarn("Flood JOIN retry failed for %s: %s", config.name, e.msg);
+                    if (joinRetryEpoch == epoch) targetedJoinRetries.remove(token);
+                    logWarn("Targeted JOIN retry failed for %s: %s", config.name, e.msg);
                 }
             });
         } catch (Exception) {
-            joinThrottleRetryInFlight = false;
+            targetedJoinRetries.remove(token);
         }
     }
 
@@ -8256,9 +8303,9 @@ final class PersistentIRCClient {
     private enum JOIN_CONFIRM_SWEEP_MS = 8_000;
 
     /// Safety net for a channel whose JOIN the server neither echoed nor
-    /// answered with any numeric at all — not a 421 throttle, not a 405
-    /// flood complaint, nothing. `scheduleJoinThrottleRetry` and
-    /// `scheduleFloodJoinRetry` only fire in response to one of those
+    /// answered with any numeric at all — not a 421 or 500 throttle,
+    /// nothing. `scheduleJoinThrottleRetry` and `scheduleTargetedJoinRetry`
+    /// only fire in response to one of those
     /// numerics, so a server that just swallows one channel's JOIN out of
     /// a batch (observed on SuperNETs/#superbowl, 2026-11-03: 8 of 9
     /// auto-join channels confirmed within milliseconds, #superbowl got no
@@ -8299,33 +8346,34 @@ final class PersistentIRCClient {
     /// leave the channel unadopted when one NAMES would settle it.
     private void joinConfirmSweepRound() {
         prunePendingJoins();
-        if (joinsAwaitingConfirm.length == 0) return;
+        auto pending = untargetedPendingJoins(joinsAwaitingConfirm);
+        if (pending.length == 0) return;
         // A throttle/flood retry already in flight covers these
         // same channels — don't send a second JOIN for them.
         if (joinThrottleRetryInFlight) return;
         if (joinThrottleRounds >= MAX_JOIN_THROTTLE_ROUNDS) {
-            probeMembership(joinsAwaitingConfirm.dup, "join-retry-budget-spent");
+            probeMembership(pending, "join-retry-budget-spent");
             logJsonMap("warn", "connection",
                 "JOIN never confirmed or refused — giving up (round cap)",
                 ["network": config.name,
                  "networkId": config.id.toString(),
-                 "channels": joinsAwaitingConfirm.join(","),
+                 "channels": pending.join(","),
                  "event": "join_confirm_timeout_exhausted"]);
             return;
         }
         if (state != ConnectionState.connected) return;
         joinThrottleRounds++;
-        auto batches = joinBatches(joinsAwaitingConfirm);
+        auto batches = joinBatches(pending);
         if (batches.length == 0) return;
         logJsonMap("warn", "connection",
             "JOIN never confirmed or refused — probing membership, retrying once",
             ["network": config.name,
              "networkId": config.id.toString(),
-             "channels": joinsAwaitingConfirm.join(","),
+             "channels": pending.join(","),
              "round": joinThrottleRounds.to!string,
              "event": "join_confirm_timeout"]);
-        probeMembership(joinsAwaitingConfirm.dup, "join-unanswered");
-        sendAutomaticJoins(joinsAwaitingConfirm, true);
+        probeMembership(pending, "join-unanswered");
+        sendAutomaticJoins(pending, true);
     }
 
     /// Drops this client's slot refcount if it holds one. Idempotent by
@@ -11366,6 +11414,10 @@ private void processEvents() {
         moveKey(namesBurstIndex, oldN, newN);
         foreach (ref c; joinsAwaitingConfirm)
             if (nicksEqualMapped(c, oldN, mapping)) c = newN;
+        foreach (ref c; joinCapacityDenials)
+            if (nicksEqualMapped(c, oldN, mapping)) c = newN;
+        foreach (ref c; targetedJoinRetries.byValue)
+            if (nicksEqualMapped(c, oldN, mapping)) c = newN;
         moveKey(pendingJoinIntent, channelIntentKey(oldN), channelIntentKey(newN));
         moveKey(pendingPartIntent, channelIntentKey(oldN), channelIntentKey(newN));
         moveKey(firstNamesPending, channelIntentKey(oldN), channelIntentKey(newN));
@@ -11825,6 +11877,7 @@ private void processEvents() {
                         confirmedMembership[foldNick(chan)] = true;
                         // Confirmed: the throttle retry must not re-ask.
                         clearPendingJoin(chan);
+                        removeChannelIntent(joinCapacityDenials, chan);
                         markMetaDirty();
                         // Our own JOIN echo is the one line that reliably
                         // carries the `nick!user@host` other clients see —
@@ -12129,6 +12182,7 @@ private void processEvents() {
 
             case "421": { // ERR_UNKNOWNCOMMAND — or a JOIN throttle wearing its clothes
                 auto ps = event.getParams();
+                if (!liveJoinNumeric(event, ps)) break;
                 // `421 <nick> JOIN :You must be connected for at least 5 seconds…`
                 const rejected = ps.length > 1 ? ps[1] : "";
                 import std.uni : icmp;
@@ -12156,31 +12210,17 @@ private void processEvents() {
                 break;
             }
 
-            // SuperNets' channel-targeted flood warning rides numeric 405
-            // (ERR_TOOMANYCHANNELS is its RFC meaning, but this ircd reuses
-            // it for ":<server> 405 <nick> <channel> :<flood text>", e.g.
-            // the colourised "slow down nerd" — see the unittests below).
-            // isFloodNotice(event.text) tells the two cases apart, narrow
-            // enough that a real ERR_TOOMANYCHANNELS ("You have joined too
-            // many channels") on another network is never mistaken for a
-            // flood signal:
-            //   - flood match: NOT a real refusal — the channel stays in
-            //     joinsAwaitingConfirm and gets the same bounded
-            //     throttle-retry as 421, instead of being abandoned.
-            //     Prod incident 2026-11-02: the previous unconditional
-            //     clearPendingJoin lost 1 of 9 SuperNets auto-join
-            //     channels (#superbowl) to exactly this with no retry.
-            //   - no match: a genuine refusal, cleared like 403/471/.../489
-            //     above — waiting will not fix it.
-            case "405": {
+            case "405", "500": {
                 auto ps = event.getParams();
-                const channelName = ps.length > 1 ? ps[1] : "";
-                if (isFloodNotice(event.text)) {
-                    onFloodComplaint("405", event.text);
-                    scheduleFloodJoinRetry();
-                } else if (retireRefusedJoin(channelName, event)) {
-                    event.persistChannelIntent = true;
-                }
+                if (!liveJoinNumeric(event, ps)) break;
+                const target = correlatedJoinTarget(ps[1]);
+                if (!target.length) break;
+                if (event.command == "405")
+                    refuseJoinAtCapacity(target, event);
+                else if (isSupernetsHostname(event.prefix)
+                    && (isupportMap.get("NETWORK", "").toLower() == "supernets"
+                        || isSupernetsHostname(config.host)))
+                    scheduleTargetedJoinRetry(target);
                 break;
             }
             case "433": // ERR_NICKNAMEINUSE
@@ -15288,8 +15328,7 @@ private void processEvents() {
     }
 
     /// Explicit send-rate feedback, not informational notices about flood
-    /// settings or a channel-wide alert. Also used for SuperNets' 405, which
-    /// reuses the too-many-channels numeric for a formatted slow-down error.
+    /// settings or a channel-wide alert. JOIN numerics are not prose-matched.
     private static bool isFloodNotice(string text) {
         auto t = stripMircFormatting(text).strip().toLower();
         if (t.startsWith("***")) t = t[3 .. $].stripLeft();
@@ -16607,7 +16646,7 @@ unittest {
         "channel +f must retain the line before it can reach writeRaw");
 }
 
-@("SuperNets' flood-complaint numeric 405 (\"slow down nerd\") arms the pacer and keeps #superbowl pending for retry")
+@("A styled SuperNETs 405 is capacity, not a pacing signal")
 unittest {
     NetworkConfig cfg;
     cfg.nick = "Zodiac";
@@ -16615,36 +16654,22 @@ unittest {
     cfg.partedChannels = ["#left"];
     auto ch = EngineEventChannel.create();
     auto c = new PersistentIRCClient(cfg, ch);
-    scope (exit) ++c.joinRetryEpoch;
-    assert(!c.pacer.isArmed(), "fresh client starts unarmed");
+    c.state = ConnectionState.connected;
     // Model an autojoin already admitted to the wire, not merely queued.
     c.recordPendingJoins("#superbowl");
     assert(c.joinsAwaitingConfirm == ["#superbowl"]);
     c.processLine(":contra.supernets.org 405 Zodiac #superbowl :\x1F\x0304slow down nerd\x0F");
-    assert(c.pacer.isArmed(),
-           "a channel-targeted 405 carrying a flood phrase must tighten the pacer");
-    // UNKNOWN_USER_LIMITS.penaltyMs=1000 doubled once by tighten() — the
-    // retry's wait comes from pacer.waitMs(), which is driven by this
-    // exact UnrealIRCd-documented formula, not a hardcoded guess.
-    assert(c.pacer.limits().penaltyMs == 2000,
-           "one complaint must double the modelled per-command penalty exactly as pacer.d documents");
-    // Prod incident 2026-11-02: the old handler unconditionally called
-    // clearPendingJoin here, so #superbowl was silently abandoned — 8 of
-    // 9 SuperNets auto-join channels landed, this one never did and
-    // nothing ever retried it.
-    assert(c.joinsAwaitingConfirm == ["#superbowl"],
-           "a flood complaint is not a real refusal — #superbowl must stay pending for the retry, not be abandoned");
-    assert(c.joinThrottleRetryInFlight,
-           "the flood complaint must schedule a bounded retry, mirroring the 421 throttle path");
+    assert(!c.pacer.isArmed() && !c.joinThrottleRetryInFlight);
+    assert(!c.joinsAwaitingConfirm.length);
     assert(c.config.autoJoinChannels == ["#superbowl"] && c.config.partedChannels == ["#left"],
-           "a flood complaint must preserve configured channel intent");
+           "capacity must preserve configured channel intent");
     ch.close();
     IRCRawEvent event;
     while (ch.tryConsumeOne(event, Duration.zero))
-        assert(!event.persistChannelIntent, "flood retry must not request refusal persistence");
+        assert(!event.persistChannelIntent, "capacity must not request refusal persistence");
 }
 
-@("a genuine (non-flood) 405 ERR_TOOMANYCHANNELS retires pending automatic intent")
+@("a standard 405 suppresses automatic JOIN only on the current socket")
 unittest {
     NetworkConfig cfg;
     cfg.nick = "Zodiac";
@@ -16652,6 +16677,7 @@ unittest {
     cfg.partedChannels = ["#left"];
     auto ch = EngineEventChannel.create();
     auto c = new PersistentIRCClient(cfg, ch);
+    c.state = ConnectionState.connected;
     c.recordPendingJoins("#toomany");
     assert(c.joinsAwaitingConfirm == ["#toomany"]);
     c.processLine(":irc.example.net 405 Zodiac #toomany :You have joined too many channels");
@@ -16659,15 +16685,17 @@ unittest {
     assert(c.joinsAwaitingConfirm.length == 0,
            "a real refusal must still be cleared — waiting will not fix it");
     assert(!c.joinThrottleRetryInFlight, "no retry for a channel that was genuinely refused");
-    assert(c.config.autoJoinChannels == ["#other"]
-        && c.config.partedChannels == ["#left", "#toomany"],
-           "a genuine refusal must suppress future automatic attempts until explicit recovery");
+    assert(c.config.autoJoinChannels == ["#toomany", "#TOOMANY", "#other"]
+        && c.config.partedChannels == ["#left"]);
+    assert(c.unrecordedWantedChannels() == ["#other"]);
+    c.resetConnectionTelemetry();
+    assert(c.unrecordedWantedChannels() == ["#toomany", "#other"]);
     ch.close();
     IRCRawEvent event;
-    bool persisted;
+    bool classified;
     while (ch.tryConsumeOne(event, Duration.zero))
-        if (event.command == "405") persisted = event.persistChannelIntent;
-    assert(persisted, "the correlated genuine refusal must request channel-intent persistence");
+        if (event.command == "405") classified = event.joinFailedChannelLimit && !event.persistChannelIntent;
+    assert(classified);
 }
 
 @("scheduleJoinConfirmSweep arms once per auto-join burst and does not double-arm")
@@ -16678,7 +16706,7 @@ unittest {
     auto c = new PersistentIRCClient(cfg, ch);
     // Prod incident 2026-11-03: #superbowl got no JOIN echo and no
     // numeric at all on two separate SuperNets reconnects — neither the
-    // 421 throttle retry nor the 405 flood retry ever fires without one
+    // 421 throttle retry nor the 500 targeted retry ever fires without one
     // of those replies, so the channel sat in joinsAwaitingConfirm
     // forever with isJoined still true and a frozen roster. The sweep is
     // the only thing that notices a reply that never arrives.
@@ -18281,7 +18309,7 @@ Ircv3Check[] slowdownWireChecks(out string[] wire) {
 /// session adopted with no channel state sat on "Joining…" for hours). The
 /// fixture behaves like InspIRCd: a JOIN for a channel we are already in is
 /// answered with nothing at all, while NAMES always answers.
-Ircv3Check[] membershipRecoveryWireChecks() {
+Ircv3Check[] membershipRecoveryWireChecks(out string[] capacityWire) {
     import std.algorithm : count;
     import vibe.core.net : listenTCP;
     import vibe.stream.operations : readLine;
@@ -18290,6 +18318,8 @@ Ircv3Check[] membershipRecoveryWireChecks() {
     void check(string name, bool passed) { checks ~= Ircv3Check(name, passed); }
     string[] received;
     bool[string] serverMembers = ["#ircfiber": true, "#support": true];
+    bool capacityFixture;
+    size_t throttleReplies;
     bool peerClosed;
     auto listener = listenTCP(0, (TCPConnection peer) {
         try {
@@ -18298,10 +18328,24 @@ Ircv3Check[] membershipRecoveryWireChecks() {
                 received ~= line;
                 if (line.startsWith("JOIN ")) {
                     foreach (target; line[5 .. $].split(",")) {
+                        if (capacityFixture && target == "#unrelated") continue;
+                        if (capacityFixture && target == "#extra" && serverMembers.length >= 10) {
+                            peer.write(":irc.supernets.org 405 me #extra :\x1F\x0304slow down nerd\x0F\r\n");
+                            continue;
+                        }
+                        if (capacityFixture && target == "#throttle" && throttleReplies++ == 0) {
+                            peer.write(":irc.supernets.org 500 me #throttle :\x1F\x0304slow down nerd\x0F\r\n");
+                            continue;
+                        }
                         if (target in serverMembers) continue;
                         serverMembers[target] = true;
                         peer.write(":me!u@host JOIN " ~ target ~ "\r\n");
                     }
+                    peer.flush();
+                } else if (line.startsWith("PART ")) {
+                    const target = line[5 .. $];
+                    serverMembers.remove(target);
+                    peer.write(":me!u@host PART " ~ target ~ "\r\n");
                     peer.flush();
                 } else if (line.startsWith("NAMES ")) {
                     const target = line[6 .. $];
@@ -18411,6 +18455,34 @@ Ircv3Check[] membershipRecoveryWireChecks() {
     client.processLine(":s 353 me = #hollow :@op");
     check("a non-empty 353 after an empty burst still builds the roster",
         client.namesBurst.get("#hollow", null) == ["@op"]);
+
+    capacityFixture = true;
+    const firstCapacityCommand = received.length;
+    client.processLine(":irc.supernets.org 005 me NETWORK=SuperNETs :supported");
+    client.sendRaw("JOIN #one,#two,#three,#four,#five,#six,#seven", true);
+    flush();
+    check("loopback fixture has ten confirmed memberships", client.confirmedMembership.length == 10);
+    client.sendRaw("JOIN #unrelated", true);
+    client.sendRaw("JOIN #extra", true);
+    pump(2300);
+    check("loopback styled 405 sends one JOIN and no PART, leaving all existing memberships intact",
+        occurrences("JOIN #extra") == 1 && client.confirmedMembership.length == 10
+        && !received.canFind!(line => line.startsWith("PART "))
+        && client.joinsAwaitingConfirm == ["#unrelated"] && !client.pacer.isArmed());
+    client.sendRaw("PART #seven", true);
+    flush();
+    check("explicit PART frees capacity without an automatic rejoin", occurrences("JOIN #extra") == 1);
+    client.sendRaw("JOIN #extra", true);
+    flush();
+    check("explicit retry after PART succeeds", occurrences("JOIN #extra") == 2
+        && client.foldNick("#extra") in client.confirmedMembership);
+    client.sendRaw("JOIN #throttle", true);
+    pump(2300);
+    check("loopback proven 500 retries only the denied channel without global pacing",
+        occurrences("JOIN #throttle") == 2 && occurrences("JOIN #unrelated") == 1
+        && client.foldNick("#throttle") in client.confirmedMembership && !client.pacer.isArmed());
+    foreach (line; received[firstCapacityCommand .. $])
+        if (line.startsWith("JOIN ") || line.startsWith("PART ")) capacityWire ~= line;
     return checks;
 }
 
@@ -19351,7 +19423,7 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         results ~= Ircv3Check("nonmember JOIN and public NAMES still publish normally",
             published == ["JOIN", "KICK", "353", "366", "JOIN"]);
     }
-    foreach (numeric; ["403", "405", "437", "470", "471", "473", "474", "475",
+    foreach (numeric; ["403", "437", "470", "471", "473", "474", "475",
             "476", "477", "484", "489"]) {
         NetworkConfig cfg;
         cfg.nick = "me";
@@ -19449,7 +19521,7 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         results ~= Ircv3Check("unknown raw-JOIN refusal carries internal persistence correlation to the consumer",
             persisted);
     }
-    foreach (numeric; ["474", "405"]) {
+    foreach (numeric; ["474"]) {
         NetworkConfig cfg;
         cfg.nick = "me";
         cfg.autoJoinChannels = ["#blocked", "#eligible"];
@@ -19467,8 +19539,7 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         client.sendAutomaticJoins(["#blocked"], true);
         results ~= Ircv3Check(numeric ~ " automatic initial and retry batches remain queued before refusal",
             client.pacedQueue.length == 2 && client.automaticJoinLines.length == 2);
-        const refusal = ":s " ~ numeric ~ " me #BLOCKED :"
-            ~ (numeric == "405" ? "You have joined too many channels" : "Cannot join channel");
+        const refusal = ":s " ~ numeric ~ " me #BLOCKED :Cannot join channel";
         wire ~= refusal;
         client.processLine(refusal);
         results ~= Ircv3Check(numeric ~ " actual refusal retires pending wire intent without flood pacing",
@@ -19508,6 +19579,103 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         IRCRawEvent event;
         while (ch.tryConsumeOne(event, Duration.zero)) {}
     }
+    {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        cfg.autoJoinChannels = ["#blocked", "#elsewhere"];
+        cfg.partedChannels = ["#left"];
+        auto ch = EngineEventChannel.create();
+        auto client = new PersistentIRCClient(cfg, ch);
+        scope (exit) ++client.joinRetryEpoch;
+        historyWrites(client);
+        client.sendAutomaticJoins(["#blocked", "#elsewhere"]);
+        historyWrites(client);
+        client.state = ConnectionState.disconnected;
+        client.sendAutomaticJoins(["#BLOCKED"], true);
+        client.state = ConnectionState.connected;
+        foreach (bad; [":s 405 other #blocked :slow down nerd",
+                       ":nick!u@h 405 me #blocked :slow down nerd",
+                       ":s 405 me #blocked,#elsewhere :slow down nerd",
+                       ":s 405 me :#blocked",
+                       "@time=2000-01-01T00:00:00.000Z :s 405 me #blocked :old",
+                       ":s 405 me #unknown :slow down nerd"]) {
+            wire ~= bad;
+            client.processLine(bad);
+        }
+        results ~= Ircv3Check("405 ignores foreign, user-prefixed, malformed and unsolicited replies",
+            client.joinsAwaitingConfirm == ["#blocked", "#elsewhere"]
+            && !client.pacer.isArmed() && !client.joinThrottleRetryInFlight);
+        const denial = ":irc.supernets.org 405 ME #BLOCKED :\x1F\x0304slow down nerd\x0F";
+        wire ~= denial;
+        client.processLine(denial);
+        client.processLine(denial);
+        results ~= Ircv3Check("styled 405 clears only its correlated pending JOIN and preserves intent",
+            client.joinsAwaitingConfirm == ["#elsewhere"]
+            && client.config.autoJoinChannels == ["#blocked", "#elsewhere"]
+            && client.config.partedChannels == ["#left"]
+            && !client.pacer.isArmed() && !client.joinThrottleRetryInFlight);
+        client.sendAutomaticJoins(["#BLOCKED"]);
+        results ~= Ircv3Check("capacity denial fences stale queued retries and new automatic JOINs",
+            historyWrites(client) == ["JOIN #blocked,#elsewhere"]);
+        results ~= Ircv3Check("capacity denial fences independent retained recovery",
+            !client.unrecordedWantedChannels().canFind("#blocked"));
+        import ircfiber.engine.session_snapshot : fromJSON;
+        auto snapshotState = client.snapshotSession();
+        auto snapshot = fromJSON(toJSON(snapshotState));
+        auto replacement = new PersistentIRCClient(client.config, ch);
+        replacement.restoreJoinCapacityDenials(snapshot);
+        results ~= Ircv3Check("retained snapshot keeps only the socket-local capacity denial",
+            snapshot.joinCapacityDenials == ["#blocked"]
+            && replacement.unrecordedWantedChannels() == ["#elsewhere"]);
+        replacement.resetConnectionTelemetry();
+        results ~= Ircv3Check("a fresh socket forgets the capacity denial",
+            replacement.unrecordedWantedChannels() == ["#blocked", "#elsewhere"]);
+        client.sendRaw("JOIN #BLOCKED", true);
+        results ~= Ircv3Check("capacity denial allows a deliberate JOIN",
+            historyWrites(client) == ["JOIN #blocked,#elsewhere", "JOIN #BLOCKED"]);
+        ch.close();
+        IRCRawEvent event;
+        size_t capacityCount;
+        bool persisted;
+        while (ch.tryConsumeOne(event, Duration.zero)) {
+            auto compact = event.toCompactJson();
+            if (auto failure = "jf" in compact)
+                if ((*failure)["cause"].get!string == "channel-limit") ++capacityCount;
+            persisted = persisted || event.persistChannelIntent;
+        }
+        results ~= Ircv3Check("only one valid capacity denial publishes jf and none requests persistence",
+            capacityCount == 1 && !persisted);
+    }
+    {
+        NetworkConfig cfg;
+        cfg.nick = "M[e";
+        cfg.autoJoinChannels = ["#[room]"];
+        cfg.bncChannelKeys["#[room]"] = "secret";
+        auto ch = EngineEventChannel.create();
+        auto client = new PersistentIRCClient(cfg, ch);
+        scope (exit) ++client.joinRetryEpoch;
+        historyWrites(client);
+        client.processLine(":s 005 M[e CASEMAPPING=ascii CHANTYPES=# CHANLIMIT=#:20 :supported");
+        client.sendRaw("JOIN #[room] secret", true);
+        historyWrites(client);
+        client.processLine(":s 405 m{e #{room} :localized rejection");
+        results ~= Ircv3Check("ASCII CASEMAPPING does not correlate RFC1459-only equivalents",
+            client.joinsAwaitingConfirm == ["#[room]"]);
+        client.processLine(":s 005 M[e CASEMAPPING=rfc1459 -CHANLIMIT :supported");
+        client.processLine(":s 405 m{E #{ROOM} :localized rejection");
+        results ~= Ircv3Check("405 follows current CASEMAPPING and does not depend on CHANLIMIT",
+            client.joinsAwaitingConfirm.length == 0 && client.pendingJoinIntent.length == 0
+            && client.config.autoJoinChannels == ["#[room]"]
+            && client.config.bncChannelKeys["#[room]"] == "secret"
+            && !client.unrecordedWantedChannels().length);
+        client.processLine(":M[e!u@h JOIN #[room]");
+        client.processLine(":s 405 m{e #{room} :already confirmed");
+        results ~= Ircv3Check("self-JOIN clears capacity suppression and confirmed membership survives 405",
+            !client.joinCapacityDenials.length && client.foldNick("#[room]") in client.confirmedMembership);
+        ch.close();
+        IRCRawEvent event;
+        while (ch.tryConsumeOne(event, Duration.zero)) {}
+    }
     foreach (transient; [false, true]) {
         NetworkConfig cfg;
         cfg.nick = "me";
@@ -19518,23 +19686,41 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         historyWrites(client);
         client.sendAutomaticJoins(["#waiting"]);
         historyWrites(client);
+        client.processLine(":irc.supernets.org 500 me #waiting :slow down nerd");
+        results ~= Ircv3Check("SuperNETs hostname alone does not establish the 500 dialect",
+            !client.hasTargetedJoinRetry("#waiting") && client.joinThrottleRounds == 0);
+        client.processLine(":irc.supernets.org 005 me NETWORK=SuperNETs :supported");
+        foreach (bad; [":irc.supernets.org.invalid 500 me #waiting :slow down nerd",
+                       ":irc.supernets.org 500 other #waiting :slow down nerd",
+                       ":nick!u@irc.supernets.org 500 me #waiting :slow down nerd",
+                       ":irc.supernets.org 500 me #unknown :slow down nerd",
+                       ":s 421 other JOIN :You must be connected for at least 5 seconds",
+                       ":nick!u@h 421 me JOIN :You must be connected for at least 5 seconds",
+                       ":s 421 me :JOIN"]) {
+            wire ~= bad;
+            client.processLine(bad);
+        }
+        results ~= Ircv3Check("only protocol-validated JOIN throttles may arm a retry",
+            !client.joinThrottleRetryInFlight && client.joinThrottleRounds == 0
+            && !client.pacer.isArmed());
         const line = transient
-            ? ":s 405 me #WAITING :\x1F\x0304slow down nerd\x0F"
+            ? ":irc.supernets.org 500 me #WAITING :\x1F\x0304slow down nerd\x0F"
             : ":s 421 me JOIN :You must be connected for at least 5 seconds";
         wire ~= line;
         client.processLine(line);
-        results ~= Ircv3Check((transient ? "flood 405" : "grace-period 421")
+        results ~= Ircv3Check((transient ? "targeted 500" : "grace-period 421")
             ~ " keeps pending JOIN and configured intent for bounded retry",
             client.joinsAwaitingConfirm == ["#waiting"]
             && client.config.autoJoinChannels == ["#waiting"]
-            && client.config.partedChannels.length == 0 && client.joinThrottleRetryInFlight
-            && (!transient || client.pacer.isArmed()));
+            && client.config.partedChannels.length == 0
+            && (transient ? client.hasTargetedJoinRetry("#waiting") : client.joinThrottleRetryInFlight)
+            && !client.pacer.isArmed());
         ch.close();
         IRCRawEvent event;
         bool persisted;
         while (ch.tryConsumeOne(event, Duration.zero))
             persisted = persisted || event.persistChannelIntent;
-        results ~= Ircv3Check((transient ? "flood 405" : "grace-period 421")
+        results ~= Ircv3Check((transient ? "targeted 500" : "grace-period 421")
             ~ " publishes no channel-intent persistence flag", !persisted);
     }
     foreach (line; [":s 442 me #waiting :You're not on that channel",
