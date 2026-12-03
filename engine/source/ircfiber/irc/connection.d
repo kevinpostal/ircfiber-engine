@@ -12215,9 +12215,12 @@ private void processEvents() {
                 if (!liveJoinNumeric(event, ps)) break;
                 const target = correlatedJoinTarget(ps[1]);
                 if (!target.length) break;
-                if (event.command == "405")
+                if (event.command == "405") {
+                    // Compact ch must match p[1], including negotiated
+                    // channel prefixes and the server's exact spelling.
+                    event.channel = ps[1];
                     refuseJoinAtCapacity(target, event);
-                else if (isSupernetsHostname(event.prefix)
+                } else if (isSupernetsHostname(event.prefix)
                     && (isupportMap.get("NETWORK", "").toLower() == "supernets"
                         || isSupernetsHostname(config.host)))
                     scheduleTargetedJoinRetry(target);
@@ -19675,6 +19678,38 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         ch.close();
         IRCRawEvent event;
         while (ch.tryConsumeOne(event, Duration.zero)) {}
+    }
+    {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        cfg.autoJoinChannels = ["&local", "+local"];
+        auto ch = EngineEventChannel.create();
+        auto client = new PersistentIRCClient(cfg, ch);
+        scope (exit) ++client.joinRetryEpoch;
+        historyWrites(client);
+        client.processLine(":s 005 me CHANTYPES=#&+ :supported");
+        client.sendAutomaticJoins(cfg.autoJoinChannels);
+        historyWrites(client);
+        foreach (target; ["&LOCAL", "+LOCAL"]) {
+            const line = ":s 405 me " ~ target ~ " :Channel limit reached";
+            wire ~= line;
+            client.processLine(line);
+        }
+        client.sendAutomaticJoins(cfg.autoJoinChannels);
+        results ~= Ircv3Check("non-hash capacity denials suppress a second automatic JOIN",
+            historyWrites(client) == ["JOIN &local,+local"] && !client.joinsAwaitingConfirm.length);
+        ch.close();
+        IRCRawEvent event;
+        string[] targets;
+        while (ch.tryConsumeOne(event, Duration.zero)) {
+            if (event.command != "405") continue;
+            auto compact = event.toCompactJson();
+            if (("jf" in compact) && compact["jf"]["cause"].get!string == "channel-limit"
+                    && compact["ch"].get!string == compact["p"][1].get!string)
+                targets ~= compact["ch"].get!string;
+        }
+        results ~= Ircv3Check("classified non-hash 405 compact ch exactly matches the wire parameter",
+            targets == ["&LOCAL", "+LOCAL"]);
     }
     foreach (transient; [false, true]) {
         NetworkConfig cfg;
