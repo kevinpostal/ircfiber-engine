@@ -715,6 +715,21 @@ private bool retireMissingCanonical(ref EngineContext ctx, string serverId, stri
     });
 }
 
+/// A network the heartbeat still lists but whose canonical row is gone is
+/// re-examined on every reconciliation pass (~5 s). One warning per network
+/// per interval keeps a few dangling ids from filling the engine log (they
+/// were ~70% of its lines); the retirement attempt itself is unchanged.
+private enum long RECONCILE_WARN_INTERVAL_SECS = 900;
+private long[string] reconcileWarnedAtSecs;
+
+private bool reconcileWarnDue(string nid) {
+    const now = Clock.currTime.toUnixTime!long;
+    if (auto last = nid in reconcileWarnedAtSecs)
+        if (now - *last < RECONCILE_WARN_INTERVAL_SECS) return false;
+    reconcileWarnedAtSecs[nid] = now;
+    return true;
+}
+
 private void startNetworkReconciliation(ref EngineContext ctx, HolderEntry[] physicalEntries) {
     if (networksLoading || reconciliationRunning) return;
     // withFreshHolderList hands us owned, metadata-free evidence. Retain that
@@ -771,11 +786,12 @@ private void startNetworkReconciliation(ref EngineContext ctx, HolderEntry[] phy
                     try {
                         if (retireMissingCanonical(ctx, sid, nid)) continue;
                     } catch (Exception proofError) {
-                        logWarn("Network reconciliation deferred for %s: %s; absence proof blocked: %s",
-                            nid, e.msg, proofError.msg);
+                        if (reconcileWarnDue(nid))
+                            logWarn("Network reconciliation deferred for %s: %s; absence proof blocked: %s",
+                                nid, e.msg, proofError.msg);
                         continue;
                     }
-                    logWarn("Network reconciliation deferred for %s: %s", nid, e.msg);
+                    if (reconcileWarnDue(nid)) logWarn("Network reconciliation deferred for %s: %s", nid, e.msg);
                 }
             }
             if (missing.length == 0) return;
@@ -830,11 +846,12 @@ private void startNetworkReconciliation(ref EngineContext ctx, HolderEntry[] phy
                         try {
                             if (retireMissingCanonical(ctx, sid, nid)) continue;
                         } catch (Exception proofError) {
-                            logWarn("Network reconciliation deferred for %s: %s; absence proof blocked: %s",
-                                nid, e.msg, proofError.msg);
+                            if (reconcileWarnDue(nid))
+                                logWarn("Network reconciliation deferred for %s: %s; absence proof blocked: %s",
+                                    nid, e.msg, proofError.msg);
                             continue;
                         }
-                        logWarn("Network reconciliation deferred for %s: %s", nid, e.msg);
+                        if (reconcileWarnDue(nid)) logWarn("Network reconciliation deferred for %s: %s", nid, e.msg);
                     }
                 }
             }

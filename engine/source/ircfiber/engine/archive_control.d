@@ -857,7 +857,9 @@ LUA", ["irc:archive:clear-pending:" ~ ctx.localServer.serverId,
                             ctx.serverRegistry.registerServer(ctx.localServer);
                             capabilityProjectionDirty = false;
                         }
-                        if (aggregate.gapCount && (aggregate.gapCount != lastGapCount || nowMs() - lastGapNotice >= 60_000)) {
+                        // The durable gap ledger never shrinks, so an unchanged count is repeated only
+                        // as a slow reminder (15 min), not every minute; a changed count logs at once.
+                        if (aggregate.gapCount && (aggregate.gapCount != lastGapCount || nowMs() - lastGapNotice >= 900_000)) {
                             logJsonMap("error", "engine", "Archive gap/uncertainty; live sockets preserved",
                                 ["event":"archive_gap", "server":ctx.localServer.serverId,
                                  "gaps":aggregate.gapCount.to!string]);
