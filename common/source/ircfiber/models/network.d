@@ -114,6 +114,24 @@ enum SASLMechanism {
     scramSha256
 }
 
+/// Wire name for a SASL mechanism, shared by the engine's upstream client
+/// (connection.d) and the bouncer's downstream server (bnc/client.d) so
+/// 908/CAP and AUTHENTICATE agree on one spelling.
+string saslMechanismName(SASLMechanism m) @safe pure nothrow {
+    final switch (m) {
+        case SASLMechanism.none:        return "none";
+        case SASLMechanism.plain:       return "PLAIN";
+        case SASLMechanism.external:    return "EXTERNAL";
+        case SASLMechanism.scramSha256: return "SCRAM-SHA-256";
+    }
+}
+
+/// Mechanisms the bouncer offers downstream (908/CAP `sasl=`). EXTERNAL
+/// is absent deliberately: the holder terminates TLS without verifying
+/// client certificates, and offering EXTERNAL without a verified
+/// fingerprint would let any client claim any identity.
+immutable string[] BNC_SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256"];
+
 /// Normalize an IRC channel/buffer name to canonical form.
 /// Channels (`#`/`&`/`+`/`!` prefix) are case-insensitive and lowercased
 /// so `#Zod` and `#zod` collapse. Bare names (DM nick buffers like
@@ -206,6 +224,78 @@ bool ircCaseEquals(string a, string b, IrcCaseMapping mapping) @safe pure nothro
     foreach (i, char c; a)
         if (foldIrcCaseChar(c, mapping) != foldIrcCaseChar(b[i], mapping)) return false;
     return true;
+}
+
+/// IRC mask match (`*` runs, `?` one char, `\` quotes the next char),
+/// folding both sides per the negotiated CASEMAPPING. Shared by the
+/// bouncer's VERSION/ADMIN target routing and LIST mask conditions, so
+/// every layer agrees what `*!*@*` means. No allocation, no exceptions.
+bool ircMaskMatch(string mask, string value, IrcCaseMapping mapping) @safe pure nothrow @nogc {
+    size_t m = 0;
+    size_t v = 0;
+    size_t starM = size_t.max;
+    size_t starV = 0;
+    while (v < value.length) {
+        if (m < mask.length) {
+            const mc = mask[m];
+            if (mc == '\\' && m + 1 < mask.length) {
+                // Escaped char matches literally (including `\*`/`\?`).
+                if (foldIrcCaseChar(mask[m + 1], mapping)
+                        == foldIrcCaseChar(value[v], mapping)) {
+                    m += 2;
+                    v++;
+                    continue;
+                }
+            } else if (mc == '*') {
+                while (m < mask.length && mask[m] == '*') m++;
+                if (m >= mask.length) return true;
+                starM = m;
+                starV = v;
+                continue;
+            } else if (mc == '?') {
+                m++;
+                v++;
+                continue;
+            } else if (foldIrcCaseChar(mc, mapping)
+                    == foldIrcCaseChar(value[v], mapping)) {
+                m++;
+                v++;
+                continue;
+            }
+        }
+        // Mismatch (or mask exhausted): backtrack to the last star.
+        if (starM == size_t.max) return false;
+        starV++;
+        v = starV;
+        m = starM;
+    }
+    while (m < mask.length && mask[m] == '*') m++;
+    return m >= mask.length;
+}
+
+@("ircMaskMatch covers wildcards, escapes and casemapping")
+unittest {
+    enum ascii = IrcCaseMapping.ascii;
+    enum rfc = IrcCaseMapping.rfc1459;
+    assert(ircMaskMatch("*", "", ascii));
+    assert(ircMaskMatch("*", "anything", ascii));
+    assert(ircMaskMatch("*!*@*", "n!u@h", ascii));
+    assert(!ircMaskMatch("*!*@*", "nouh", ascii));
+    assert(ircMaskMatch("a?c", "abc", ascii));
+    assert(!ircMaskMatch("a?c", "ac", ascii));
+    assert(!ircMaskMatch("a?c", "abbc", ascii));
+    assert(ircMaskMatch(`a\*b`, "a*b", ascii));
+    assert(!ircMaskMatch(`a\*b`, "aXb", ascii));
+    assert(ircMaskMatch(`a\?b`, "a?b", ascii));
+    assert(ircMaskMatch(`a\\b`, `a\b`, ascii));
+    assert(ircMaskMatch("NICK", "nick", ascii));
+    assert(ircMaskMatch("NICK", "nick", rfc));
+    assert(ircMaskMatch("*[*", "a{b", rfc));
+    assert(!ircMaskMatch("*[*", "a{b", ascii));
+    assert(!ircMaskMatch("a", "ab", ascii));
+    assert(!ircMaskMatch("ab", "a", ascii));
+    assert(ircMaskMatch("", "", ascii));
+    assert(!ircMaskMatch("", "a", ascii));
 }
 
 string foldIrcName(string name, IrcCaseMapping mapping) @trusted pure {

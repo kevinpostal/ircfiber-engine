@@ -7,7 +7,7 @@
 /// Run with: `make parser-test`.
 module parser_test;
 
-import std.algorithm : startsWith;
+import std.algorithm : startsWith, canFind;
 import std.stdio : stderr, writeln;
 import std.string : indexOf;
 import std.uuid : parseUUID, randomUUID;
@@ -461,6 +461,92 @@ void runLineBoundTests() {
     check!("line bound: past cap rejected")(threw("a".replicate(MAX_UNTERMINATED_LINE_BYTES + 1)));
 }
 
+/// Step-1 wire vectors: verbs fold post-parse, runs of spaces collapse,
+/// the trailing is one normal last param, `k=` and bare `k` both read as
+/// present-with-"" (presence via hasTag), empty/whitespace lines stay
+/// ignorable.
+void runModernVectors() {
+    stderr.writeln("\n[modern] verbs, spacing, trailing, tags");
+    auto cfg = mkConfig();
+    {
+        auto e = parseIRCLinePublic(":n!u@h privmsg #c :hi", cfg);
+        check!("lowercase verb folds")(e.command == "PRIVMSG", e.command);
+    }
+    {
+        auto e = parseIRCLinePublic(":srv 001 me :welcome", cfg);
+        check!("numeric verb untouched")(e.command == "001", e.command);
+    }
+    {
+        auto e = parseIRCLinePublic("PING   :tok", cfg);
+        check!("multi-space: no empty params")(e.getParams() == ["tok"]);
+        check!("multi-space: trailing kept")(e.text == "tok", e.text);
+    }
+    {
+        auto e = parseIRCLinePublic(":n!u@h PRIVMSG  #c   :hi there", cfg);
+        check!("multi-space middles collapse")(e.getParams() == ["#c", "hi there"]);
+    }
+    {
+        auto e = parseIRCLinePublic("COMMAND a b :c d", cfg);
+        check!("trailing is one last param")(e.getParams() == ["a", "b", "c d"]);
+    }
+    {
+        auto e = parseIRCLinePublic("@k= :n PRIVMSG #c :hi", cfg);
+        check!("k= present")(e.hasTag("k") && e.getTag("k") == "");
+        check!("missing absent")(!e.hasTag("nope"));
+    }
+    {
+        auto e = parseIRCLinePublic("@bare :n PRIVMSG #c :hi", cfg);
+        check!("bare tag present")(e.hasTag("bare"));
+    }
+    {
+        auto e = parseIRCLinePublic("", cfg);
+        check!("empty line: empty command")(e.command == "");
+    }
+    {
+        auto e = parseIRCLinePublic("   ", cfg);
+        check!("whitespace-only: empty command")(e.command == "");
+    }
+    {
+        auto e = parseIRCLinePublic(":irc.example.org 105 Zod NICKLEN=30 :implementation-specific prose", cfg);
+        check!("105: tokens exclude prose")(e.text == "NICKLEN=30", e.text);
+        check!("105: command kept")(e.command == "105", e.command);
+    }
+}
+
+/// Lines captured verbatim from a live InspIRCd 4.12 session (loopback,
+/// 2026-12-05): the empty-EXTBAN 005, a WHOX 354 row, a lone 337 and a
+/// 472 with a non-channel middle param.
+void runLiveVectors() {
+    stderr.writeln("\n[live] InspIRCd 4.12 captures");
+    auto cfg = mkConfig();
+    {
+        auto e = parseIRCLinePublic(
+            ":irc.example.com 005 p9 AWAYLEN=200 CASEMAPPING=ascii CHANLIMIT=#:20 " ~
+            "CHANMODES=b,k,l,imnpst CHANNELLEN=60 CHANTYPES=# ELIST=CMNTU EXTBAN=, " ~
+            "HOSTLEN=64 KEYLEN=30 KICKLEN=300 LINELEN=512 :are supported by this server", cfg);
+        check!("live 005: empty EXTBAN value kept")(e.getParams().canFind("EXTBAN=,"));
+        check!("live 005: prose excluded")(e.text.indexOf("are supported") < 0, e.text);
+        check!("live 005: tokens shown")(e.text.indexOf("EXTBAN=,") >= 0, e.text);
+    }
+    {
+        auto e = parseIRCLinePublic(
+            ":irc.example.com 354 probe1 152 #t1 probe1 127.0.0.1 probe1 H@ 0 :Probe User", cfg);
+        check!("live 354: channel from middle param")(e.channel == "#t1", e.channel);
+        check!("live 354: realname trailing")(e.text == "Probe User", e.text);
+    }
+    {
+        auto e = parseIRCLinePublic(":irc.example.com 337 probe1 :End of INVITE list", cfg);
+        check!("live 337: command kept")(e.command == "337", e.command);
+        check!("live 337: text kept")(e.text == "End of INVITE list", e.text);
+    }
+    {
+        auto e = parseIRCLinePublic(
+            ":irc.example.com 472 probe1 I :is not a recognised channel mode.", cfg);
+        check!("live 472: no phantom channel")(e.channel.length == 0, e.channel);
+        check!("live 472: middle param kept")(e.getParams()[1] == "I");
+    }
+}
+
 int main() {
     stderr.writeln("ircfiber.irc.parser smoke tests");
     runDefensiveTests();
@@ -472,6 +558,8 @@ int main() {
     runBatchTests();
     runChannelListTests();
     runChannelDerivationTests();
+    runModernVectors();
+    runLiveVectors();
     stderr.writeln("\n", passed, " passed, ", failed, " failed");
     return failed == 0 ? 0 : 1;
 }
