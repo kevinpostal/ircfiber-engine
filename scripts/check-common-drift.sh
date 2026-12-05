@@ -36,7 +36,22 @@ clone_peer() {
   echo "Cloning $OTHER_NAME/main (sparse: common/)..."
   rm -rf "$PEER"
   git clone --quiet --depth 1 --no-tags --filter=blob:none --sparse "$OTHER_URL" "$PEER"
-  git -C "$PEER" sparse-checkout set common
+  local entry mode pin
+  entry=$(git -C "$PEER" ls-tree HEAD common)
+  mode=${entry%% *}
+  if [ "$mode" = "160000" ]; then
+    # The peer moved common/ into a submodule (the public ircfiber-common repo):
+    # compare against the exact commit it pins rather than a directory.
+    pin=$(awk '{print $3}' <<< "$entry")
+    echo "$OTHER_NAME common is a submodule at ${pin:0:12}; fetching it from ircfiber-common..."
+    mkdir -p "$PEER/common"
+    git -C "$PEER/common" init --quiet
+    git -C "$PEER/common" fetch --quiet --depth 1 --no-tags \
+      "${COMMON_REPO_URL:-https://github.com/kevinpostal/ircfiber-common.git}" "$pin"
+    git -C "$PEER/common" checkout --quiet FETCH_HEAD
+  else
+    git -C "$PEER" sparse-checkout set common
+  fi
 }
 
 if [[ "${1:-}" == "--fetch" ]]; then
