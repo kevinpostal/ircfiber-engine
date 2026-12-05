@@ -326,6 +326,21 @@ void runIsupportTests() {
         check!("parser boundary flag: absent from compact JSON")(e.toCompactJson() == compact);
     }
     {
+        auto e = parseIRCLinePublic(":irc.example.org 405 Zod #extra :Join refused", cfg);
+        auto rawCompact = e.toCompactJson();
+        check!("JOIN failure: raw 405 has no classified cause")(("jf" in rawCompact) is null);
+        e.joinFailedChannelLimit = true;
+        auto classified = e.toCompactJson();
+        check!("JOIN failure: classified compact field is exact")(
+            classified["jf"].toString() == `{"cause":"channel-limit"}`);
+        e.persistChannelIntent = true;
+        e.channelIntentCaptured = true;
+        check!("JOIN failure: internal intent evidence stays private")(e.toCompactJson() == classified);
+        e.command = "500";
+        auto throttle = e.toCompactJson();
+        check!("JOIN failure: unrelated numeric cannot carry a capacity cause")(("jf" in throttle) is null);
+    }
+    {
         auto e = parseIRCLinePublic(":nick!u@h PRIVMSG #chan :", cfg);
         check!("empty trailing: flag is set")(e.hasTrailingParam);
         check!("empty trailing: parameter is preserved")(e.getParams() == ["#chan", ""]);

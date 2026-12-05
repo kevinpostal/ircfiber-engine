@@ -121,6 +121,8 @@ struct NativeQuietMarker {
     bool unresolved;
 }
 
+enum MAX_JOIN_CAPACITY_DENIALS = 64;
+
 /// Everything the next engine needs to keep a held socket *functionally*
 /// the same session. State owned by the IRC server (nick registration,
 /// JOIN list, cap negotiation) is preserved by the socket itself; this is
@@ -172,6 +174,9 @@ struct SessionSnapshot {
     /// to channelState's reconnect intent.
     string[] confirmedChannels;
     string[] joinsAwaitingConfirm;
+    /// Admission outcomes for this socket only, never saved channel intent.
+    string[] joinCapacityDenials;
+    bool joinCapacityDenialsFull;
     bool[string] automaticJoins;
     string[] initialAutomaticJoins;
     /// Target facts captured at JOIN/PART admission on this retained socket.
@@ -368,6 +373,9 @@ Json toJSON(ref SessionSnapshot s) {
     j["bncPendingWrites"] = ownedWrites;
     j["confirmedChannels"] = jsonArrayOf(s.confirmedChannels);
     j["joinsAwaitingConfirm"] = jsonArrayOf(s.joinsAwaitingConfirm);
+    if (s.joinCapacityDenials.length)
+        j["joinCapacityDenials"] = jsonArrayOf(s.joinCapacityDenials);
+    if (s.joinCapacityDenialsFull) j["joinCapacityDenialsFull"] = true;
     auto automaticJoins = Json.emptyObject;
     foreach (line, retry; s.automaticJoins) automaticJoins[line] = retry;
     j["automaticJoins"] = automaticJoins;
@@ -905,6 +913,21 @@ SessionSnapshot fromJSON(Json j) {
         foreach (v; j["confirmedChannels"]) s.confirmedChannels ~= str(v);
     if (isArr(j["joinsAwaitingConfirm"]))
         foreach (v; j["joinsAwaitingConfirm"]) s.joinsAwaitingConfirm ~= str(v);
+    if (j["joinCapacityDenials"].type != Json.Type.undefined) {
+        const denials = j["joinCapacityDenials"];
+        if (!isArr(denials)) throw new Exception("Invalid JOIN capacity denials");
+        foreach (v; denials) {
+            auto target = str(v);
+            if (s.joinCapacityDenials.length >= MAX_JOIN_CAPACITY_DENIALS
+                    || target.length < 2 || target.length > 512)
+                throw new Exception("Invalid JOIN capacity denial target");
+            foreach (c; target)
+                if (c <= ' ' || c == ',' || c == ':' || c == 0x7f)
+                    throw new Exception("Invalid JOIN capacity denial target");
+            s.joinCapacityDenials ~= target;
+        }
+    }
+    s.joinCapacityDenialsFull = boolean(j["joinCapacityDenialsFull"]);
     if (isObj(j["automaticJoins"]))
         foreach (string line, retry; j["automaticJoins"]) {
             if (s.automaticJoins.length >= 2_000 || retry.type != Json.Type.bool_)

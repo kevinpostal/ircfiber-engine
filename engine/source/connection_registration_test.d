@@ -328,7 +328,9 @@ void main() {
     foreach (check; slowdownWireChecks(slowdownWire)) ok(check.name, check.passed);
     foreach (line; slowdownWire) stderr.writeln("    wire> ", line);
     stderr.writeln("\n[connection.membership] unrecorded channels are recovered from the server");
-    foreach (check; membershipRecoveryWireChecks()) ok(check.name, check.passed);
+    string[] capacityWire;
+    foreach (check; membershipRecoveryWireChecks(capacityWire)) ok(check.name, check.passed);
+    foreach (line; capacityWire) stderr.writeln("    capacity wire> ", line);
     checkRegistrationUnderSaturation();
     historySnapshotRegressionChecks();
     historyCheckpointRegressionChecks();
