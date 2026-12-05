@@ -82,7 +82,8 @@ struct UploadRecord {
         r.thumbUrl = b["thumbUrl"].get!string;
         r.createdAt = b["createdAt"].get!long;
         r.deleted = b["deleted"].get!bool;
-        if (b["local"].type != Bson.Type.undefined)
+        // vibe-d's Bson.opIndex returns Bson(null), never undefined, for a missing key.
+        if (b["local"].type != Bson.Type.null_)
             r.local = b["local"].type == Bson.Type.bool_ && b["local"].get!bool;
         return r;
     }
@@ -288,7 +289,7 @@ unittest {
     const back = UploadRecord.fromBson(b);
     assert(back == r);
     assert(b["deleted"].get!bool == false);
-    assert(b["local"].type == Bson.Type.undefined);
+    assert(b["local"].type == Bson.Type.null_); // key absent
     assert(!back.hasLocalProvenance);
     r.local = true;
     auto managed = UploadRecord.fromBson(r.toBson());
