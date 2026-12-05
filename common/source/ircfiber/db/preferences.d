@@ -442,6 +442,82 @@ struct WelcomeTour {
     }
 }
 
+/// A server folder in the web hub rail: an ordered group of networkIds the
+/// user collapses behind one tile. Synced across the account's devices.
+struct HubFolder {
+    /// Client-generated, unique per account.
+    string id;
+    /// '' = the client's localized default name.
+    string name;
+    /// Member networkIds in display order; a network is in at most one folder.
+    string[] networkIds;
+    bool expanded = true;
+}
+
+enum HUB_FOLDERS_MAX = 64;
+enum HUB_FOLDER_MEMBERS_MAX = 200;
+enum HUB_FOLDER_NAME_CHARS = 40;
+
+/// Validates a client-supplied folder list: drops malformed entries, duplicate
+/// folder ids, networks claimed twice and empty folders, and enforces the
+/// size caps that bound the prefs blob. Never throws.
+HubFolder[] sanitizeHubFolders(Json input) {
+    import std.array : array;
+    import std.conv : to;
+    import std.range : take;
+    import std.utf : byDchar;
+
+    HubFolder[] result;
+    if (input.type != Json.Type.array)
+        return result;
+    bool[string] folderIds;
+    bool[string] claimed;
+    size_t total;
+    foreach (entry; input) {
+        if (result.length >= HUB_FOLDERS_MAX)
+            break;
+        if (entry.type != Json.Type.object)
+            continue;
+        auto idv = "id" in entry;
+        if (idv is null || idv.type != Json.Type.string)
+            continue;
+        const id = idv.get!string;
+        if (id.length == 0 || id.length > 64 || id in folderIds)
+            continue;
+        HubFolder folder;
+        folder.id = id;
+        if (auto nv = "name" in entry) {
+            if (nv.type == Json.Type.string)
+                folder.name = nv.get!string.strip.byDchar.take(HUB_FOLDER_NAME_CHARS).array.to!string;
+        }
+        if (auto mv = "networkIds" in entry) {
+            if (mv.type == Json.Type.array) {
+                foreach (member; *mv) {
+                    if (member.type != Json.Type.string)
+                        continue;
+                    const networkId = member.get!string;
+                    if (networkId.length == 0 || networkId.length > 128 || networkId in claimed)
+                        continue;
+                    if (folder.networkIds.length >= HUB_FOLDER_MEMBERS_MAX || total >= HUB_FOLDERS_MAX * HUB_FOLDER_MEMBERS_MAX)
+                        break;
+                    claimed[networkId] = true;
+                    folder.networkIds ~= networkId;
+                    ++total;
+                }
+            }
+        }
+        if (folder.networkIds.length == 0)
+            continue;
+        if (auto ev = "expanded" in entry) {
+            if (ev.type == Json.Type.bool_)
+                folder.expanded = ev.get!bool;
+        }
+        folderIds[id] = true;
+        result ~= folder;
+    }
+    return result;
+}
+
 /// User preference settings.
 struct UserPreferences {
     /// Pinned channels in "networkId:#channel" format.
@@ -471,6 +547,11 @@ struct UserPreferences {
     /// `pref_update` channel — so reorder changes fan out to every tab/device
     /// in real time.
     string[] networkOrder;
+
+    /// Server folders in the web hub rail (see HubFolder). Full-list replace
+    /// through POST /api/me/hub-folders, fanned out as a `hubFolders`
+    /// pref_update like networkOrder.
+    HubFolder[] hubFolders;
 
     /// IRCCloud-style ignore masks (nick!user@host globs), synced across
     /// devices. One global list (deliberate deviation from IRCCloud's
@@ -613,6 +694,7 @@ struct UserPreferences {
             cc[k] = Json(v);
         j["conversationsCollapsed"] = cc;
         j["networkOrder"] = networkOrder is null ? Json.emptyArray : serializeToJson(networkOrder);
+        j["hubFolders"] = hubFolders is null ? Json.emptyArray : serializeToJson(hubFolders);
         j["ignores"] = ignores is null ? Json.emptyArray : serializeToJson(ignores);
         auto bp = Json.emptyObject;
         foreach (k, v; bufferPrefs)
@@ -750,6 +832,14 @@ struct UserPreferences {
                 p.networkOrder = deserializeJson!(string[])(*no);
             else {
                 logFieldInvalid(userId, "networkOrder", no.type, "array");
+                needsRepair = true;
+            }
+        }
+        if (auto hf = "hubFolders" in json) {
+            if (hf.type == Json.Type.array)
+                p.hubFolders = sanitizeHubFolders(*hf);
+            else {
+                logFieldInvalid(userId, "hubFolders", hf.type, "array");
                 needsRepair = true;
             }
         }
@@ -2204,6 +2294,35 @@ unittest {
     assert(back.networkOrder     == ["net1", "net2"]);
     assert(back.ignores          == ["spammer!*@*", "*!*@bad.host"]);
     assert(back.prefVersion == 11);
+}
+
+@("hubFolders survive a toJson/fromJson round trip and bad entries are dropped")
+unittest {
+    UserPreferences prefs;
+    prefs.hubFolders = [HubFolder("f1", "Work", ["net1", "net2"], false)];
+    auto j = prefs.toJson();
+    const back = UserPreferences.fromJson(j).prefs;
+    assert(back.hubFolders.length == 1);
+    assert(back.hubFolders[0].id == "f1");
+    assert(back.hubFolders[0].name == "Work");
+    assert(back.hubFolders[0].networkIds == ["net1", "net2"]);
+    assert(!back.hubFolders[0].expanded);
+
+    auto raw = parseJsonString(`[
+        {"id":"a","name":"  Keep  ","networkIds":["n1","n2","n1"],"expanded":true},
+        {"id":"a","name":"dup id","networkIds":["n9"]},
+        {"id":"b","networkIds":["n2","n3"]},
+        {"id":"c","networkIds":[]},
+        {"name":"no id","networkIds":["n4"]},
+        42
+    ]`);
+    const clean = sanitizeHubFolders(raw);
+    assert(clean.length == 2, "dup id, empty and malformed entries are dropped");
+    assert(clean[0].name == "Keep");
+    assert(clean[0].networkIds == ["n1", "n2"], "a repeated network is kept once");
+    assert(clean[1].id == "b" && clean[1].networkIds == ["n3"], "a network already claimed by another folder is dropped");
+    assert(clean[1].expanded, "folders default to expanded");
+    assert(sanitizeHubFolders(Json.emptyObject).length == 0);
 }
 
 @("prefsRepo.load self-heals a corrupt blob by deleting the key")

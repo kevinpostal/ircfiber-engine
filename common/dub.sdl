@@ -34,6 +34,15 @@ configuration "contract-test" {
     targetType "library"
     excludedSourceFiles "source/ircfiber/runtime_diagnostic.d"
 }
+
+// Runs only the explicitly allowlisted common contracts, never DB unittests.
+configuration "integration-contract-test" {
+    targetType "executable"
+    targetName "integration-contract-test"
+    mainSourceFile "tests/integration_contract_test.d"
+    excludedSourceFiles "source/ircfiber/runtime_diagnostic.d"
+    versions "VibeUseFibers" "CommonIntegrationTest"
+}
 configuration "unittest" {
     targetType "library"
     versions "VibeUseFibers"
@@ -65,6 +74,14 @@ configuration "egress-admission-redis-test" {
     importPaths "source" "tests"
     mainSourceFile "tests/egress_admission_redis_test.d"
     versions "VibeUseFibers" "EgressAdmissionRedisTest"
+}
+
+configuration "network-write-redis-test" {
+    targetType "executable"
+    targetName "network-write-redis-test"
+    mainSourceFile "tests/network_write_redis_test.d"
+    excludedSourceFiles "source/ircfiber/runtime_diagnostic.d"
+    versions "VibeUseFibers" "RoutingPolicyTest" "NetworkWriteRedisTest"
 }
 
 configuration "services-protocol-test" {

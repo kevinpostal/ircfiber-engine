@@ -589,6 +589,9 @@ struct ControlMessage {
     string reason;
     /// The timestamp in milliseconds
     long timestampMs;
+    /// Only trusted per-network pause/resume entrypoints mark their control.
+    /// Missing or non-boolean metadata never opts routine/legacy work in.
+    bool connectionLifecycle;
 
     /// Converts to JSON
     Json toJson() const {
@@ -600,6 +603,7 @@ struct ControlMessage {
         if (channel.length) j["channel"] = Json(channel);
         if (reason.length) j["reason"] = Json(reason);
         j["timestampMs"] = Json(timestampMs);
+        if (connectionLifecycle) j["connectionLifecycle"] = Json(true);
         return j;
     }
 
@@ -613,6 +617,8 @@ struct ControlMessage {
         if (j["channel"].type != Json.Type.undefined) m.channel = j["channel"].get!string;
         if (j["reason"].type != Json.Type.undefined) m.reason = j["reason"].get!string;
         if (j["timestampMs"].type != Json.Type.undefined) m.timestampMs = j["timestampMs"].get!long;
+        m.connectionLifecycle = j["connectionLifecycle"].type == Json.Type.bool_
+            && j["connectionLifecycle"].get!bool;
         return m;
     }
 }

@@ -767,7 +767,7 @@ final class NetworkRepository {
         static foreach (field; ["name", "sasl", "saslUsername", "saslPassword", "operUsername",
                 "operPassword", "nspass", "commands", "autoJoinChannels", "partedChannels",
                 "nick", "realName", "ident", "disabled", "systemManaged", "autoJoinDelaySeconds",
-                "routing", "avatarUrl", "defaultAvatarUrl", "profileMetadata", "monitoredNicks", "services"]) {
+                "routing", "avatarUrl", "iconUrl", "defaultAvatarUrl", "profileMetadata", "monitoredNicks", "services"]) {
             if (configField!field(before) != configField!field(after)) delta.compare!field(before, after);
         }
         return applyOwnedDelta(before.id, userId, writer, delta);
@@ -801,6 +801,7 @@ final class NetworkRepository {
             "autoJoinDelaySeconds": Bson(config.autoJoinDelaySeconds),
             "routing": config.routing.valid ? Bson.fromJson(config.routing.toJson()) : Bson(null),
             "avatarUrl": Bson(config.avatarUrl),
+            "iconUrl": Bson(config.iconUrl),
             "defaultAvatarUrl": Bson(config.defaultAvatarUrl),
             "profileMetadata": serializeToBson(config.profileMetadata),
             "monitoredNicks": Bson(config.monitoredNicks.map!(n => Bson(n)).array),
@@ -975,6 +976,7 @@ final class NetworkRepository {
             } catch (Exception) {}
             cfg.routing = storedRouting(elem["routing"], cfg.id.toString());
             try { cfg.avatarUrl = elem["avatarUrl"].get!string; } catch (Exception) {}
+            try { cfg.iconUrl = elem["iconUrl"].get!string; } catch (Exception) {}
             try { cfg.defaultAvatarUrl = elem["defaultAvatarUrl"].get!string; } catch (Exception) {}
             try { cfg.profileMetadata = deserializeJson!(string[string])(elem["profileMetadata"]); } catch (Exception) {}
             try { cfg.monitoredNicks = deserializeJson!(string[])(elem["monitoredNicks"]); } catch (Exception) {}
@@ -1015,6 +1017,7 @@ final class NetworkRepository {
                 cfg.id, e.msg);
         }
         try { cfg.avatarUrl = doc["avatarUrl"].get!string; } catch (Exception) {}
+        try { cfg.iconUrl = doc["iconUrl"].get!string; } catch (Exception) {}
         try { cfg.defaultAvatarUrl = doc["defaultAvatarUrl"].get!string; } catch (Exception) {}
         try { cfg.profileMetadata = deserializeBson!(string[string])(doc["profileMetadata"]); } catch (Exception) {}
         try { cfg.monitoredNicks = deserializeBson!(string[])(doc["monitoredNicks"]); } catch (Exception) {}
@@ -1107,6 +1110,20 @@ unittest {
     // A corrupted stored value fails closed to the default.
     doc["services"] = Bson.fromJson(parseJsonString(`{"provider":"anope","managed":true}`));
     assert(NetworkRepository.docToConfig(doc).services.isDefault);
+}
+
+@("NetworkConfig iconUrl survives the Mongo document and Redis cache paths")
+unittest {
+    NetworkConfig cfg;
+    cfg.id = parseUUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    cfg.name = "Iconic";
+    cfg.host = "irc.example.net";
+    cfg.iconUrl = "/avatars/icon.webp";
+    const owner = parseUUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+    assert(NetworkRepository.docToConfig(NetworkRepository.persistedFields(cfg, owner)).iconUrl == cfg.iconUrl);
+    auto cached = NetworkRepository.deserializeNetworkConfigs(
+        parseJsonString(NetworkRepository.serializeNetworkConfigs([cfg]).toString()));
+    assert(cached.length == 1 && cached[0].iconUrl == cfg.iconUrl);
 }
 
 @("Saved routing round-trips Mongo and Redis without widening the route order")

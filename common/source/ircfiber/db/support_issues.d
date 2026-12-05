@@ -38,6 +38,13 @@ bool isFinishedStatus(string status) pure nothrow @safe @nogc {
     return status == "resolved" || status == "closed";
 }
 
+/// True for task records filed to Jira (post-cutover): kind="task" with a
+/// stored Jira key. Pre-cutover records have an empty `jiraKey` and never
+/// call Jira on read or mutate.
+bool isJiraTask(const SupportIssueRecord rec) pure nothrow @safe @nogc {
+    return rec.kind == "task" && rec.jiraKey.length > 0;
+}
+
 /// Returns the string field `key` of `b`, or "" when absent / not a string.
 private string bsonStr(Bson b, string key) @trusted {
     auto v = b[key];
@@ -203,6 +210,9 @@ struct SupportIssueRecord {
     string assigneeId;
     /// Assigned admin username ("" = unassigned).
     string assigneeUsername;
+    /// Jira key (e.g. `IRCF-123`) for kind="task" records filed after the
+    /// Jira cutover; empty on pre-cutover records, which never call Jira.
+    string jiraKey;
     /// Upload URLs (screenshots), at most 3.
     string[] attachments;
     /// Client diagnostics.
@@ -242,6 +252,7 @@ struct SupportIssueRecord {
             "kind": Bson(kind), "title": Bson(title), "body": Bson(body_),
             "status": Bson(status), "priority": Bson(priority),
             "assigneeId": Bson(assigneeId), "assigneeUsername": Bson(assigneeUsername),
+            "jiraKey": Bson(jiraKey),
             "attachments": Bson(attachments.map!(a => Bson(a)).array),
             "context": context.toBson(),
             "comments": Bson(comments.map!(c => c.toBson()).array),
@@ -269,6 +280,7 @@ struct SupportIssueRecord {
         r.priority = bsonStr(b, "priority");
         r.assigneeId = bsonStr(b, "assigneeId");
         r.assigneeUsername = bsonStr(b, "assigneeUsername");
+        r.jiraKey = bsonStr(b, "jiraKey");
         auto att = b["attachments"];
         if (att.type == Bson.Type.array)
             foreach (item; att.byValue)
@@ -566,6 +578,14 @@ final class SupportIssueRepository {
     /// Live issue by human number, or init when absent or trashed.
     SupportIssueRecord getByNumber(long n) @trusted {
         auto doc = collection.findOne(Bson(["number": Bson(n), "deletedAt": liveMatch()]));
+        if (doc.isNull) return SupportIssueRecord.init;
+        return SupportIssueRecord.fromBson(doc);
+    }
+
+    /// Live issue by Jira key (e.g. `IRCF-123`), or init when absent or trashed.
+    SupportIssueRecord getByJiraKey(string key) @trusted {
+        if (key.length == 0) return SupportIssueRecord.init;
+        auto doc = collection.findOne(Bson(["jiraKey": Bson(key), "deletedAt": liveMatch()]));
         if (doc.isNull) return SupportIssueRecord.init;
         return SupportIssueRecord.fromBson(doc);
     }

@@ -1,21 +1,33 @@
 module ircfiber.network_write_gate;
 
+import std.conv : to;
 import std.uuid : randomUUID;
 import vibe.data.bson : Bson;
 import vibe.db.redis.redis : RedisDatabase;
 import ircfiber.db.mongo : AppMongoConnection;
+import ircfiber.logging : logJsonMap;
 import ircfiber.storage.redis : RedisStorage;
 
 /// Shared with the offline collector. Uncertain writers have no lease: only
 /// a positively acknowledged completion permits removal of their token.
 enum NETWORK_WRITE_EXCLUSION_KEY = "irc:holder:maintenance:write-exclusion";
 enum NETWORK_WRITERS_KEY = "irc:holder:maintenance:writers";
-enum NETWORK_WRITER_LIMIT = 256;
+enum NETWORK_WRITER_LIMIT = 512;
+enum NETWORK_CONNECTION_RESERVE = 16;
+
+/// Only explicit connection lifecycle call sites can consume the bounded
+/// reserve. All writers occupy the same roster for holder maintenance.
+enum NetworkWriteAdmission { standard, connectionLifecycle }
 
 enum NETWORK_WRITER_BEGIN_SCRIPT = q"LUA
 if redis.call('EXISTS', KEYS[1]) ~= 0 then return {'maintenance'} end
-if redis.call('SCARD', KEYS[2]) >= 256 then return {'saturated'} end
+local limit = tonumber(ARGV[2])
+local ordinary = tonumber(ARGV[3])
+if not limit or not ordinary then return {'invalid'} end
+local writers = redis.call('SCARD', KEYS[2])
+if writers >= limit then return {'saturated'} end
 if redis.call('SADD', KEYS[2], ARGV[1]) ~= 1 then return {'collision'} end
+if writers >= ordinary then return {'reserved'} end
 return {'admitted'}
 LUA";
 
@@ -49,25 +61,42 @@ struct NetworkWriter {
     private RedisDatabase db;
     private string token;
     private bool confirmed;
+    private bool reserved;
     private size_t unconfirmed;
     @disable this(this);
 
-    private this(RedisDatabase db) {
+    /// True only when this operation could not have used an ordinary slot.
+    bool borrowedConnectionSlot() const @property { return reserved; }
+
+    private this(RedisDatabase db, NetworkWriteAdmission admission) {
         this.db = db;
         token = randomUUID().toString();
+        const limit = admission == NetworkWriteAdmission.connectionLifecycle
+            ? NETWORK_WRITER_LIMIT + NETWORK_CONNECTION_RESERVE : NETWORK_WRITER_LIMIT;
+        string state;
         try {
             auto result = db.eval!string(NETWORK_WRITER_BEGIN_SCRIPT,
-                [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], token);
-            if (result.empty) throw new NetworkWriteUnavailableException("network_write_unavailable");
-            const state = result.front.idup;
-            if (state == "maintenance") throw new NetworkWriteUnavailableException();
-            if (state != "admitted") throw new NetworkWriteUnavailableException("network_write_unavailable");
-        } catch (NetworkWriteUnavailableException e) { throw e; }
-        catch (Exception) {
-            // Admission may have committed before its reply was lost. Do not
-            // SREM here, even though Mongo has not yet been dispatched.
-            throw new NetworkWriteUnavailableException("network_write_unavailable");
+                [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY],
+                [token, limit.to!string, NETWORK_WRITER_LIMIT.to!string]);
+            version (RoutingPolicyTest) {
+                if (networkWriterAdmissionRepliedForTest !is null) networkWriterAdmissionRepliedForTest(token);
+            }
+            if (!result.empty) state = result.front.idup;
+        } catch (Exception) {
+            // Treat a lost reply like any other unrecognized acknowledgement.
         }
+        switch (state) {
+            case "maintenance": throw new NetworkWriteUnavailableException();
+            case "admitted": return;
+            case "reserved": reserved = true; return;
+            case "saturated", "collision", "invalid": break;
+            default:
+                // Did not establish ownership. Do not remove this token even
+                // though no canonical effect has been dispatched yet.
+                warnWriterUncertainty(token, "admission_ack_uncertain");
+                break;
+        }
+        throw new NetworkWriteUnavailableException("network_write_unavailable");
     }
 
     private void beginStep() {
@@ -77,12 +106,33 @@ struct NetworkWriter {
     }
 
     ~this() {
-        if (!confirmed) return;
-        // Failed/ambiguous removal conservatively retains evidence. Never mask
-        // an acknowledged Mongo write with an unrelated Redis/cache failure.
-        try db.srem(NETWORK_WRITERS_KEY, token);
-        catch (Exception) {}
+        if (!confirmed) {
+            if (unconfirmed) warnWriterUncertainty(token, "effect_ack_uncertain");
+            return;
+        }
+        // Releasing this exact token is idempotent; only retry bookkeeping,
+        // never the effects. Zero removals is also a valid acknowledgement.
+        foreach (attempt; 0 .. 2) {
+            try {
+                version (RoutingPolicyTest) {
+                    if (networkWriterReleasingForTest !is null) networkWriterReleasingForTest(token);
+                }
+                db.srem(NETWORK_WRITERS_KEY, token);
+                return;
+            } catch (Exception) {
+                // Do not mask an acknowledged application result.
+            }
+        }
+        warnWriterUncertainty(token, "release_ack_uncertain");
     }
+}
+
+private void warnWriterUncertainty(string token, string reason) {
+    // A missing acknowledgement is not proof that a token is still present.
+    // Keep the underlying exception (which may contain payloads) out of logs.
+    try logJsonMap("warn", "network-writer", "Network writer record may remain",
+        ["writer": token, "reason": reason]);
+    catch (Exception) {} // Diagnostics cannot change the application outcome.
 }
 
 /// Admit before the first effect and retain ownership across every fiber yield.
@@ -90,19 +140,21 @@ struct NetworkWriter {
 /// it cannot close the gate between this operation's acknowledged steps.
 /// Canonical effects must use the tracked mutation helpers and must not escape
 /// into a detached task. Validate consumer inputs before entering this scope.
-T runNetworkWrite(T)(RedisStorage redis, scope T delegate(ref NetworkWriter) body) {
+T runNetworkWrite(T)(RedisStorage redis, scope T delegate(ref NetworkWriter) body,
+        NetworkWriteAdmission admission = NetworkWriteAdmission.standard) {
     if (redis is null || redis.getClient() is null)
         throw new NetworkWriteUnavailableException("network_write_unavailable");
     static if (is(T == void)) {
-        runNetworkWrite!T(redis.getDb(), body);
+        runNetworkWrite!T(redis.getDb(), body, admission);
     } else {
-        return runNetworkWrite!T(redis.getDb(), body);
+        return runNetworkWrite!T(redis.getDb(), body, admission);
     }
 }
 
 /// Reuse an already connected database without allocating another connection.
-T runNetworkWrite(T)(RedisDatabase db, scope T delegate(ref NetworkWriter) body) {
-    auto writer = NetworkWriter(db);
+T runNetworkWrite(T)(RedisDatabase db, scope T delegate(ref NetworkWriter) body,
+        NetworkWriteAdmission admission = NetworkWriteAdmission.standard) {
+    auto writer = NetworkWriter(db, admission);
     // A domain/read failure is not an in-flight mutation. Only tracked,
     // unacknowledged effects retain evidence, including on exceptional exits.
     scope (exit) writer.confirmed = writer.unconfirmed == 0;
@@ -231,6 +283,8 @@ private bool nonnegativeCount(Bson value) {
 version (RoutingPolicyTest) {
     /// Deterministic fiber barrier after real Redis admission, before dispatch.
     void delegate(string token) networkMutationAdmittedForTest;
+    void delegate(string token) networkWriterAdmissionRepliedForTest;
+    void delegate(string token) networkWriterReleasingForTest;
     void delegate() networkMutationRepliedForTest;
     void delegate(ref Bson reply) networkMutationReplyObservedForTest;
     void delegate() networkRedisMutationRepliedForTest;
