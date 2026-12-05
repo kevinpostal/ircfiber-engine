@@ -19,7 +19,8 @@ import ircfiber.storage.redis : RedisStorage;
 import ircfiber.redis.protocol : RedisKeys;
 import ircfiber.db.user : idInFilters;
 import ircfiber.network_write_gate : NetworkWriter, runNetworkWrite, runNetworkMutation,
-    runNetworkRedisMutation, retainNetworkWriteUncertainty, NetworkWriteUnavailableException;
+    runNetworkRedisMutation, retainNetworkWriteUncertainty, NetworkWriteUnavailableException,
+    replyCodeIs;
 
 version (RoutingPolicyTest) {
     /// Called by the guarded real-Mongo/Redis runner with its explicit URI.
@@ -554,7 +555,7 @@ final class NetworkRepository {
             command["new"] = Bson(true);
             const reply = runNetworkMutation(writer, command);
             if (reply["ok"].get!double != 1.0) {
-                if (reply["code"].type == Bson.Type.undefined || reply["code"].get!int != 11000)
+                if (!replyCodeIs(reply, 11000))
                     throw new Ipv6IdentityException("Mongo rejected IPv6 identity reservation");
             } else {
                 auto reserved = reply["value"];

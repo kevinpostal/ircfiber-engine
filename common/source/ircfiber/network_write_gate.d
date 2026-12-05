@@ -250,7 +250,7 @@ private Bson runAdmittedNetworkMutation(ref NetworkWriter writer, Bson command, 
     // no operation remains in flight. Preserve the allocator's retry protocol.
     if (kind == MutationKind.reserve && cleanErrors
             && numeric(reply["ok"]) && reply["ok"].to!double == 0
-            && numeric(reply["code"]) && reply["code"].to!double == 11000) {
+            && replyCodeIs(reply, 11000)) {
         --writer.unconfirmed;
         return reply;
     }
@@ -258,7 +258,7 @@ private Bson runAdmittedNetworkMutation(ref NetworkWriter writer, Bson command, 
         throw new NetworkMutationException(reply);
     if ((kind == MutationKind.update && (!nonnegativeCount(reply["n"]) || !nonnegativeCount(reply["nModified"])))
             || (kind == MutationKind.delete_ && !nonnegativeCount(reply["n"]))
-            || (kind == MutationKind.reserve && reply["value"].type == Bson.Type.undefined))
+            || (kind == MutationKind.reserve && !hasKey(reply, "value")))
         throw new NetworkMutationException(reply);
     --writer.unconfirmed;
     return reply;
@@ -266,6 +266,23 @@ private Bson runAdmittedNetworkMutation(ref NetworkWriter writer, Bson command, 
 
 private bool numeric(Bson value) {
     return value.type == Bson.Type.int_ || value.type == Bson.Type.long_ || value.type == Bson.Type.double_;
+}
+
+/// True when `object` carries `key`, even with an explicit null value.
+/// vibe-d's Bson.opIndex returns Bson(null), never undefined, for a missing
+/// key, so `object[key].type == Bson.Type.undefined` can never detect absence.
+bool hasKey(Bson object, string key) {
+    if (object.type != Bson.Type.object) return false;
+    foreach (k, v; object.byKeyValue)
+        if (k == key) return true;
+    return false;
+}
+
+/// True when a Mongo command reply's `code` is a numeric error code equal to
+/// `code`. A missing, null or non-numeric code never matches.
+bool replyCodeIs(Bson reply, int code) {
+    const value = reply["code"];
+    return numeric(value) && value.to!double == code;
 }
 
 private bool nonnegativeCount(Bson value) {
@@ -288,4 +305,34 @@ version (RoutingPolicyTest) {
     void delegate() networkMutationRepliedForTest;
     void delegate(ref Bson reply) networkMutationReplyObservedForTest;
     void delegate() networkRedisMutationRepliedForTest;
+}
+
+@("hasKey tells a missing key from an explicit null")
+unittest {
+    auto reply = Bson.emptyObject;
+    reply["ok"] = Bson(1.0);
+    reply["value"] = Bson(null);
+    assert(hasKey(reply, "value"));
+    assert(hasKey(reply, "ok"));
+    assert(!hasKey(reply, "code"));
+    assert(reply["code"].type == Bson.Type.null_); // why `== undefined` cannot work
+    assert(!hasKey(Bson(null), "value"));
+}
+
+@("replyCodeIs matches only a numeric code equal to the expectation")
+unittest {
+    auto reply = Bson.emptyObject;
+    assert(!replyCodeIs(reply, 11000)); // missing code
+    reply["code"] = Bson(null);
+    assert(!replyCodeIs(reply, 11000));
+    reply["code"] = Bson("11000");
+    assert(!replyCodeIs(reply, 11000)); // numeric text is not a code
+    reply["code"] = Bson(11001);
+    assert(!replyCodeIs(reply, 11000));
+    reply["code"] = Bson(11000);
+    assert(replyCodeIs(reply, 11000));
+    reply["code"] = Bson(11000L);
+    assert(replyCodeIs(reply, 11000));
+    reply["code"] = Bson(11000.0);
+    assert(replyCodeIs(reply, 11000));
 }
