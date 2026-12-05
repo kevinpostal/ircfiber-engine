@@ -1,7 +1,7 @@
 module ircfiber.irc.parser;
 
 import std.array : join;
-import std.string : indexOf, startsWith, split;
+import std.string : indexOf, startsWith, split, toUpper;
 import std.uuid : parseUUID;
 import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.models.network : NetworkConfig;
@@ -153,9 +153,14 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
         line = to!string(line.filter!(c => c != '\0').array);
     }
 
-    // Cap input length. RFC 2812 limits lines to 512 bytes including
-    // CRLF; we cap at 8 KiB to allow long MOTDs and CAP LS values
-    // while still bounding memory under hostile input.
+    // Cap input length. Protocol framing is 512 bytes incl. CRLF, plus
+    // 8191 (client) / 4096 (server) extra while message-tags is
+    // negotiated; over-limit input from a server is truncated here with
+    // a warn (never a throw — hostile input must not kill the engine),
+    // and over-long downstream client lines are closed with ERROR by the
+    // bouncer listener (bnc/listener.d `frame`), which is the documented
+    // over-limit policy on both layers. The 8 KiB headroom covers long
+    // MOTDs and CAP LS bursts while bounding memory.
     enum MAX_LINE_LEN = 8 * 1024;
     if (line.length > MAX_LINE_LEN) {
         logJsonMap("warn", "protocol",
@@ -234,8 +239,22 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
 
     auto parts = line.split(" ");
     if (parts.length > 0) {
-        event.command = parts[0];
-        if (parts.length > 1) event.setParams(parts[1 .. $]);
+        // Verbs are case-insensitive (RFC 2812 §2.3.1): fold post-parse
+        // so every `switch (event.command)` sees one spelling. The scan
+        // avoids an allocation for the common all-upper verb; numerics
+        // never contain lowercase and pass through untouched.
+        string verb = parts[0];
+        foreach (c; verb)
+            if (c >= 'a' && c <= 'z') { verb = verb.toUpper(); break; }
+        event.command = verb;
+        if (parts.length > 1) {
+            // Runs of spaces are one separator on the wire, never empty
+            // middle params.
+            string[] middles;
+            middles.reserve(parts.length - 1);
+            foreach (p; parts[1 .. $]) if (p.length) middles ~= p;
+            event.setParams(middles);
+        }
     }
 
     if (event.hasTrailingParam) {
@@ -247,7 +266,9 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
 
     // Display only ISUPPORT tokens: the recipient and any wire trailing
     // parameter are not tokens, regardless of the trailer's contents.
-    if (event.command == "005") {
+    // 105 shares the grammar for display but is never applied (it
+    // describes another server; see the 105 case in processEvent).
+    if (event.command == "005" || event.command == "105") {
         auto p = event.getParams();
         auto end = p.length;
         if (event.hasTrailingParam && end > 0) --end;

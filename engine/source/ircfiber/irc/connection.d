@@ -30,7 +30,7 @@ import vibe.stream.operations : IOMode;
 import core.time : Duration, dur, msecs, seconds, minutes;
 
 import ircfiber.models.irc_event : IRCRawEvent;
-import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey;
+import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey, saslMechanismName;
 import ircfiber.default_network : DEFAULT_FIBER_HOST;
 import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken;
 import ircfiber.irc.routing_policy_store : loadEffectiveRoutingPolicy;
@@ -162,6 +162,10 @@ private immutable string[] DESIRED_CAPS_BASE = [
     "draft/extended-isupport",
     "draft/oper-tag",
     "draft/account-registration",
+    // Draft UTF8ONLY: we already emit only valid UTF-8 (inbound lines
+    // are sanitized whole in popInboundLine, outbound tags escaped),
+    // so promising it is safe; it rides the drafts REQ above.
+    "UTF8ONLY",
 ];
 
 private immutable string[] DESIRED_CAPS_SASL = ["sasl"];
@@ -4221,6 +4225,88 @@ private char prefixForModeChar(char m) @safe pure nothrow @nogc {
     }
 }
 
+/// Mode letters of a negotiated PREFIX value (`(ov)@+` → `ov`).
+private string prefixModeLetters(string prefix) @safe pure nothrow @nogc {
+    if (prefix.length < 4 || prefix[0] != '(') return "";
+    const close = prefix.indexOf(")");
+    if (close < 2 || close + 1 >= prefix.length) return "";
+    return prefix[1 .. close];
+}
+
+/// Glyph for a prefix mode letter from the negotiated PREFIX
+/// (`(qaohv)~&@%+`: letter at i ↔ symbol at i). Falls back to the
+/// conventional table when the server sent no (or a malformed) PREFIX.
+private char prefixCharForMode(char m, string prefix) @safe pure nothrow @nogc {
+    if (prefix.length > 0 && prefix[0] == '(') {
+        const close = prefix.indexOf(")");
+        if (close > 1 && close + 1 < prefix.length) {
+            const modes = prefix[1 .. close];
+            const symbols = prefix[close + 1 .. $];
+            foreach (i, c; modes)
+                if (c == m) return i < symbols.length ? symbols[i] : '\0';
+            return '\0';
+        }
+    }
+    return prefixForModeChar(m);
+}
+
+/// Whether a channel MODE letter consumes the next parameter. PREFIX
+/// modes always do (they act as type B); otherwise the negotiated
+/// CHANMODES groups decide (A/B always, C on set, D never). A server
+/// that also lists a PREFIX mode in CHANMODES is buggy — the PREFIX
+/// rule claims it first. Unknown letters consume nothing: a phantom
+/// roster target is worse than a missed prefix flip (NAMES repairs it).
+private bool modeConsumesParam(char m, bool adding, string chanModes, string prefix) @safe pure nothrow @nogc {
+    foreach (c; prefixModeLetters(prefix))
+        if (c == m) return true;
+    if (!prefixModeLetters(prefix).length) {
+        // No usable PREFIX advertised: the conventional set still acts as B.
+        if (prefixForModeChar(m) != '\0') return true;
+    }
+    // CHANMODES=A,B,C,D — only the first four groups matter.
+    size_t group;
+    size_t i;
+    while (i <= chanModes.length) {
+        size_t j = i;
+        while (j < chanModes.length && chanModes[j] != ',') j++;
+        bool hit;
+        foreach (k; i .. j) if (chanModes[k] == m) { hit = true; break; }
+        if (hit) {
+            if (group < 2) return true;
+            if (group == 2) return adding;
+            return false;
+        }
+        if (++group > 3) break;
+        i = j + 1;
+    }
+    return false;
+}
+
+@("modeConsumesParam follows PREFIX then CHANMODES groups")
+unittest {
+    assert(modeConsumesParam('o', true, "b,k,l,imnpst", "(ov)@+"));
+    assert(modeConsumesParam('v', false, "b,k,l,imnpst", "(ov)@+"));
+    assert(modeConsumesParam('b', false, "b,k,l,imnpst", "(ov)@+"));
+    assert(modeConsumesParam('k', false, "b,k,l,imnpst", "(ov)@+"));
+    assert(modeConsumesParam('l', true, "b,k,l,imnpst", "(ov)@+"));
+    assert(!modeConsumesParam('l', false, "b,k,l,imnpst", "(ov)@+"));
+    assert(!modeConsumesParam('m', true, "b,k,l,imnpst", "(ov)@+"));
+    assert(!modeConsumesParam('Z', true, "b,k,l,imnpst", "(ov)@+"));
+    // PREFIX claims its letters even when CHANMODES also lists them.
+    assert(modeConsumesParam('o', false, "o,k,l,im", "(ov)@+"));
+    // No usable PREFIX: the conventional set still acts as B.
+    assert(modeConsumesParam('o', false, "b,k,l,imnpst", ""));
+    assert(!modeConsumesParam('l', false, "b,k,l,imnpst", ""));
+    assert(prefixCharForMode('o', "(qaohv)~&@%+") == '@');
+    assert(prefixCharForMode('q', "(qaohv)~&@%+") == '~');
+    assert(prefixCharForMode('v', "(ov)@+") == '+');
+    assert(prefixCharForMode('o', "") == '@');
+    assert(prefixCharForMode('Z', "(ov)@+") == '\0');
+    assert(prefixModeLetters("(ov)@+") == "ov");
+    assert(prefixModeLetters("") == "");
+    assert(prefixModeLetters("nope") == "");
+}
+
 /// Add `p` to a member entry's prefix run, keeping the run in rank order.
 /// Idempotent, and it never drops the other prefixes the member holds —
 /// replacing the first char (what this used to do) turned `~alice` into
@@ -4706,11 +4792,52 @@ private string ctcpReply(string command, string param) {
 /// UTF-8 sequence split across two socket reads decodes whole. False when no
 /// complete line is buffered; an empty line yields "".
 package(ircfiber) bool popInboundLine(ref char[] partial, out string line) {
-    const idx = partial.indexOf("\r\n");
-    if (idx < 0) return false;
-    line = idx > 0 ? sanitizeUtf8(cast(string) partial[0 .. idx]) : "";
-    partial = partial[idx + 2 .. $];
+    // CRLF framing; a lone LF (or lone CR) also terminates a line — some
+    // servers and proxies emit bare newlines and buffering them forever
+    // would trip the unterminated-line bound and drop the connection.
+    // Empty messages are yielded as "" and ignored by both read loops.
+    // We never SEND bare newlines: writeRaw appends exactly "\r\n".
+    // A trailing CR waits for the next read: it may be the first half
+    // of a split CRLF (the existing split-read test pins this).
+    const nl = partial.indexOf("\n");
+    const cr = partial.indexOf("\r");
+    if (nl < 0 && cr < 0) return false;
+    if (cr >= 0 && (nl < 0 || cr < nl)) {
+        if (cr + 1 >= cast(long) partial.length) return false;
+        if (partial[cr + 1] == '\n') {
+            line = cr > 0 ? sanitizeUtf8(cast(string) partial[0 .. cr]) : "";
+            partial = partial[cr + 2 .. $];
+        } else {
+            line = cr > 0 ? sanitizeUtf8(cast(string) partial[0 .. cr]) : "";
+            partial = partial[cr + 1 .. $];
+        }
+        return true;
+    }
+    long end = nl;
+    if (end > 0 && partial[end - 1] == '\r') end--;
+    line = end > 0 ? sanitizeUtf8(cast(string) partial[0 .. end]) : "";
+    partial = partial[nl + 1 .. $];
     return true;
+}
+
+unittest {
+    // Lone-LF tolerance: a bare newline frames a line exactly like CRLF.
+    char[] partial = cast(char[]) "PING :a\n:sv 001 me :hi\r\nlast".dup;
+    string line;
+    assert(popInboundLine(partial, line) && line == "PING :a");
+    assert(popInboundLine(partial, line) && line == ":sv 001 me :hi");
+    assert(!popInboundLine(partial, line));
+    assert(partial == "last");
+    // A mid-buffer lone CR terminates; a trailing CR waits for the split
+    // CRLF's LF.
+    char[] p2 = cast(char[]) "A\rB\n".dup;
+    assert(popInboundLine(p2, line) && line == "A");
+    assert(popInboundLine(p2, line) && line == "B");
+    char[] p3 = cast(char[]) "PING :x\r".dup;
+    assert(!popInboundLine(p3, line));
+    p3 ~= "PING".dup;
+    assert(popInboundLine(p3, line) && line == "PING :x");
+    assert(p3 == "PING");
 }
 
 // ── ISUPPORT (005) ────────────────────────────────────────────────────────────
@@ -4795,6 +4922,41 @@ package(ircfiber) void setSSLVerify(ref FailInfo dst, string type_, string error
     dst.sslVerifyError = inner;
 }
 
+/// Decode ISUPPORT `\xHH` escapes (`\x20` space, `\x5C` backslash,
+/// `\x3D` equals). Unknown or truncated sequences keep their backslash
+/// so a stray `\` never loses data.
+private string unescapeIsupportValue(string v) {
+    string out_;
+    size_t i = 0;
+    while (i < v.length) {
+        if (v[i] == '\\' && i + 3 < v.length && v[i + 1] == 'x') {
+            bool ok;
+            ubyte b;
+            try {
+                import std.conv : to;
+                b = v[i + 2 .. i + 4].to!ubyte(16);
+                ok = true;
+            } catch (Exception) {}
+            if (ok) {
+                out_ ~= cast(char) b;
+                i += 4;
+                continue;
+            }
+        }
+        out_ ~= v[i];
+        i++;
+    }
+    return out_;
+}
+
+/// Upper-cased param name of one 005 token for per-reply dupe detection
+/// (`-FOO` and `FOO=x` both key `FOO`).
+private string isupportReplyKey(string token) {
+    if (token.length && token[0] == '-') token = token[1 .. $];
+    const eq = token.indexOf("=");
+    return toUpper(eq >= 0 ? token[0 .. eq] : token);
+}
+
 /// Parse a single ISUPPORT token like "PREFIX=(ov)@+" or "NICKLEN=30".
 ///
 /// Side-effects:
@@ -4850,7 +5012,9 @@ private bool applyIsupport(
         }
         return changed;
     }
-    const val = eq >= 0 ? token[eq + 1 .. $] : "";
+    // Values carry `\xHH` escapes; decode before storing and comparing.
+    const rawVal = eq >= 0 ? token[eq + 1 .. $] : "";
+    const val = rawVal.indexOf('\\') >= 0 ? unescapeIsupportValue(rawVal) : rawVal;
     if (auto previous = key in map)
         if (*previous == val) return false;
     map[key] = val;
@@ -9331,9 +9495,18 @@ final class PersistentIRCClient {
         const oldMonitor = isupportMap.get("MONITOR", "\x00");
         const oldMapping = casemapping();
         bool changed;
-        if (end > 1)
-            foreach (token; params[1 .. end])
+        if (end > 1) {
+            // A reply must never advertise and withdraw the same param:
+            // the first occurrence wins for this line (a later line may
+            // still correct it).
+            bool[string] seen;
+            foreach (token; params[1 .. end]) {
+                const key = isupportReplyKey(token);
+                if (!key.length || (key in seen)) continue;
+                seen[key] = true;
                 changed = applyIsupport(serverFeatures, isupportMap, token) || changed;
+            }
+        }
         if (changed) {
             markMetaDirty();
             if (oldMapping != casemapping()) pruneUnownedIdentities();
@@ -9995,7 +10168,7 @@ final class PersistentIRCClient {
 
     private void rejectAccountRequired(ref const IRCRawEvent event) {
         const params = event.getParams();
-        const required = event.command == "draft/ACCOUNTREQUIRED"
+        const required = event.command == "DRAFT/ACCOUNTREQUIRED"
             || (event.command == "FAIL" && params.length >= 2
                 && params[0] == "*" && params[1] == "ACCOUNT_REQUIRED");
         if (!required || !isServerPrefix(event)) return;
@@ -10305,7 +10478,8 @@ final class PersistentIRCClient {
 
                         case "PING":
                             auto params = evt.getParams();
-                            sendRaw("PONG :" ~ (params.length > 0 ? params[$ - 1] : ""));
+                            sendRaw("PONG :" ~ (params.length > 0 && params[$ - 1].length
+                                ? params[$ - 1] : sessionNick));
                             break;
 
                         // ── 001 welcomed ─────────────────────────────────────
@@ -10832,15 +11006,6 @@ final class PersistentIRCClient {
     // IRCv3 SASL spec. Each fragment is exactly 400 bytes (or less for the
     // final piece). If the final fragment is exactly 400 bytes, an empty
     // AUTHENTICATE + is sent as a terminator.
-
-    private string saslMechanismName(SASLMechanism m) const {
-        final switch (m) {
-            case SASLMechanism.none:        return "none";
-            case SASLMechanism.plain:       return "PLAIN";
-            case SASLMechanism.external:    return "EXTERNAL";
-            case SASLMechanism.scramSha256: return "SCRAM-SHA-256";
-        }
-    }
 
     private void sendSaslAuthenticate(string base64Payload) {
         immutable maxFragment = 400;
@@ -11812,7 +11977,11 @@ private void processEvents() {
 
         if (event.command == "PING") {
             auto params = event.getParams();
-            sendRaw("PONG :" ~ (params.length > 0 ? params[$ - 1] : ""));
+            // Answer with the same opaque token; a param-less PING still
+            // gets a non-empty PONG (the session nick) so server keepalive
+            // never stalls on a malformed ping.
+            sendRaw("PONG :" ~ (params.length > 0 && params[$ - 1].length
+                ? params[$ - 1] : sessionNick));
             return;
         }
 
@@ -12888,6 +13057,12 @@ private void processEvents() {
             case "005":
                 applyIsupportReply(event);
                 break;
+            // ── 105 (RPL_ISUPPORT compat) ────────────────────────────────
+            // Same grammar as 005 for display, but never applied: it
+            // describes some OTHER server (a VERSION <ext-server>
+            // answer), so merging it would corrupt our map.
+            case "105":
+                break;
 
             // ── CTCP ──────────────────────────────────────────────────────────
             case "PRIVMSG":
@@ -12939,6 +13114,11 @@ private void processEvents() {
                 break;
 
             // ── INVITE ─────────────────────────────────────────────────────────
+            // Bare INVITE lists invitations as 336*+337, MODE +I lists
+            // exemptions as 346/347: distinct pairs, verified live against
+            // InspIRCd 4.12 (bare INVITE → lone 337; +I unsupported there,
+            // so 346/347 never appear — neither is special-cased here and
+            // the generic relay cannot confuse them).
             case "INVITE":
                 {
                     auto mp = event.getParams();
@@ -13051,10 +13231,21 @@ private void processEvents() {
                         foreach (ch; modeStr) {
                             if (ch == '+') { adding = true; continue; }
                             if (ch == '-') { adding = false; continue; }
-                            const modePrefix = prefixForModeChar(ch);
-                            if (modePrefix != '\0') {
-                                if (targetIdx >= mp.length) break;
-                                const targetNick = mp[targetIdx++];
+                            // Every param-taking mode consumes its argument
+                            // in order (PREFIX/B/A always, C on set): the
+                            // roster target for a prefix mode is whatever
+                            // remains after earlier modes took theirs, so a
+                            // `+lv 10 nick` no longer crowns `10` voiced.
+                            const consumes = modeConsumesParam(ch, adding,
+                                isupportMap.get("CHANMODES", "b,k,l,imnpst"),
+                                isupportMap.get("PREFIX", ""));
+                            const modePrefix = prefixCharForMode(ch,
+                                isupportMap.get("PREFIX", ""));
+                            if (modePrefix == '\0' && !consumes) continue;
+                            if (targetIdx >= mp.length) break;
+                            const targetNick = consumes ? mp[targetIdx++] : "";
+                            if (modePrefix == '\0') continue;
+                            {
                                 bool found = false;
                                 if (auto members = chan in channelUsers) {
                                     foreach (i, ref u; *members) {
@@ -14380,7 +14571,10 @@ private void processEvents() {
             string[] stable, drafts;
             foreach (desired; desiredCapList()) {
                 if (!serverCaps.canFind(desired)) continue;
-                if (desired.startsWith("draft/") || desired == "chathistory") drafts ~= desired;
+                // UTF8ONLY rides with the drafts: like them it may be
+                // NAK'd, and a stable-bucket NAK would cost the essentials.
+                if (desired.startsWith("draft/") || desired == "chathistory"
+                        || desired == "UTF8ONLY") drafts ~= desired;
                 else stable ~= desired;
             }
             // ── ngIRCd workaround ───────────────────────────────
@@ -14714,7 +14908,7 @@ private void processEvents() {
         const params = space < 0 ? null : line[space + 1 .. $].split();
         if (command == "MODE") {
             if (params.length == 1)
-                terminator = isupportMap.get("CHANTYPES", "#&+!").indexOf(params[0][0]) >= 0 ? "324" : "221";
+                terminator = channelTypes().indexOf(params[0][0]) >= 0 ? "324" : "221";
             else if (params.length == 2) {
                 string flag = params[1];
                 if (flag.startsWith("+")) flag = flag[1 .. $];
@@ -15838,6 +16032,8 @@ private void processEvents() {
             case "407": // ERR_TOOMANYTARGETS
             case "411": // ERR_NORECIPIENT
             case "412": // ERR_NOTEXTTOSEND
+            case "413": // ERR_NOTOPLEVEL (mask routing; legacy, relayed)
+            case "414": // ERR_WILDTOPLEVEL (mask routing; legacy, relayed)
             case "421": // ERR_UNKNOWNCOMMAND
             case "431": // ERR_NONICKNAMEGIVEN
             case "436": // ERR_NICKCOLLISION
@@ -20179,6 +20375,62 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
             valid = !applyIsupport(features, support, token) && valid;
         results ~= Ircv3Check("normalized legacy values, invalid numbers and effective withdrawals", valid);
     }
+    {
+        // Step-5 vectors: `\xHH` escapes decode, an advertise+negate
+        // pair in one reply keeps the first token, 105 never applies.
+        ServerFeatures features;
+        string[string] support;
+        bool ok = true;
+        ok = applyIsupport(features, support, "ESC=a\\x20b") && ok;
+        ok = ok && support["ESC"] == "a b";
+        ok = applyIsupport(features, support, "BS=x\\x5Cy\\x3Dz") && ok;
+        ok = ok && support["BS"] == "x\\y=z";
+        ok = applyIsupport(features, support, "BAD=q\\xZZw") && ok;
+        ok = ok && support["BAD"] == "q\\xZZw";
+        results ~= Ircv3Check("ISUPPORT \\xHH escapes decode, malformed stays literal", ok);
+    }
+    {
+        NetworkConfig cfg5;
+        cfg5.nick = "me";
+        auto ch5 = EngineEventChannel.create();
+        auto client5 = new PersistentIRCClient(cfg5, ch5);
+        client5.processLine(":s 005 me FOO=1 -FOO");
+        client5.processLine(":s 005 me -BAR BAR=2");
+        client5.processLine(":s 105 me FOO=nope BAR=nope BAZ=nope");
+        const hasFoo = ("FOO" in client5.isupportMap) !is null
+            && client5.isupportMap["FOO"] == "1";
+        const noBar = ("BAR" in client5.isupportMap) is null;
+        const noBaz = ("BAZ" in client5.isupportMap) is null;
+        ch5.close();
+        results ~= Ircv3Check("advertise+negate keeps the first token of the reply",
+            hasFoo && noBar);
+        results ~= Ircv3Check("105 parses but never applies", noBaz && hasFoo);
+    }
+
+    {
+        // Step-9 vector: mixed `+lv` consumes the limit before the
+        // voice target — `10` must not join the roster as `+10`.
+        NetworkConfig cfg9;
+        cfg9.nick = "me";
+        auto ch9 = EngineEventChannel.create();
+        auto client9 = new PersistentIRCClient(cfg9, ch9);
+        client9.processLine(":s 005 me PREFIX=(qaohv)~&@%+ CHANMODES=b,k,l,imnpst");
+        client9.processLine(":me!u@h JOIN #c");
+        client9.processLine(":alice!u@h JOIN #c");
+        client9.processLine(":s MODE #c +lv 10 alice");
+        bool crownedTen;
+        bool aliceVoiced;
+        if (auto members = "#c" in client9.channelUsers) {
+            foreach (u; *members) {
+                if (u == "+10") crownedTen = true;
+                if (u == "+alice") aliceVoiced = true;
+            }
+        }
+        ch9.close();
+        results ~= Ircv3Check("mixed +lv consumes the limit before the voice target",
+            !crownedTen && aliceVoiced);
+    }
+
     {
         NetworkConfig cfg;
         cfg.nick = "me";
