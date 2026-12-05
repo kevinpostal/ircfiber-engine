@@ -4,6 +4,7 @@ name: Check common
 # the engine side drifts silently until someone diffs the mirrors by hand.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
