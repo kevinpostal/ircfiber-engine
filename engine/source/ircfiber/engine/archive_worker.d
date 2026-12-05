@@ -123,11 +123,11 @@ void runPendingCatalogArchiveRegressionChecks(RedisStorage redis, MessageReposit
             heldClient.closeClaim(heldEntry.id, heldEntry.instance, heldEntry.connectedAtMs, "raw archive test complete");
             heldClient.forgetClaim(heldEntry.id, heldEntry.instance, heldEntry.connectedAtMs);
         }
-        if (upstream !is null) {
+        if (upstream) {
             upstream.close();
             awaitState({ return upstreamDone; }, "Real IRC fixture did not stop");
         }
-        if (listener !is null) listener.stopListening();
+        if (listener) listener.stopListening();
         db.eval!long("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
             [NETWORK_WRITE_EXCLUSION_KEY], operation);
         foreach (id; ids) {

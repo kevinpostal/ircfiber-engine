@@ -104,45 +104,22 @@ private bool setupOtel(string svcName) {
 /// Configure Bugsink error reporting from env. Independent switch from
 /// setupOtel() above — see ircfiber.errors module docs.
 private bool setupBugsink(string svcName) {
-    import ircfiber.errors : configureErrorReporting, isErrorReportingEnabled, readIngestDsnFile;
-
-    const enabled = isEnvEnabled("IRCFIBER_BUGSINK_ENABLED");
-    const release = buildInfo().describe;
-    const reportEnvironment = environment.get("IRCFIBER_BUGSINK_ENVIRONMENT", "production");
-    configureErrorReporting(false, "", svcName, release, reportEnvironment);
-    if (enabled) {
-        const file = environment.get("IRCFIBER_BUGSINK_DSN_FILE", "");
-        const dsn = file.length ? readIngestDsnFile(file) : environment.get("IRCFIBER_BUGSINK_DSN", "");
-        configureErrorReporting(true, dsn, svcName, release, reportEnvironment);
-    }
-    const configured = isErrorReportingEnabled();
+    import ircfiber.engine.startup : configureEngineReporting;
+    const configured = configureEngineReporting(svcName, buildInfo().describe);
     logInfo("Bugsink %s for %s", configured ? "enabled" : "disabled", svcName);
     return configured;
 }
 
 int main() {
-    // Error reporting owns startup failures too; OTLP remains independent.
+    // The process owner configures private reporting before holder bootstrap.
     try cast(void) setupBugsink("ircfiber-engine");
     catch (Throwable) {
         import ircfiber.errors : configureErrorReporting;
-        try configureErrorReporting(false, "", "ircfiber-engine", "", ""); catch (Throwable) {}
+        try configureErrorReporting(false, "", "ircfiber-engine", "0.3.0", "production"); catch (Throwable) {}
         try logError("Bugsink configuration failed; reporting disabled"); catch (Throwable) {}
     }
-
-    bool bootstrapped;
-    try {
-        runEngine(bootstrapped);
-        return 0;
-    } catch (HolderStartupException e) {
-        waitErrorReport(captureException!("engine", "bootstrap")(e));
-        return e.exitCode;
-    } catch (Throwable e) {
-        if (bootstrapped)
-            waitErrorReport(captureException!("engine", "terminal")(e));
-        else
-            waitErrorReport(captureException!("engine", "bootstrap")(e));
-        throw e;
-    }
+    import ircfiber.engine.startup : runEngineProcess;
+    return runEngineProcess((ref bool bootstrapped) { runEngine(bootstrapped); });
 }
 
 /// Only this boundary consumes an escaping task exception.
@@ -157,6 +134,7 @@ private void startEngineTask(string operation)(void delegate() dg) {
 }
 
 private void runEngine(ref bool bootstrapped) {
+    initializeServicesOperations();
     // Global crash handler: ensure buffered OTLP logs are shipped even if
     // the process terminates via an uncaught Throwable. vibe.d's event loop
     // normally swallows fiber exceptions, but a top-level Error (e.g.
@@ -172,7 +150,6 @@ private void runEngine(ref bool bootstrapped) {
             try flushAndSendMetrics(); catch (Throwable) {}
         } catch (Throwable) {}
     }
-    initializeServicesOperations();
     auto ctx = bootstrapEngine();
     bootstrapped = true;
     g_ctx = ctx;
