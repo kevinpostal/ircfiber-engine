@@ -48,13 +48,19 @@ jobs:
           fi
           ./scripts/check-common-drift.sh --fetch
 
+      # Build with the toolchain production uses (Containerfile pins LDC 1.41.0)
+      # and the same pinned vibe-d patches; unpatched vibe-d 0.10.3 does not
+      # compile common's Mongo readers (aggregate!Bson), and newer LDC breaks
+      # the holder client's serializer templates.
       - uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ldc-latest
+          compiler: ldc-1.41.0
 
       - name: Test common and resolve it from engine
         run: |
           dub fetch vibe-serialization --version=1.2.0
           bash common/scripts/apply-vibe-serialization-patches.sh
+          dub fetch vibe-d --version=0.10.3
+          bash common/scripts/apply-vibe-mongodb-patches.sh
           dub test --root=common --compiler=ldc2
           dub describe --root=engine > /dev/null

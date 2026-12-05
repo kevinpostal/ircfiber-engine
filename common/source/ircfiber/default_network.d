@@ -380,7 +380,7 @@ version (RoutingPolicyTest) {
         import ircfiber.irc.routing_policy_store : saveRoutingPolicy;
         import ircfiber.irc.routing_moves : RoutingMove, loadRoutingMove, failRoutingMove,
             enqueueRoutingCommand;
-        import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
+        import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY, NETWORK_WRITER_LIMIT,
             networkMutationAdmittedForTest, networkMutationRepliedForTest,
             networkRedisMutationRepliedForTest;
 
@@ -581,24 +581,24 @@ LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], operation);
 
         auto nested = requestNetworkMove(db, id, target);
         moves ~= nested.moveId;
-        foreach (i; 0 .. 255) {
+        foreach (i; 0 .. NETWORK_WRITER_LIMIT - 1) {
             const token = operation ~ "-saturation-" ~ i.to!string;
             saturated ~= token;
             db.sadd(NETWORK_WRITERS_KEY, token);
         }
         runNetworkWrite!void(db, (ref NetworkWriter writer) {
-            enforce(db.scard(NETWORK_WRITERS_KEY) == 256, "Outer writer must occupy final slot");
+            enforce(db.scard(NETWORK_WRITERS_KEY) == NETWORK_WRITER_LIMIT, "Outer writer must occupy final slot");
             enforce(loadRoutingMove(db, nested.moveId, writer).moveId == nested.moveId,
                 "Explicit scoped status load must not readmit at saturation");
             bool full;
             try loadRoutingMove(db, nested.moveId);
             catch (NetworkWriteUnavailableException e) { full = e.code == "network_write_unavailable"; }
-            enforce(full && db.scard(NETWORK_WRITERS_KEY) == 256,
+            enforce(full && db.scard(NETWORK_WRITERS_KEY) == NETWORK_WRITER_LIMIT,
                 "Standalone status load at saturation must refuse without extra admission");
         });
         // A fully saturated writer set cannot suppress existing canonical
         // reads or ordinary same-owner lease renewal in the heartbeat path.
-        const finalSlot = operation ~ "-saturation-255";
+        const finalSlot = operation ~ "-saturation-" ~ (NETWORK_WRITER_LIMIT - 1).to!string;
         saturated ~= finalSlot;
         db.sadd(NETWORK_WRITERS_KEY, finalSlot);
         const pendingRecovery = randomUUID().toString();
@@ -617,7 +617,7 @@ LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], operation);
             registry.setLease(assignment.networkId, assignment.serverId);
         }
         enforce(canonicalFound && db.get(RedisKeys.lease(id)) == source && db.ttl(RedisKeys.lease(id)) > 1
-                && admissions == beforeReadAdmissions && db.scard(NETWORK_WRITERS_KEY) == 256
+                && admissions == beforeReadAdmissions && db.scard(NETWORK_WRITERS_KEY) == NETWORK_WRITER_LIMIT
                 && db.hlen(RedisKeys.networkAssignments()) == assignmentsBeforeRead
                 && !db.hget(RedisKeys.networkAssignments(), pendingRecovery).length
                 && !db.exists(RedisKeys.lease(pendingRecovery))

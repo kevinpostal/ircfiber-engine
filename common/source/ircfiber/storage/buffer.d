@@ -496,80 +496,190 @@ LUA", [key], [msgStr, (86_400 * TTL_DAYS).to!string, (MAX_SCROLLBACK - 1).to!str
         return true;
     }
 
+    /// Millisecond `t` (else `timestamp`) of a stored row, read from the raw
+    /// bytes without building a Json tree. Unlike `peekRowTimestamp` it walks the
+    /// whole row (string/escape and nesting aware), so key order does not
+    /// matter and a nested `"t"` is never mistaken for the row's own. Returns
+    /// false unless the winning key holds a plain non-negative integer and
+    /// neither key repeats or hides behind an escape; callers then take the
+    /// full-parse path, so a false never changes results.
+    static bool scanRowTimestamp(const(ubyte)[] raw, out long ts) @safe pure nothrow @nogc {
+        static bool ws(ubyte c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+        immutable(ubyte)[9] timestampKey = [cast(ubyte) 't', 'i', 'm', 'e', 's', 't', 'a', 'm', 'p'];
+        const n = raw.length;
+        size_t i = 0;
+        while (i < n && ws(raw[i])) i++;
+        if (i >= n || raw[i] != '{') return false;
+        int depth = 0;
+        bool expectKey = false, haveT = false, haveTimestamp = false;
+        long tValue, timestampValue;
+        while (i < n) {
+            const c = raw[i];
+            if (c == '"') {
+                const start = i + 1;
+                size_t j = start;
+                bool escaped = false;
+                while (j < n && raw[j] != '"') {
+                    if (raw[j] == '\\') { escaped = true; j++; }
+                    j++;
+                }
+                if (j >= n) return false;
+                i = j + 1;
+                if (depth == 1 && expectKey) {
+                    expectKey = false;
+                    if (escaped) return false;
+                    const len = j - start;
+                    const isT = len == 1 && raw[start] == 't';
+                    const isTimestamp = len == 9 && raw[start .. j] == timestampKey[];
+                    if (isT || isTimestamp) {
+                        size_t k = i;
+                        while (k < n && ws(raw[k])) k++;
+                        if (k >= n || raw[k] != ':') return false;
+                        k++;
+                        while (k < n && ws(raw[k])) k++;
+                        long value;
+                        size_t digits;
+                        while (k < n && raw[k] >= '0' && raw[k] <= '9') {
+                            if (++digits > 18) return false;
+                            value = value * 10 + (raw[k] - '0');
+                            k++;
+                        }
+                        if (digits == 0 || k >= n || !(raw[k] == ',' || raw[k] == '}' || ws(raw[k]))) return false;
+                        if (isT) {
+                            if (haveT) return false;
+                            haveT = true;
+                            tValue = value;
+                        } else {
+                            if (haveTimestamp) return false;
+                            haveTimestamp = true;
+                            timestampValue = value;
+                        }
+                        i = k;
+                    }
+                }
+                continue;
+            }
+            if (c == '{' || c == '[') {
+                if (++depth == 1) expectKey = true;
+            } else if (c == '}' || c == ']') {
+                if (--depth <= 0) { i++; break; }
+            } else if (c == ',' && depth == 1) {
+                expectKey = true;
+            }
+            i++;
+        }
+        if (depth != 0) return false;
+        if (haveT) { ts = tValue; return true; }
+        if (haveTimestamp) { ts = timestampValue; return true; }
+        return false;
+    }
+
+    /// Newest `count` visible rows of a hot list, oldest-first. Rows whose
+    /// timestamp `scanRowTimestamp` can read are ranked without parsing and
+    /// fully processed newest-first only until `count` are accepted, so a latest
+    /// page parses roughly `count` rows instead of the whole 2500-row list.
+    /// Rows it cannot read are always fully processed. Output is identical to
+    /// parsing every row.
+    static Json[] selectHotRows(const(ubyte[])[] rows, scope bool delegate(Json) visible,
+                                long count, long before, long after, long beforeIdx,
+                                bool filterNoise, bool unreadOnly) @trusted {
+        if (count <= 0) return [];
+        struct StoredRow {
+            Json message;
+            long timestamp;
+            long index;
+        }
+        struct Candidate {
+            long timestamp;
+            size_t index;
+        }
+        static bool newer(StoredRow a, StoredRow b) {
+            return a.timestamp != b.timestamp ? a.timestamp > b.timestamp : a.index < b.index;
+        }
+        const keep = cast(size_t) min(count, MAX_SCROLLBACK);
+        StoredRow[] accepted;
+
+        // The cursor checks shared by the cheap and the parsed path.
+        bool cursorSkips(long timestamp, size_t curIdx) @safe nothrow @nogc {
+            if (beforeIdx >= 0) {
+                if (before > 0) {
+                    if (timestamp > before || (timestamp == before && cast(long) curIdx <= beforeIdx)) return true;
+                } else if (cast(long) curIdx <= beforeIdx) return true;
+            } else if (before > 0 && timestamp >= before) return true;
+            if ((after > 0 || unreadOnly) && timestamp <= after) return true;
+            return false;
+        }
+
+        void process(size_t curIdx) @trusted {
+            string r;
+            try {
+                r = cast(string) rows[curIdx].idup;
+                r = sanitizeUtf8(r);
+            } catch (Exception e) {
+                logWarn("Invalid UTF-8 in scrollback entry, skipping: %s", e.msg);
+                return;
+            }
+            try {
+                auto msg = parseJson(r);
+                if (msg.type != Json.Type.object) return;
+                if (!visible(msg)) return;
+                long timestamp;
+                if (auto t = "t" in msg) timestamp = t.get!long;
+                else if (auto t = "timestamp" in msg) timestamp = t.get!long;
+                if (cursorSkips(timestamp, curIdx)) return;
+                if (filterNoise && isScrollbackNoiseRow(msg)) return;
+                if (unreadOnly) {
+                    auto command = "c" in msg;
+                    if (command is null || command.type != Json.Type.string
+                            || !UNREAD_COMMANDS.canFind(command.get!string)) return;
+                }
+                accepted ~= StoredRow(msg, timestamp, cast(long) curIdx);
+            } catch (Exception e) {
+                logWarn("Failed to parse scrollback message: %s", e.msg);
+            }
+        }
+
+        Candidate[] candidates;
+        size_t[] unreadable;
+        foreach (i, raw; rows) {
+            long ts;
+            if (!scanRowTimestamp(raw, ts)) {
+                unreadable ~= i;
+                continue;
+            }
+            if (cursorSkips(ts, i)) continue;
+            candidates ~= Candidate(ts, i);
+        }
+        candidates.sort!((a, b) => a.timestamp != b.timestamp ? a.timestamp > b.timestamp : a.index < b.index);
+        foreach (c; candidates) {
+            if (accepted.length >= keep) break;
+            process(c.index);
+        }
+        foreach (i; unreadable) process(i);
+
+        auto newest = accepted;
+        if (newest.length > keep) {
+            topN!newer(newest, keep);
+            newest = newest[0 .. keep];
+        }
+        // Index disambiguates equal timestamps without a stable-sort allocation.
+        newest.sort!((a, b) => newer(b, a));
+        auto messages = new Json[newest.length];
+        foreach (i, row; newest) messages[i] = row.message;
+        return messages;
+    }
+
     private Json[] _getRecentFiltered(string key, ref HistoryReadScope view,
                                       long count, long before, long after,
                                       long beforeIdx = -1, bool filterNoise = false,
                                       bool unreadOnly = false) @trusted {
         if (count <= 0) return [];
         auto db = redis.getDb();
-        struct StoredRow {
-            Json message;
-            long timestamp;
-            long index;
-        }
-        static bool newer(StoredRow a, StoredRow b) {
-            return a.timestamp != b.timestamp ? a.timestamp > b.timestamp : a.index < b.index;
-        }
-        const keep = cast(size_t) min(count, MAX_SCROLLBACK);
-        // Compact in batches: bounded O(count) retained rows, expected O(n)
-        // selection, and only the final page is sorted.
-        StoredRow[] selected;
-        size_t selectedCount;
-        auto results = db.lrange!(ubyte[])(key, 0, MAX_SCROLLBACK - 1);
-        long idx;
-        foreach (raw; results) {
-            const curIdx = idx++;
-            if (after > 0 || unreadOnly) {
-                // Same skip the parsed path takes below, minus the allocations.
-                long peeked;
-                if (peekRowTimestamp(raw, peeked) && peeked <= after) continue;
-            }
-            string r;
-            try {
-                r = () @trusted { return cast(string)raw.idup; } ();
-                r = sanitizeUtf8(r);
-            } catch (Exception e) {
-                logWarn("Invalid UTF-8 in scrollback entry, skipping: %s", e.msg);
-                continue;
-            }
-            try {
-                auto msg = parseJson(r);
-                if (msg.type != Json.Type.object) continue;
-                if (!historyHotRowVisible(msg, view)) continue;
-                long timestamp;
-                if (auto t = "t" in msg) timestamp = t.get!long;
-                else if (auto t = "timestamp" in msg) timestamp = t.get!long;
-                if (beforeIdx >= 0) {
-                    if (before > 0) {
-                        if (timestamp > before || (timestamp == before && curIdx <= beforeIdx)) continue;
-                    } else if (curIdx <= beforeIdx) continue;
-                } else if (before > 0 && timestamp >= before) continue;
-                if ((after > 0 || unreadOnly) && timestamp <= after) continue;
-                if (filterNoise && isScrollbackNoiseRow(msg)) continue;
-                if (unreadOnly) {
-                    auto command = "c" in msg;
-                    if (command is null || command.type != Json.Type.string
-                            || !UNREAD_COMMANDS.canFind(command.get!string)) continue;
-                }
-                if (selected is null)
-                    selected = new StoredRow[min(cast(size_t) MAX_SCROLLBACK, keep * 2)];
-                selected[selectedCount++] = StoredRow(msg, timestamp, curIdx);
-                if (selectedCount == selected.length && selectedCount > keep) {
-                    topN!newer(selected, keep);
-                    selected[keep .. $] = StoredRow.init;
-                    selectedCount = keep;
-                }
-            } catch (Exception e) {
-                logWarn("Failed to parse scrollback message: %s", e.msg);
-            }
-        }
-        auto newest = selected[0 .. selectedCount];
-        if (newest.length > keep) newest = topN!newer(newest, keep);
-        // Index disambiguates equal timestamps without a stable-sort allocation.
-        newest.sort!((a, b) => newer(b, a));
-        auto messages = new Json[newest.length];
-        foreach (i, row; newest) messages[i] = row.message;
-        return messages;
+        const(ubyte[])[] rows;
+        foreach (raw; db.lrange!(ubyte[])(key, 0, MAX_SCROLLBACK - 1)) rows ~= raw;
+        auto scope_ = &view;
+        return selectHotRows(rows, (Json m) => historyHotRowVisible(m, *scope_),
+                             count, before, after, beforeIdx, filterNoise, unreadOnly);
     }
 
     /**
@@ -1857,4 +1967,135 @@ void bufferRecoveryRegressionChecks(RedisStorage redis) {
         "An expiring destination orphan must not block the original incarnation's rename");
     assert(manager.getRecent("buffer-recovery", renameNetwork, "bob", 1)[0]["x"].get!string
         == "rename-retained", "Orphan reconciliation must preserve the renamed history");
+}
+
+@("BufferManager.scanRowTimestamp is key-order independent and refuses what it cannot be sure of")
+unittest {
+    long ts;
+    alias scan = BufferManager.scanRowTimestamp;
+    assert(scan(cast(const(ubyte)[]) `{"t":42,"c":"PRIVMSG"}`, ts) && ts == 42);
+    assert(scan(cast(const(ubyte)[]) `{"c":"PRIVMSG","n":"x","t":43}`, ts) && ts == 43);
+    assert(scan(cast(const(ubyte)[]) `{"a":{"t":1},"t":44,"b":[{"t":2}]}`, ts) && ts == 44);
+    assert(scan(cast(const(ubyte)[]) `{"a":{"t":1},"c":"PRIVMSG"}`, ts) == false, "a nested t is not the row's t");
+    assert(scan(cast(const(ubyte)[]) `{"timestamp":45,"c":"PRIVMSG"}`, ts) && ts == 45);
+    assert(scan(cast(const(ubyte)[]) `{"timestamp":45,"t":46}`, ts) && ts == 46, "t wins over timestamp");
+    assert(scan(cast(const(ubyte)[]) `{"m":"say \"t\":99, \\ \"hi\"","t":47}`, ts) && ts == 47, "escaped quotes stay inside the string");
+    assert(scan(cast(const(ubyte)[]) `{"m":"\"t\":99","c":"X"}`, ts) == false, "a t inside a string value is not a key");
+    assert(scan(cast(const(ubyte)[]) `{ "t" : 48 , "c":"X" }`, ts) && ts == 48);
+    assert(!scan(cast(const(ubyte)[]) `{"t":4.2,"c":"X"}`, ts));
+    assert(!scan(cast(const(ubyte)[]) `{"t":-5}`, ts));
+    assert(!scan(cast(const(ubyte)[]) `{"t":"7"}`, ts));
+    assert(!scan(cast(const(ubyte)[]) `{"t":1,"t":2}`, ts), "a repeated key is ambiguous");
+    assert(!scan(cast(const(ubyte)[]) `{"\u0074":1}`, ts), "an escaped key is ambiguous");
+    assert(!scan(cast(const(ubyte)[]) `{"t":1,"c":"unterminated`, ts));
+    assert(!scan(cast(const(ubyte)[]) `{"t":1`, ts));
+    assert(!scan(cast(const(ubyte)[]) `[1,2]`, ts));
+    assert(!scan(cast(const(ubyte)[]) ``, ts));
+    assert(!scan(cast(const(ubyte)[]) `{"t":1234567890123456789012}`, ts));
+}
+
+@("BufferManager.selectHotRows matches parsing every row")
+unittest {
+    import std.random : Random, uniform;
+    import std.format : format;
+
+    static struct Ref {
+        Json message;
+        long timestamp;
+        long index;
+    }
+    static bool newer(Ref a, Ref b) {
+        return a.timestamp != b.timestamp ? a.timestamp > b.timestamp : a.index < b.index;
+    }
+    // The pre-change algorithm: parse and test every row.
+    static Json[] reference(const(ubyte[])[] rows, bool delegate(Json) visible,
+                            long count, long before, long after, long beforeIdx,
+                            bool filterNoise, bool unreadOnly) {
+        if (count <= 0) return [];
+        const keep = cast(size_t) min(count, BufferManager.MAX_SCROLLBACK);
+        Ref[] all;
+        foreach (curIdx, raw; rows) {
+            string r;
+            try r = sanitizeUtf8(cast(string) raw.idup);
+            catch (Exception) continue;
+            try {
+                auto msg = parseJson(r);
+                if (msg.type != Json.Type.object) continue;
+                if (!visible(msg)) continue;
+                long timestamp;
+                if (auto t = "t" in msg) timestamp = t.get!long;
+                else if (auto t = "timestamp" in msg) timestamp = t.get!long;
+                if (beforeIdx >= 0) {
+                    if (before > 0) {
+                        if (timestamp > before || (timestamp == before && cast(long) curIdx <= beforeIdx)) continue;
+                    } else if (cast(long) curIdx <= beforeIdx) continue;
+                } else if (before > 0 && timestamp >= before) continue;
+                if ((after > 0 || unreadOnly) && timestamp <= after) continue;
+                if (filterNoise && BufferManager.isScrollbackNoiseRow(msg)) continue;
+                if (unreadOnly) {
+                    auto command = "c" in msg;
+                    if (command is null || command.type != Json.Type.string
+                            || !BufferManager.UNREAD_COMMANDS.canFind(command.get!string)) continue;
+                }
+                all ~= Ref(msg, timestamp, cast(long) curIdx);
+            } catch (Exception) {}
+        }
+        all.sort!((a, b) => newer(a, b));
+        if (all.length > keep) all = all[0 .. keep];
+        all.reverse();
+        auto messages = new Json[all.length];
+        foreach (i, row; all) messages[i] = row.message;
+        return messages;
+    }
+
+    auto rng = Random(20260604);
+    const(ubyte)[][] rows;
+    string[] commands = ["PRIVMSG", "NOTICE", "JOIN", "TAGMSG", "INVITE", "PART"];
+    foreach (i; 0 .. 400) {
+        const ts = uniform(1, 150, rng);             // plenty of equal timestamps
+        const cmd = commands[uniform(0, cast(int) commands.length, rng)];
+        string[] fields = [
+            `"i":"id%s"`.format(i),
+            `"c":"%s"`.format(cmd),
+            `"n":"nick%s"`.format(i % 7),
+            `"m":"text \"t\":%s é"`.format(uniform(0, 1000, rng)),
+            `"x":{"t":%s}`.format(uniform(1000, 2000, rng)),
+        ];
+        const shape = uniform(0, 12, rng);
+        if (shape == 0) fields ~= `"timestamp":%s`.format(ts);          // timestamp only
+        else if (shape == 1) fields ~= `"t":%s.5`.format(ts);           // unreadable, parse throws
+        else if (shape == 2) { fields ~= `"t":%s`.format(ts); fields ~= `"timestamp":%s`.format(ts + 3); }
+        else if (shape == 3) {}                                         // no timestamp at all -> 0
+        else fields ~= `"t":%s`.format(ts);
+        if (uniform(0, 9, rng) == 0) fields ~= `"hide":true`;
+        // Shuffle key order.
+        foreach_reverse (k; 1 .. fields.length) {
+            const j = uniform(0, k + 1, rng);
+            swap(fields[k], fields[j]);
+        }
+        auto row = cast(ubyte[]) ("{" ~ fields.join(",") ~ "}").dup;
+        if (uniform(0, 15, rng) == 0) row ~= cast(ubyte[]) [0xE9];   // invalid UTF-8 / CP437-ish tail byte
+        if (uniform(0, 40, rng) == 0) row = cast(ubyte[]) `not json`.dup;
+        rows ~= row;
+    }
+
+    bool visible(Json m) { return ("hide" in m) is null; }
+
+    struct Case { long before, after, beforeIdx; bool filterNoise, unreadOnly; }
+    Case[] cases = [
+        Case(0, 0, -1, false, false), Case(0, 0, -1, true, false),
+        Case(100, 0, -1, true, false), Case(100, 0, 120, true, false),
+        Case(0, 0, 150, true, false), Case(0, 60, -1, true, false),
+        Case(0, 0, -1, true, true), Case(0, 40, -1, true, true),
+        Case(149, 20, 30, true, false),
+    ];
+    foreach (count; [1L, 20L, 200L, 5000L]) {
+        foreach (c; cases) {
+            auto got = BufferManager.selectHotRows(rows, &visible, count, c.before, c.after, c.beforeIdx, c.filterNoise, c.unreadOnly);
+            auto want = reference(rows, &visible, count, c.before, c.after, c.beforeIdx, c.filterNoise, c.unreadOnly);
+            assert(got.length == want.length, "length mismatch count=%s case=%s: %s vs %s".format(count, c, got.length, want.length));
+            foreach (i; 0 .. got.length)
+                assert(got[i].toString() == want[i].toString(), "row %s differs count=%s case=%s".format(i, count, c));
+        }
+    }
 }

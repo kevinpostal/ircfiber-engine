@@ -210,6 +210,8 @@ RoutingMove requestNetworkMove(RedisDatabase db, string networkId, string target
 
 RoutingMove requestNetworkMove(RedisDatabase db, string networkId, string targetServerId,
         ref NetworkWriter writer) {
+    if (writer.borrowedConnectionSlot)
+        throw new NetworkWriteUnavailableException("network_write_unavailable");
     if (!validNetworkId(networkId) || !validServerId(targetServerId))
         throw new RoutingMoveConflictException("Invalid routing move placement");
     try {

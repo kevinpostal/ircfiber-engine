@@ -37,6 +37,8 @@ struct IRCRawEvent {
     bool hasTrailingParam;
     /// Engine-only pending JOIN refusal correlation; never serialized.
     bool persistChannelIntent;
+    /// Set only by the connection after correlating a live capacity refusal.
+    bool joinFailedChannelLimit;
     /// Engine-only, target-specific intent at command admission/event receipt.
     /// These facts fence delayed membership events against newer saved intent.
     bool channelIntentCaptured;
@@ -124,6 +126,11 @@ struct IRCRawEvent {
         j["i"] = id;
         j["t"] = timestampMs;
         j["c"] = command;
+        if (command == "405" && joinFailedChannelLimit) {
+            auto failure = Json.emptyObject;
+            failure["cause"] = "channel-limit";
+            j["jf"] = failure;
+        }
         j["eid"] = eid;
         if (bncSession.length) j["bncSession"] = Json(bncSession);
         if (bncBinding.length) j["bncBinding"] = Json(bncBinding);
