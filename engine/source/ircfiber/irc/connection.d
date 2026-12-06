@@ -169,6 +169,49 @@ private immutable string[] DESIRED_CAPS_BASE = [
     "UTF8ONLY",
 ];
 
+@("DESIRED_CAPS_BASE requests every ratified/non-deprecated registry capability")
+unittest {
+    // IRCv3 registry audit lock: one assert per name so a regression names
+    // the dropped capability. Deliberately absent: `tls` (deprecated
+    // STARTTLS cap; transport is direct TLS or holder-driven STARTTLS),
+    // `msgid` (never a capability; rides on `message-tags`), `sts` (not on
+    // the registry page), `sasl` (conditional DESIRED_CAPS_SASL, not base),
+    // `draft/event-playback` (conditional on chathistory+batch+server-time
+    // +message-tags in desiredCapList).
+    assert(DESIRED_CAPS_BASE.canFind("away-notify"), "missing cap: away-notify");
+    assert(DESIRED_CAPS_BASE.canFind("account-notify"), "missing cap: account-notify");
+    assert(DESIRED_CAPS_BASE.canFind("account-tag"), "missing cap: account-tag");
+    assert(DESIRED_CAPS_BASE.canFind("extended-join"), "missing cap: extended-join");
+    assert(DESIRED_CAPS_BASE.canFind("multi-prefix"), "missing cap: multi-prefix");
+    assert(DESIRED_CAPS_BASE.canFind("userhost-in-names"), "missing cap: userhost-in-names");
+    assert(DESIRED_CAPS_BASE.canFind("cap-notify"), "missing cap: cap-notify");
+    assert(DESIRED_CAPS_BASE.canFind("server-time"), "missing cap: server-time");
+    assert(DESIRED_CAPS_BASE.canFind("message-tags"), "missing cap: message-tags");
+    assert(DESIRED_CAPS_BASE.canFind("batch"), "missing cap: batch");
+    assert(DESIRED_CAPS_BASE.canFind("echo-message"), "missing cap: echo-message");
+    assert(DESIRED_CAPS_BASE.canFind("chghost"), "missing cap: chghost");
+    assert(DESIRED_CAPS_BASE.canFind("invite-notify"), "missing cap: invite-notify");
+    assert(DESIRED_CAPS_BASE.canFind("draft/chathistory"), "missing cap: draft/chathistory");
+    assert(DESIRED_CAPS_BASE.canFind("chathistory"), "missing cap: chathistory (bare tolerance alias)");
+    assert(DESIRED_CAPS_BASE.canFind("labeled-response"), "missing cap: labeled-response");
+    assert(DESIRED_CAPS_BASE.canFind("standard-replies"), "missing cap: standard-replies");
+    assert(DESIRED_CAPS_BASE.canFind("setname"), "missing cap: setname");
+    assert(DESIRED_CAPS_BASE.canFind("draft/edit-message"), "missing cap: draft/edit-message");
+    assert(DESIRED_CAPS_BASE.canFind("draft/message-redaction"), "missing cap: draft/message-redaction");
+    assert(DESIRED_CAPS_BASE.canFind("draft/multiline"), "missing cap: draft/multiline");
+    assert(DESIRED_CAPS_BASE.canFind("draft/metadata-2"), "missing cap: draft/metadata-2");
+    assert(DESIRED_CAPS_BASE.canFind("extended-monitor"), "missing cap: extended-monitor");
+    assert(DESIRED_CAPS_BASE.canFind("no-implicit-names"), "missing cap: no-implicit-names");
+    assert(DESIRED_CAPS_BASE.canFind("draft/pre-away"), "missing cap: draft/pre-away");
+    assert(DESIRED_CAPS_BASE.canFind("draft/read-marker"), "missing cap: draft/read-marker");
+    assert(DESIRED_CAPS_BASE.canFind("draft/channel-rename"), "missing cap: draft/channel-rename");
+    assert(DESIRED_CAPS_BASE.canFind("draft/extended-isupport"), "missing cap: draft/extended-isupport");
+    assert(DESIRED_CAPS_BASE.canFind("draft/oper-tag"), "missing cap: draft/oper-tag");
+    assert(DESIRED_CAPS_BASE.canFind("draft/account-registration"), "missing cap: draft/account-registration");
+    assert(DESIRED_CAPS_BASE.canFind("UTF8ONLY"), "missing cap: UTF8ONLY");
+    assert(DESIRED_CAPS_BASE.length == 31, "DESIRED_CAPS_BASE grew or shrank; update this lock");
+}
+
 private immutable string[] DESIRED_CAPS_SASL = ["sasl"];
 
 // ── Tunables ──────────────────────────────────────────────────────────────────
@@ -13206,6 +13249,16 @@ private void processEvents() {
                     auto mp = event.getParams();
                     auto to      = mp.length > 0 ? mp[0] : "";
                     auto channel = mp.length > 1 ? mp[1] : "";
+                    // invite-notify relays third-party invites as
+                    // `INVITE <other-nick> <channel>`: publish into that
+                    // channel's buffer so the relay reads where it belongs
+                    // (a chat entry without highlight/notify — the frontend
+                    // only notifies on self-targeted invites). Self invites
+                    // (params[0] naming us) keep the generic path below.
+                    if (channel.length > 0 && !sameNick(to, sessionNick)
+                            && (channel[0] == '#' || channel[0] == '&'
+                                || channel[0] == '!' || channel[0] == '+'))
+                        event.channel = channel;
                     logJsonMap("info", "protocol",
                         "INVITE",
                         ["network": config.name,
@@ -16977,6 +17030,111 @@ unittest {
     while (ch.tryConsumeOne(event, Duration.zero))
         if (event.command == "405") classified = event.joinFailedChannelLimit && !event.persistChannelIntent;
     assert(classified);
+}
+
+@("third-party INVITE lands in its channel buffer; non-channel INVITE stays unrouted")
+unittest {
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    auto c = new PersistentIRCClient(cfg, ch);
+    // invite-notify relay between third parties: params[1] is the channel.
+    c.processLine(":alice!u@h INVITE bob #chan");
+    // Non-channel form: no channel-like param anywhere.
+    c.processLine(":alice!u@h INVITE me :need you here");
+    ch.close();
+    IRCRawEvent event;
+    string relayChan = "<unset>";
+    string directChan = "<unset>";
+    while (ch.tryConsumeOne(event, Duration.zero)) {
+        if (event.command != "INVITE") continue;
+        auto p = event.getParams();
+        if (p.length >= 2 && p[1] == "#chan") relayChan = event.channel;
+        else directChan = event.channel;
+    }
+    assert(relayChan == "#chan",
+        "a third-party INVITE must publish into its channel buffer, not _server");
+    assert(directChan == "",
+        "an INVITE naming no channel keeps the generic (server-buffer) path");
+}
+
+@("standard-reply FAIL/WARN/NOTE and metadata numerics publish visible rows")
+unittest {
+    // Registry audit proof: the generic FAIL/WARN/NOTE path (plus the
+    // REDACT channel fixup) covers the full FAIL/WARN code table without
+    // per-code handlers; 760/761 publish via the generic numeric path.
+    // NOTE: FAIL REGISTER/VERIFY are deliberately NOT rows — services.d
+    // consumes them into the structured account-registration flow.
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    auto c = new PersistentIRCClient(cfg, ch);
+    c.processLine(":srv FAIL PRIVMSG CANNOT_SEND_TO_CHANNEL #c :Cannot send to channel");
+    c.processLine(":srv FAIL REDACT UNKNOWN_MSGID #c 1701 :No such message");
+    c.processLine(":srv WARN * INVALID_UTF8 :Message recoded to UTF-8");
+    c.processLine(":srv NOTE * DEBUG_INFO :Something happened");
+    c.processLine(":srv 760 me alice account :alice");
+    c.processLine(":srv 761 me #c display-name * :Lobby");
+    ch.close();
+    IRCRawEvent event;
+    IRCRawEvent[] fails, warns, notes, n760, n761;
+    while (ch.tryConsumeOne(event, Duration.zero)) {
+        switch (event.command) {
+            case "FAIL": fails ~= event; break;
+            case "WARN": warns ~= event; break;
+            case "NOTE": notes ~= event; break;
+            case "760": n760 ~= event; break;
+            case "761": n761 ~= event; break;
+            default: break;
+        }
+    }
+    // Channel events arrive FIFO on one fiber, so order matches feed order.
+    assert(fails.length == 2, "both FAIL lines must publish visible rows");
+    assert(fails[0].getParams()[0 .. 3] == ["PRIVMSG", "CANNOT_SEND_TO_CHANNEL", "#c"]
+        && fails[0].channel == "#c",
+        "FAIL PRIVMSG must carry command+code for the standardReply row");
+    assert(fails[1].getParams()[0 .. 3] == ["REDACT", "UNKNOWN_MSGID", "#c"]
+        && fails[1].channel == "#c",
+        "FAIL REDACT must publish into its target buffer via the REDACT fixup");
+    assert(warns.length == 1 && warns[0].getParams()[0 .. 2] == ["*", "INVALID_UTF8"],
+        "WARN must publish a visible row");
+    assert(notes.length == 1 && notes[0].getParams()[0 .. 2] == ["*", "DEBUG_INFO"],
+        "NOTE must publish a visible row");
+    assert(n760.length == 1 && n760[0].getParams()[0 .. 3] == ["me", "alice", "account"],
+        "760 RPL_WHOISKEYVALUE must publish via the generic numeric path");
+    assert(n761.length == 1 && n761[0].getParams()[0 .. 3] == ["me", "#c", "display-name"]
+        && n761[0].channel == "#c",
+        "channel-targeted 761 RPL_KEYVALUE must publish into its channel");
+}
+
+@("netsplit batches ride generic BATCH tracking; inner QUITs publish normally")
+unittest {
+    // No netsplit-specific code: any BATCH type opens/closes, and a
+    // non-historical member line takes the normal publish path.
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    auto c = new PersistentIRCClient(cfg, ch);
+    c.processLine(":me!u@h JOIN #c");
+    c.processLine(":alice!u@h JOIN #c");
+    c.processLine("BATCH +n1 netsplit");
+    c.processLine("@batch=n1 :alice!u@h QUIT :*.net *.split");
+    c.processLine("BATCH -n1");
+    ch.close();
+    IRCRawEvent event;
+    size_t quits;
+    size_t batches;
+    bool quitInChannel;
+    while (ch.tryConsumeOne(event, Duration.zero)) {
+        if (event.command == "QUIT") {
+            quits++;
+            if (event.channel == "#c") quitInChannel = true;
+        }
+        if (event.command == "BATCH") batches++;
+    }
+    assert(quits >= 1, "the QUIT inside a netsplit batch must publish normally");
+    assert(quitInChannel, "the QUIT must fan out into its channel buffer");
+    assert(batches == 0, "BATCH open/close lines are tracking, never rows");
 }
 
 @("scheduleJoinConfirmSweep arms once per auto-join burst and does not double-arm")
