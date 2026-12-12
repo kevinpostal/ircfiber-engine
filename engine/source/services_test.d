@@ -2003,6 +2003,21 @@ void accountHubChecks() {
             && r.last.capabilities["accountDrop"]["reasonCode"].get!string == "managed_account"
             && !wrote(r, "HELP DROP"));
     }
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountLogout, `{}`));
+        drive(r, cursor, (string body) {
+            if (body != "LOGOUT") return reply(body);
+            // ns_logout acknowledges first; the ircd's logout (901) follows.
+            r.feed(SVC ~ "NOTICE me :Your nick has been logged out.");
+            r.host.who = ServicesActor(ServicesActorState.none, "");
+            r.t.onOwnAccount(r.host.who);
+            return cast(string[]) null;
+        });
+        ok("account hub: LOGOUT is confirmed by the server-stated logout, never cancelled by it",
+            r.last.status == ServiceStatus.confirmed && r.last.data["kind"].get!string == "loggedOut");
+    }
 }
 
 int main() {
