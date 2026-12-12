@@ -7465,7 +7465,16 @@ final class PersistentIRCClient {
         if (!gapRefreshPending && generation > 0 && generation <= lastGapAcknowledged) return;
         nextGapAckAtMs = unixMsNow() + 1000;
         if (gapRefreshPending) {
-            foreach (channel; gapNamesPending.byKey) sendRaw("NAMES " ~ channel);
+            foreach (channel; gapNamesPending.byKey) {
+                // A previous probe's unanswered 366 must not coalesce this
+                // generation's re-baseline away: each recovery emits its own
+                // NAMES. (Production gap_rebind: the first recovery's NAMES
+                // went nowhere on a dead relay yet stayed outstanding, so
+                // every later generation's identical re-probe was suppressed
+                // while GAP_ACKs kept flowing.)
+                forgetOptionalRead("NAMES " ~ channel);
+                sendRaw("NAMES " ~ channel);
+            }
             requestSelfWho();
             startHistoryRecovery();
             gapRefreshPending = false;
@@ -23062,6 +23071,26 @@ Ircv3Check[] holderRecoveryRegressionChecks() {
     } while (unixMsNow() < unknownDeadline);
     checks ~= Ircv3Check("gap recovery with unknown membership still re-probes wanted channels before ACKing",
         unknownNames && unknownHistory && acknowledgments == [1L, 2L, 3L] && client.lastGapAcknowledged == 3);
+    // The re-probe above got no 366 (dead relay again): its read stays
+    // outstanding. A later generation must still emit its own NAMES rather
+    // than coalesce against the unanswered probe.
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    gap = 4;
+    const size_t relossMark = upstream.length;
+    auto relossGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(relossGap, true); // rebind with partial backlog
+    bool relossNames;
+    const relossDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[relossMark .. $]) {
+            if (line == "NAMES #room") { relossNames = true; break; }
+        }
+        if (relossNames) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < relossDeadline);
+    checks ~= Ircv3Check("gap recovery re-emits NAMES even when the previous probe never answered",
+        relossNames && acknowledgments == [1L, 2L, 3L, 4L] && client.lastGapAcknowledged == 4);
     client.config.autoJoinChannels = null;
     client.processLine(":s 353 me = #room :alice");
     client.processLine(":s 366 me #room :End of names");
