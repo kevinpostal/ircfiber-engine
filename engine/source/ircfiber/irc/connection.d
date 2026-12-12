@@ -7461,6 +7461,16 @@ final class PersistentIRCClient {
             emitLog("error", "Holder delivery gap: messages may be missing; membership and authentication are unverified. Requesting NAMES and supported server history.");
             lastGapHandled = generation;
         }
+        // The last refresh may have died with a replaced relay stream (or on
+        // a dead one): its generation is handled and ACKed, so nothing above
+        // re-arms it. If membership is still unknown, re-arm the refresh so
+        // this pass re-emits NAMES + history on the live stream instead of
+        // considering the loss repaired.
+        if (!channelState.length && !confirmedMembership.length && lastGapHandled > 0) {
+            if (!gapNamesPending.length)
+                foreach (chan; unrecordedWantedChannels()) gapNamesPending[chan] = true;
+            if (gapNamesPending.length) gapRefreshPending = true;
+        }
         if (state != ConnectionState.connected || unixMsNow() < nextGapAckAtMs) return;
         if (!gapRefreshPending && generation > 0 && generation <= lastGapAcknowledged) return;
         nextGapAckAtMs = unixMsNow() + 1000;
@@ -23091,6 +23101,25 @@ Ircv3Check[] holderRecoveryRegressionChecks() {
     } while (unixMsNow() < relossDeadline);
     checks ~= Ircv3Check("gap recovery re-emits NAMES even when the previous probe never answered",
         relossNames && acknowledgments == [1L, 2L, 3L, 4L] && client.lastGapAcknowledged == 4);
+    // The holder still reports the same loss (INFO lagging the ACKs) after a
+    // rebind: handled and ACKed, refresh consumed, membership still unknown.
+    // The re-observation must re-emit the refresh on the live stream.
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    const size_t repeatMark = upstream.length;
+    auto repeatGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(repeatGap);
+    bool repeatNames;
+    const repeatDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[repeatMark .. $]) {
+            if (line == "NAMES #room") { repeatNames = true; break; }
+        }
+        if (repeatNames) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < repeatDeadline);
+    checks ~= Ircv3Check("handled-and-acked generation with unknown membership re-emits NAMES on re-observation",
+        repeatNames && acknowledgments == [1L, 2L, 3L, 4L, 4L] && client.lastGapAcknowledged == 4);
     client.config.autoJoinChannels = null;
     client.processLine(":s 353 me = #room :alice");
     client.processLine(":s 366 me #room :End of names");
