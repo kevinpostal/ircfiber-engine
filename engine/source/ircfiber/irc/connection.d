@@ -9141,6 +9141,24 @@ final class PersistentIRCClient {
                     }
                     continue;
                 }
+                // Nord capacity is refused account-wide until its ledger is
+                // (re)activated by a fenced maintenance step, which can take
+                // hours. Park on a slow fixed cadence instead of the 5 s
+                // holder-outage loop; still no backoff growth, ban or report.
+                if (cast(NordCapacityException) e) {
+                    logJsonMap("warn", "connection", "Nord capacity unavailable — retrying in 60s",
+                        ["network": config.name, "host": config.host, "err": errMsg,
+                         "event": "nord_capacity_retry"]);
+                    emitLog("error", "Nord capacity unavailable — retrying in 60s");
+                    state = ConnectionState.waiting_to_retry;
+                    backoff.reset();
+                    emitZeroRetryStatus();
+                    foreach (_; 0 .. 600) {
+                        if (isShutdownRequested) break;
+                        sleep(100.msecs);
+                    }
+                    continue;
+                }
                 // Holder outage: not a network failure and not this network's
                 // fault — no backoff growth, no ban policy, no failure report.
                 // Retry on a short fixed cadence until the holder is back.
