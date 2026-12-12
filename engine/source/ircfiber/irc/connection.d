@@ -2544,6 +2544,23 @@ unittest {
     assert(countsAgainstExitHealth(new Exception("unexpected")));
 }
 
+/// Only an unavailable Nord ledger (no activated ledger, a holder without
+/// nord-capacity-v1, or a holder refusal) can last hours and earns the slow
+/// park. A full ledger frees a slot as soon as any Nord session closes, so it
+/// keeps the short holder-outage cadence and takes the freed slot promptly.
+private bool parksForNordCapacity(Throwable e) nothrow {
+    auto refused = cast(NordCapacityException) e;
+    return refused !is null && refused.reason == "nord_capacity_unavailable";
+}
+
+@("parksForNordCapacity: only an unavailable ledger parks; a full one retries promptly")
+unittest {
+    assert(parksForNordCapacity(new NordCapacityException("nord_capacity_unavailable")));
+    assert(!parksForNordCapacity(new NordCapacityException("nord_capacity_full")));
+    assert(!parksForNordCapacity(new HolderUnavailableException("holder restarting")));
+    assert(!parksForNordCapacity(new Exception("unexpected")));
+}
+
 /// Backup selection needs stronger evidence than route-health accounting.
 private bool provenTerminalDnsTcp(Throwable error) nothrow {
     auto failed = cast(DialFailedException) error;
@@ -9141,11 +9158,12 @@ final class PersistentIRCClient {
                     }
                     continue;
                 }
-                // Nord capacity is refused account-wide until its ledger is
-                // (re)activated by a fenced maintenance step, which can take
+                // An unavailable Nord ledger stays refused account-wide until
+                // a fenced maintenance step (re)activates it, which can take
                 // hours. Park on a slow fixed cadence instead of the 5 s
                 // holder-outage loop; still no backoff growth, ban or report.
-                if (cast(NordCapacityException) e) {
+                // A full ledger falls through to the 5 s cadence below.
+                if (parksForNordCapacity(e)) {
                     logJsonMap("warn", "connection", "Nord capacity unavailable — retrying in 60s",
                         ["network": config.name, "host": config.host, "err": errMsg,
                          "event": "nord_capacity_retry"]);
