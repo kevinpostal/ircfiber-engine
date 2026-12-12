@@ -7438,12 +7438,25 @@ final class PersistentIRCClient {
         pendingHolderGap.meta = Json.undefined;
         if (partialLost || generation > lastGapHandled || generation == 0) {
             invalidateHolderGapState();
+            if (!gapNamesPending.length) {
+                // Membership is unknown and no refresh is queued: the
+                // invalidating pass found channelState already empty, or a
+                // rebind re-invalidated before any 353/366 rebuilt it.
+                // Re-probe what the config wants instead of ACKing a loss
+                // we never repaired. An acknowledged generation with zero
+                // refresh elicits no 353/366, channelState stays empty, and
+                // every later gap ACKs the same empty set forever
+                // (production gap_rebind: 3 GAP_ACKs, 0 NAMES while history
+                // recovery on the same session worked).
+                foreach (chan; unrecordedWantedChannels()) gapNamesPending[chan] = true;
+            }
             logJsonMap("error", "connection", "Holder delivery gap: NAMES cannot restore missing messages",
                 ["event": "holder_delivery_gap", "networkId": config.id.toString(),
                  "holderId": entry.id, "gapGeneration": generation.to!string,
                  "droppedBytes": entry.droppedBytes.to!string, "droppedLines": entry.droppedLines.to!string,
                  "deliveryAmbiguous": entry.deliveryAmbiguous.to!string,
                  "servicesAccountState": "unknown", "rosterEntries": "0",
+                 "namesPending": gapNamesPending.length.to!string,
                  "replayBatches": openBatches.length.to!string]);
             emitLog("error", "Holder delivery gap: messages may be missing; membership and authentication are unverified. Requesting NAMES and supported server history.");
             lastGapHandled = generation;
@@ -23018,6 +23031,38 @@ Ircv3Check[] holderRecoveryRegressionChecks() {
     } while (unixMsNow() < commandDeadline);
     checks ~= Ircv3Check("gap initiates NAMES and negotiated history before acknowledging exactly the new generation",
         names && history && acknowledgments == [1L, 2L] && client.lastGapAcknowledged == 2);
+    // Production gap_rebind: the first recovery's NAMES never reached the
+    // server (dead relay), so no 353/366 rebuilt membership, and a later
+    // generation re-invalidated with channelState already null. The engine
+    // ACKed the generation three times with zero NAMES while history on
+    // the same session worked. Finish the previous recovery's NAMES first
+    // so the re-probe below is a fresh read, not a coalesced duplicate.
+    client.processLine(":s 366 me #room :End of names");
+    client.config.autoJoinChannels = ["#room"];
+    client.channelState = null;
+    client.confirmedMembership = null;
+    client.gapNamesPending = null;
+    client.nextGapAckAtMs = 0;
+    // The previous recovery's sends charged the fake-lag model; a later gap
+    // starts from zero accrual, like a fresh registration does.
+    client.pacer.resetAccrual();
+    gap = 3;
+    const size_t unknownMark = upstream.length;
+    auto unknownGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(unknownGap);
+    bool unknownNames, unknownHistory;
+    const unknownDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[unknownMark .. $]) {
+            if (line == "NAMES #room") unknownNames = true;
+            if (line.startsWith("CHATHISTORY ")) unknownHistory = true;
+        }
+        if (unknownNames && unknownHistory) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < unknownDeadline);
+    checks ~= Ircv3Check("gap recovery with unknown membership still re-probes wanted channels before ACKing",
+        unknownNames && unknownHistory && acknowledgments == [1L, 2L, 3L] && client.lastGapAcknowledged == 3);
+    client.config.autoJoinChannels = null;
     client.processLine(":s 353 me = #room :alice");
     client.processLine(":s 366 me #room :End of names");
     checks ~= Ircv3Check("fresh NAMES without self never invents own channel membership",
