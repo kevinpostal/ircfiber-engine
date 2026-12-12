@@ -1773,6 +1773,7 @@ version (ServicesWireHarness) {
         void markerChanged() {}
         void adoptOwnAccount(string a) { who = ServicesActor(ServicesActorState.account, a); }
         bool ownChannelStatus(string, out string p) { p = ""; return false; }
+        bool managedNetwork() { return false; }
     }
 
     /// A scripted Anope: answers WHOIS/VERSION pins, echoes CTCP PING

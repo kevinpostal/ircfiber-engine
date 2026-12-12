@@ -74,7 +74,7 @@ struct ServiceSyntaxSpec {
 /// Read forms not represented by an individual mutation action.
 enum ServiceReadSyntax {
     nickInfo, botInfo, memoList, groups, botList, stats, waiting,
-    akillView, queueList, accessList, xopList, flagsModify
+    akillView, queueList, accessList, xopList, flagsModify, certList, ajoinList, alist
 }
 
 private ServiceSyntaxSpec syntax(string command, string suffix = "",
@@ -96,6 +96,19 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.accountPrivacy:
             return [syntax("SET HIDE", v21 ? "{EMAIL | STATUS | MASK | QUIT} {ON | OFF}"
                 : "{EMAIL | STATUS | USERMASK | QUIT} {ON | OFF}", ServiceSyntaxKind.literal)];
+        // Anope 2.1 only (the account hub never drives the 2.0 grammar).
+        case ServiceAction.accountSettings: return v21 ? servicesReadSyntax(ServiceReadSyntax.nickInfo, v21) : null;
+        case ServiceAction.accountSet: return v21 ? [syntax("SET", "option parameters")] : null;
+        case ServiceAction.accountConfirmEmail: return v21 ? [syntax("CONFIRM EMAIL", "code")] : null;
+        case ServiceAction.accountUngroup: return v21 ? [syntax("UNGROUP", "[nick]")] : null;
+        case ServiceAction.accountDrop: return v21 ? [syntax("DROP", "nickname [code]")] : null;
+        case ServiceAction.accountLogout: return v21 ? [syntax("LOGOUT", "[nickname [REVALIDATE]]")] : null;
+        case ServiceAction.accountCertList: return servicesReadSyntax(ServiceReadSyntax.certList, v21);
+        case ServiceAction.accountCertDel: return v21 ? [syntax("CERT", "DEL [nickname] fingerprint")] : null;
+        case ServiceAction.accountAjoinList: return servicesReadSyntax(ServiceReadSyntax.ajoinList, v21);
+        case ServiceAction.accountAjoinAdd: return v21 ? [syntax("AJOIN", "ADD [nickname] channel [key]")] : null;
+        case ServiceAction.accountAjoinDel: return v21 ? [syntax("AJOIN", "DEL [nickname] channel")] : null;
+        case ServiceAction.accountAlist: return servicesReadSyntax(ServiceReadSyntax.alist, v21);
         case ServiceAction.channelRegister: return [syntax("REGISTER", "channel [description]")];
         case ServiceAction.channelAccessSet:
         case ServiceAction.channelAccessRemove:
@@ -182,6 +195,9 @@ ServiceSyntaxSpec[] servicesReadSyntax(ServiceReadSyntax read, bool v21, string 
         case ServiceReadSyntax.xopList: return servicesSyntax(ServiceAction.channelAccessList, v21, "xop", tier);
         case ServiceReadSyntax.flagsModify: return [syntax("FLAGS", v21
             ? "channel [MODIFY] mask changes [description]" : "channel [MODIFY] mask changes")];
+        case ServiceReadSyntax.certList: return v21 ? [syntax("CERT", "VIEW [nickname]")] : null;
+        case ServiceReadSyntax.ajoinList: return v21 ? [syntax("AJOIN", "LIST [nickname]")] : null;
+        case ServiceReadSyntax.alist: return v21 ? [syntax("ALIST", "[nickname]")] : null;
     }
 }
 

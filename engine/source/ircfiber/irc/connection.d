@@ -4630,6 +4630,9 @@ private final class ConnectionServicesHost : ServicesHost {
     bool ownChannelStatus(string channel, out string prefixes) {
         return c.ownChannelStatus(channel, prefixes);
     }
+
+    /// The Fiber-managed network (services accounts are provisioned by the gateway).
+    bool managedNetwork() { return c.config.host == DEFAULT_FIBER_HOST; }
 }
 
 /// Whether the user renaming away from a tracked DM nick is the person that

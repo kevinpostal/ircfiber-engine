@@ -35,7 +35,7 @@ module ircfiber.irc.services_identity;
 
 import std.algorithm : canFind, endsWith, sort, startsWith;
 import std.array : join, split;
-import std.ascii : isDigit;
+import std.ascii : isDigit, isHexDigit, isAlphaNum;
 import std.conv : to;
 import std.string : indexOf, lastIndexOf, strip, stripLeft, toLower;
 import std.uni : icmp;
@@ -63,6 +63,18 @@ void registerIdentityServicesOperations() {
     reg(ServiceAction.accountGroup, &runAccountGroup);
     reg(ServiceAction.accountRecover, &runAccountRecover);
     reg(ServiceAction.accountPrivacy, &runAccountPrivacy);
+    reg(ServiceAction.accountSettings, &runAccountSettings);
+    reg(ServiceAction.accountSet, &runAccountSet);
+    reg(ServiceAction.accountConfirmEmail, &runAccountConfirmEmail);
+    reg(ServiceAction.accountUngroup, &runAccountUngroup);
+    reg(ServiceAction.accountDrop, &runAccountDrop);
+    reg(ServiceAction.accountLogout, &runAccountLogout);
+    reg(ServiceAction.accountCertList, &runAccountCertList);
+    reg(ServiceAction.accountCertDel, &runAccountCertDel);
+    reg(ServiceAction.accountAjoinList, &runAccountAjoinList);
+    reg(ServiceAction.accountAjoinAdd, &runAccountAjoinAdd);
+    reg(ServiceAction.accountAjoinDel, &runAccountAjoinDel);
+    reg(ServiceAction.accountAlist, &runAccountAlist);
     reg(ServiceAction.hostInfo, &runHostInfo);
     reg(ServiceAction.hostRequest, &runHostRequest);
     reg(ServiceAction.hostOn, &runHostOn);
@@ -146,7 +158,8 @@ private enum K_ACCOUNT = "Account";
 private enum K_VHOST = "VHost";
 private static immutable string[] INFO_KEYS_21 = ["Account", "Account registered", "Nick registered",
     "Online from", "Last seen", "Last seen mask", "Last quit message", "Email address", "VHost", "Expires",
-    "Options", "Greet", "Suspended", "Suspended by", "Suspend reason", "Suspended on", "Suspension expires"];
+    "Options", "Greet", "Suspended", "Suspended by", "Suspend reason", "Suspended on", "Suspension expires",
+    "Protection after"];
 private static immutable string[] INFO_KEYS_20 = ["Account", "Online from", "Last seen address", "Registered",
     "Last seen", "Last quit message", "Email address", "VHost", "Expires", "Options", "Greet", "Suspended",
     "Suspended by", "Suspend reason", "Suspended on", "Suspension expires"];
@@ -1427,7 +1440,11 @@ private void runAccountGroups(ServicesTransaction txn, AnopeGrammar g) {
             return;
         }
         const revision = servicesRevision(txn, groupsCanonical(account, groups.nicks));
-        readCapabilities(txn, [ServiceAction.accountGroup], (Json caps) {
+        ServiceAction[] reads = [ServiceAction.accountGroup, ServiceAction.accountUngroup];
+        // The Fiber network's account belongs to the website login: never offer DROP there.
+        if (!txn.managed) reads ~= ServiceAction.accountDrop;
+        readCapabilities(txn, reads, (Json caps) {
+            if (txn.managed) putServiceCapability(caps, ServiceAction.accountDrop, "unsupported", "managed_account");
             txn.complete(ServiceStatus.confirmed, "", groupsJson(account, groups.nicks), revision, caps);
         });
     });
@@ -2802,6 +2819,1266 @@ private void runMemoLimitSet(ServicesTransaction txn, AnopeGrammar g) {
     });
 }
 
+// ── Account hub (Anope 2.1 only) ───────────────────────────────────────────
+//
+// SET options, CONFIRM EMAIL, UNGROUP, DROP, LOGOUT, CERT, AJOIN and ALIST
+// for the identified owner. Every verdict needs the exact source text naming
+// the actor's account, and every write is verified by a fresh read of the
+// state it changed (own INFO, GLIST, CERT VIEW, AJOIN LIST) except LANGUAGE
+// (INFO never shows it) and an email change awaiting its confirmation code.
+
+// SET (ns_group.cpp, ns_set_protect.cpp, ns_set_op.cpp, ns_set_keepmodes.cpp,
+// ns_list.cpp, greet.cpp, ns_set_language.cpp, ns_email.cpp, language.h).
+private enum M_SET_DISPLAY_CHANGED = "The new display is now \x02%s\x02.";
+private enum M_SET_DISPLAY_FOREIGN = "The new display nickname must belong to the %s account.";
+private enum M_PROTECT_ON = "Protection is now \x02on\x02 for \x02%s\x02.";
+private enum M_PROTECT_OFF = "Protection is now \x02off\x02 for \x02%s\x02.";
+private enum M_PROTECT_AFTER = "Protection is now \x02on\x02 after \x02%lu seconds\x02 for \x02%s\x02.";
+private enum M_PROTECT_RANGE = "Protection delay must be between %s and %s.";
+private enum M_OWNERSHIP_DISABLED = "This command may not be used on this network because nickname ownership is disabled.";
+private enum M_AUTOOP_ON = "Services will from now on set status modes on %s in channels.";
+private enum M_AUTOOP_OFF = "Services will no longer set status modes on %s in channels.";
+private enum M_KEEPMODES_ON = "Keep modes for %s is now \x02on\x02.";
+private enum M_KEEPMODES_OFF = "Keep modes for %s is now \x02off\x02.";
+private enum M_PRIVATE_ON = "Private option is now \x02on\x02 for \x02%s\x02.";
+private enum M_PRIVATE_OFF = "Private option is now \x02off\x02 for \x02%s\x02.";
+private enum M_GREET_CHANGED = "Greet message for \x02%s\x02 changed to \x02%s\x02.";
+private enum M_GREET_UNSET = "Greet message for \x02%s\x02 unset.";
+private enum M_LANGUAGE_CHANGED = "Language changed to \x02%s\x02.";
+private enum M_LANGUAGE_AMBIGUOUS = "Multiple languages matched \x02%s\x02. Please be more specific.";
+private enum M_EMAIL_CHANGED = "Email address for \x02%s\x02 changed to \x02%s\x02.";
+private enum M_EMAIL_CONFIRM_SENT = "A confirmation email has been sent to \x02%s\x02. Follow the instructions in it to change your email address.";
+private enum M_EMAIL_INVALID = "\x02%s\x02 is not a valid email address.";
+private enum M_EMAIL_LIMIT_ONE = "The email address \x02%s\x02 has reached its usage limit of %u user.";
+private enum M_EMAIL_LIMIT_MANY = "The email address \x02%s\x02 has reached its usage limit of %u users.";
+private enum M_EMAIL_UNCONFIRMED = "You may not change the email address of an unconfirmed account.";
+// CONFIRM EMAIL (ns_email.cpp).
+private enum M_EMAIL_CHANGE_CONFIRMED = "The email address of %s has been changed from \x02%s\x02 to \x02%s\x02.";
+private enum M_EMAIL_NO_PENDING = "There is no email address change confirmation pending for %s.";
+private enum M_EMAIL_CODE_INCORRECT = "The email address change confirmation code you specified for %s is incorrect.";
+private enum M_EMAIL_CODE_EXPIRED = "The email address change request for %s has expired.";
+// UNGROUP (ns_group.cpp).
+private enum M_UNGROUPED = "Nick %s has been ungrouped from %s.";
+private enum M_UNGROUP_FOREIGN = "Nick %s does not belong to your account.";
+private enum M_UNGROUP_SINGLE = "Your nick does not belong to an account, you can't ungroup it.";
+// DROP (ns_drop.cpp, language.h CONFIRM_DROP).
+private enum M_CONFIRM_DROP = "Please confirm that you want to drop \x02%s\x02 with \x02%s\x1B%s\x1B%s\x02";
+private enum M_DROPPED = "Nickname \x02%s\x02 has been dropped.";
+private enum M_DROP_DISPLAY = "You may not drop \x02%s\x02 as it is the display nick for the account.";
+// LOGOUT (ns_logout.cpp, language.h).
+private enum M_LOGGED_OUT = "Your nick has been logged out.";
+private enum M_NOT_IN_USE = "Nick \x02%s\x02 isn't currently in use.";
+// CERT (ns_cert.cpp).
+private enum M_CERT_EMPTY = "%s's certificate list is empty.";
+private enum M_CERT_HEADER = "Certificate list for %s:";
+private enum M_CERT_ROW = "\x02{fingerprint}\x02 -- created by {creator} at {created}";
+private enum M_CERT_ROW_DESC = "\x02{fingerprint}\x02 -- created by {creator} at {created} ({description})";
+private enum M_CERT_DELETED = "\x02%s\x02 deleted from %s's certificate list.";
+private enum M_CERT_ABSENT = "\x02%s\x02 not found on %s's certificate list.";
+// AJOIN (ns_ajoin.cpp, language.h).
+private enum M_AJOIN_EMPTY = "%s's auto join list is empty.";
+private enum M_AJOIN_HEADER = "%s's auto join list:";
+private enum M_AJOIN_ROW = "{number}: \x02{channel}\x02";
+private enum M_AJOIN_ROW_KEY = "{number}: \x02{channel}\x02 (key: {key})";
+private enum M_AJOIN_ADDED = "%s added to %s's auto join list.";
+private enum M_AJOIN_ALREADY = "%s is already on %s's auto join list.";
+private enum M_AJOIN_BAD_KEY = "%s had an invalid key specified, and was thus ignored.";
+private enum M_AJOIN_MAX_ONE = "The maximum of %u auto join entry has been reached.";
+private enum M_AJOIN_MAX_MANY = "The maximum of %u auto join entries has been reached.";
+private enum M_AJOIN_REMOVED = "%s was removed from %s's auto join list.";
+private enum M_AJOIN_ABSENT = "%s was not found on %s's auto join list.";
+private enum M_CHAN_INVALID = "Channel %s is not a valid channel.";
+// ALIST (ns_alist.cpp).
+private enum M_ALIST_HEADER = "Channels that \x02%s\x02 has access on:";
+private enum M_ALIST_ROW = "{number}: \x02{channel}\x02 = {access}";
+private enum M_ALIST_ROW_DESC = "{number}: \x02{channel}\x02 = {access} ({description})";
+private enum M_ALIST_END = "End of list - %d channels shown.";
+private enum M_ALIST_EMPTY = "\x02%s\x02 has no access in any channels.";
+
+private static immutable string[3][] ACCOUNT_SET_REFUSALS = [
+    [M_SET_DISPLAY_FOREIGN, "r", "not_in_group"],
+    [M_PROTECT_RANGE, "r", "protect_delay_range"],
+    [M_OWNERSHIP_DISABLED, "u", "ownership_disabled"],
+    [M_LANGUAGE_AMBIGUOUS, "r", "language_ambiguous"],
+    [M_EMAIL_INVALID, "r", "invalid_email"],
+    [M_EMAIL_LIMIT_ONE, "r", "email_limit"],
+    [M_EMAIL_LIMIT_MANY, "r", "email_limit"],
+    [M_EMAIL_UNCONFIRMED, "r", "unconfirmed_account"],
+    [M_NOT_REGISTERED, "r", "not_registered"],
+];
+
+private static immutable string[3][] CONFIRM_EMAIL_REFUSALS = [
+    [M_EMAIL_NO_PENDING, "r", "no_pending_change"],
+    [M_EMAIL_CODE_INCORRECT, "r", "invalid_code"],
+    [M_EMAIL_CODE_EXPIRED, "r", "code_expired"],
+    [M_EMAIL_LIMIT_ONE, "r", "email_limit"],
+    [M_EMAIL_LIMIT_MANY, "r", "email_limit"],
+    [M_NOT_REGISTERED, "r", "not_registered"],
+];
+
+private static immutable string[3][] UNGROUP_REFUSALS = [
+    [M_UNGROUP_FOREIGN, "r", "not_in_group"],
+    [M_UNGROUP_SINGLE, "r", "not_grouped"],
+    [M_NOT_REGISTERED, "r", "not_registered"],
+];
+
+private static immutable string[3][] DROP_REFUSALS = [
+    [M_DROP_DISPLAY, "r", "display_nick"],
+    [M_NOT_REGISTERED, "r", "not_registered"],
+    [M_ACCESS_DENIED, "r", "permission_denied"],
+];
+
+private static immutable string[3][] LOGOUT_REFUSALS = [
+    [M_NOT_IN_USE, "r", "not_in_use"],
+];
+
+private static immutable string[3][] CERT_REFUSALS = [
+    [M_CERT_ABSENT, "r", "not_found"],
+    [M_NOT_REGISTERED, "r", "not_registered"],
+];
+
+private static immutable string[3][] AJOIN_REFUSALS = [
+    [M_AJOIN_MAX_ONE, "r", "ajoin_limit"],
+    [M_AJOIN_MAX_MANY, "r", "ajoin_limit"],
+    [M_AJOIN_ABSENT, "r", "not_found"],
+    [M_CHAN_INVALID, "r", "invalid_channel"],
+    [M_NOT_REGISTERED, "r", "not_registered"],
+];
+
+private static immutable string[3][] ALIST_REFUSALS = [
+    [M_NOT_REGISTERED, "r", "not_registered"],
+];
+
+/// The hub drives only the 2.1 grammar, and only for an identified owner.
+private bool accountHubReady(ServicesTransaction txn, AnopeGrammar g) {
+    if (!g.v21) {
+        auto caps = Json.emptyObject;
+        putServiceCapability(caps, txn.request.action, "unsupported", "unsupported");
+        txn.complete(ServiceStatus.unavailable, "unsupported", Json.undefined, "", caps);
+        return false;
+    }
+    if (txn.actor.state != ServicesActorState.account || !txn.actor.account.length) {
+        txn.complete(ServiceStatus.rejected, "not_identified");
+        return false;
+    }
+    return true;
+}
+
+private bool readComplete(const ref ServiceFrame f) {
+    return f.outcome == ServiceFrameOutcome.completed && frameComplete(f);
+}
+
+private string unrecognizedReason(const ref ServiceFrame f) {
+    if (f.outcome != ServiceFrameOutcome.completed) return incompleteReason(f);
+    return f.lines.length ? "unrecognized_reply" : "no_reply";
+}
+
+/// A recognised refusal, else the reason nothing was recognised.
+private void completeUnanswered(ServicesTransaction txn, AnopeGrammar g, const ref ServiceFrame f,
+        const string[3][] refusals, string[] details = null) {
+    ServiceStatus st;
+    string reason;
+    if (findRefusal(g, f, refusals, st, reason))
+        txn.complete(st, reason, Json.undefined, "", Json.undefined, details);
+    else txn.complete(ServiceStatus.unconfirmed, unrecognizedReason(f), Json.undefined, "", Json.undefined, details);
+}
+
+private Json jsonStrings(const string[] items) {
+    Json[] list;
+    foreach (s; items) list ~= Json(s);
+    return Json(list);
+}
+
+/// `a, b, c` as Anope joins channel lists in AJOIN replies.
+private string[] commaList(string text) {
+    string[] out_;
+    foreach (part; text.split(","))
+        if (part.strip.length) out_ ~= part.strip;
+    return out_;
+}
+
+private bool hasChannel(const string[] channels, string channel) {
+    foreach (c; channels) if (asciiSame(c, channel)) return true;
+    return false;
+}
+
+// ── SET / own settings ─────────────────────────────────────────────────────
+
+/// Own SET state as own INFO shows it (2.1 InfoFormatter, any language).
+struct AccountSettings {
+    string display;
+    bool hasEmail;
+    string email;
+    bool protect;
+    bool hasProtectAfter;
+    string protectAfter;
+    bool autoop;
+    bool keepmodes;
+    bool unlisted;
+    bool hasGreet;
+    string greet;
+}
+
+private string infoField(const ref NickInfo info, string key, out bool found) {
+    foreach (ref fv; info.fields)
+        if (fv[0] == key) {
+            found = true;
+            return fv[1];
+        }
+    return "";
+}
+
+/// One translated INFO `Options:` label.
+private bool hasInfoOption(AnopeGrammar g, const string[] options, string english) {
+    foreach (o; options)
+        if (o == english || g.isVariant(english, o)) return true;
+    return false;
+}
+
+AccountSettings accountSettingsFrom(AnopeGrammar g, const ref NickInfo info) {
+    AccountSettings s;
+    s.display = info.account;
+    s.email = infoField(info, "Email address", s.hasEmail);
+    s.protectAfter = infoField(info, "Protection after", s.hasProtectAfter);
+    s.greet = infoField(info, "Greet", s.hasGreet);
+    bool found;
+    string[] options;
+    foreach (o; infoField(info, "Options", found).split(", "))
+        if (o.strip.length) options ~= o.strip;
+    s.protect = hasInfoOption(g, options, "Protection");
+    s.autoop = hasInfoOption(g, options, "Auto op");
+    s.keepmodes = hasInfoOption(g, options, "Keep modes");
+    s.unlisted = hasInfoOption(g, options, "Private");
+    return s;
+}
+
+private Json accountSettingsJson(string account, const ref AccountSettings s, const string[] available) {
+    auto j = Json(["kind": Json("accountSettings"), "account": Json(account), "display": Json(s.display),
+        "protect": Json(s.protect), "autoop": Json(s.autoop), "keepmodes": Json(s.keepmodes),
+        "unlisted": Json(s.unlisted), "availableOptions": jsonStrings(available)]);
+    if (s.hasEmail) j["email"] = Json(s.email);
+    if (s.hasProtectAfter) j["protectAfter"] = Json(s.protectAfter);
+    if (s.hasGreet) j["greet"] = Json(s.greet);
+    return j;
+}
+
+/// Every reviewed setting; never the HELP-derived option list.
+private Json accountSettingsCanonical(const ref AccountSettings s) {
+    return Json(["kind": Json("accountSettings"), "display": Json(s.display.toLower),
+        "email": s.hasEmail ? Json(s.email) : Json(null), "protect": Json(s.protect),
+        "protectAfter": s.hasProtectAfter ? Json(s.protectAfter) : Json(null), "autoop": Json(s.autoop),
+        "keepmodes": Json(s.keepmodes), "unlisted": Json(s.unlisted),
+        "greet": s.hasGreet ? Json(s.greet) : Json(null)]);
+}
+
+private static immutable string[2][8] SET_OPTIONS = [["DISPLAY", "display"], ["PROTECT", "protect"],
+    ["AUTOOP", "autoop"], ["KEEPMODES", "keepmodes"], ["PRIVATE", "unlisted"], ["GREET", "greet"],
+    ["LANGUAGE", "language"], ["EMAIL", "email"]];
+
+/// `HELP SET` option rows (ns_set.cpp HelpWrapper): `SET <OPTION>  description`
+/// (fixed) or `SET <OPTION>: description` (flexible). Command names are never
+/// translated; hidden or unloaded options are simply absent.
+string[] helpSetOptions(const ref ServiceFrame f) {
+    string[] out_;
+    foreach (ref l; f.lines) {
+        string[] words;
+        foreach (w; l.plain.split(' '))
+            if (w.length) words ~= w;
+        if (words.length < 2 || words[0] != "SET") continue;
+        auto opt = words[1];
+        if (opt.endsWith(":")) opt = opt[0 .. $ - 1];
+        foreach (ref p; SET_OPTIONS)
+            if (opt == p[0] && !out_.canFind(p[1])) out_ ~= p[1];
+    }
+    return out_;
+}
+
+private string onOff(string v) { return v == "on" ? "ON" : v == "off" ? "OFF" : ""; }
+
+/// The exact NickServ body for one validated option ("" if impossible).
+/// SET PROTECT takes whole seconds (TryConvert<time_t>), so `20s` sends `20`.
+string accountSetBody(string option, string value) {
+    switch (option) {
+        case "display": return value.length ? "SET DISPLAY " ~ value : "";
+        case "protect":
+            if (value == "on" || value == "off") return "SET PROTECT " ~ onOff(value);
+            if (value.length > 1 && value[$ - 1] == 's') {
+                foreach (c; value[0 .. $ - 1]) if (!isDigit(c)) return "";
+                return "SET PROTECT " ~ value[0 .. $ - 1];
+            }
+            return "";
+        case "autoop": return onOff(value).length ? "SET AUTOOP " ~ onOff(value) : "";
+        case "keepmodes": return onOff(value).length ? "SET KEEPMODES " ~ onOff(value) : "";
+        case "unlisted": return onOff(value).length ? "SET PRIVATE " ~ onOff(value) : "";
+        case "greet": return value.length ? "SET GREET " ~ value : "SET GREET";
+        case "language": return value.length ? "SET LANGUAGE " ~ value : "SET LANGUAGE";
+        case "email": return value.length ? "SET EMAIL " ~ value : "";
+        default: return "";
+    }
+}
+
+/// SET evidence: the acknowledgement for exactly this option, direction and account.
+struct AccountSetEval {
+    bool ack;
+    /// changed | unset | confirmationSent
+    string effect;
+    bool refused;
+    ServiceStatus refusalStatus;
+    string refusal;
+
+    bool conflicting() const { return ack && refused; }
+}
+
+AccountSetEval evaluateAccountSet(AnopeGrammar g, const ref ServiceFrame f, string option, string value,
+        string account, NickEq same) {
+    AccountSetEval e;
+    e.effect = "changed";
+    string[] c;
+    bool names(string msgid) { return g.matches(msgid, f, c) && c.length && same(c[0], account); }
+    bool toggled(string on, string off) { return value == "on" ? names(on) : value == "off" && names(off); }
+    switch (option) {
+        case "display":
+            e.ack = g.matches(M_SET_DISPLAY_CHANGED, f, c) && c.length && same(c[0], value);
+            break;
+        case "protect":
+            if (value == "on" || value == "off") e.ack = toggled(M_PROTECT_ON, M_PROTECT_OFF);
+            else e.ack = g.matches(M_PROTECT_AFTER, f, c) && c.length == 2 && value.length > 1
+                && c[0] == value[0 .. $ - 1] && same(c[1], account);
+            break;
+        case "autoop": e.ack = toggled(M_AUTOOP_ON, M_AUTOOP_OFF); break;
+        case "keepmodes": e.ack = toggled(M_KEEPMODES_ON, M_KEEPMODES_OFF); break;
+        case "unlisted": e.ack = toggled(M_PRIVATE_ON, M_PRIVATE_OFF); break;
+        case "greet":
+            if (value.length) e.ack = g.matches(M_GREET_CHANGED, f, c) && c.length == 2 && same(c[0], account)
+                && c[1] == value;
+            else {
+                e.ack = names(M_GREET_UNSET);
+                e.effect = "unset";
+            }
+            break;
+        case "language":
+            // The language's own (translated) name; the reply may already be in it.
+            e.ack = g.matches(M_LANGUAGE_CHANGED, f, c) && c.length == 1;
+            if (!value.length) e.effect = "unset";
+            break;
+        case "email":
+            if (g.matches(M_EMAIL_CHANGED, f, c) && c.length == 2 && same(c[0], account) && asciiSame(c[1], value))
+                e.ack = true;
+            else if (g.matches(M_EMAIL_CONFIRM_SENT, f, c) && c.length == 1 && asciiSame(c[0], value)) {
+                e.ack = true;
+                e.effect = "confirmationSent";
+            }
+            break;
+        default:
+            break;
+    }
+    e.refused = findRefusal(g, f, ACCOUNT_SET_REFUSALS, e.refusalStatus, e.refusal);
+    return e;
+}
+
+/// Own INFO after the write shows the requested state.
+bool accountSetReadback(string option, string value, const ref AccountSettings s, NickEq same) {
+    switch (option) {
+        case "display": return s.display.length && same(s.display, value);
+        case "protect": return s.protect == (value != "off");
+        case "autoop": return s.autoop == (value == "on");
+        case "keepmodes": return s.keepmodes == (value == "on");
+        case "unlisted": return s.unlisted == (value == "on");
+        case "greet": return value.length ? s.hasGreet && s.greet == value : !s.hasGreet;
+        case "email": return s.hasEmail && asciiSame(s.email, value);
+        default: return false;
+    }
+}
+
+/// Own INFO of the actor's account, as the owner's (hidden-field) view.
+private void readOwnSettings(ServicesTransaction txn, AnopeGrammar g, void delegate(AccountSettings) done) {
+    const account = txn.actor.account;
+    const body_ = "INFO " ~ account;
+    if (!fitsOrReject(txn, body_)) return;
+    txn.frame(readSpec(body_), (ServiceFrame f) {
+        if (readFailed(txn, f)) return;
+        auto info = parseNickInfo(g, f);
+        if (!info.recognized) return completeUnanswered(txn, g, f, null);
+        if (!info.registered || !txn.sameNick(info.account, account)
+                || !privateInfoView(txn.actor, info, account, &txn.sameNick)) {
+            txn.complete(ServiceStatus.unavailable, "not_identified");
+            return;
+        }
+        done(accountSettingsFrom(g, info));
+    });
+}
+
+private void runAccountSettings(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const account = txn.actor.account;
+    readOwnSettings(txn, g, (AccountSettings s) {
+        txn.frame(readSpec("HELP SET"), (ServiceFrame h) {
+            auto caps = Json.emptyObject;
+            string[] options;
+            if (!readComplete(h)) putServiceCapability(caps, ServiceAction.accountSet, "unknown", incompleteReason(h));
+            else if (g.hasAny(UNKNOWN_COMMAND, h))
+                putServiceCapability(caps, ServiceAction.accountSet, "unsupported", "command_unavailable");
+            else {
+                options = helpSetOptions(h);
+                putServiceCapability(caps, ServiceAction.accountSet, "allowed");
+            }
+            readServicesActionHelp(txn, txn.endpoint.service, ServiceAction.accountLogout, (HelpEvidence he) {
+                putServiceCapability(caps, ServiceAction.accountLogout, he.state, he.reasonCode);
+                txn.complete(ServiceStatus.confirmed, "", accountSettingsJson(account, s, options),
+                    servicesRevision(txn, accountSettingsCanonical(s)), caps);
+            });
+        });
+    });
+}
+
+private void runAccountSet(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const option = paramString(txn, "option");
+    const value = paramString(txn, "value");
+    const account = txn.actor.account;
+    const body_ = accountSetBody(option, value);
+    if (!body_.length) {
+        txn.complete(ServiceStatus.rejected, "invalid_option");
+        return;
+    }
+    const info = "INFO " ~ account;
+    if (!fitsOrReject(txn, body_) || !fitsOrReject(txn, info)) return;
+    // A new email address never becomes a generic detail line.
+    const privateReply = option == "email";
+    requireHelp(txn, ServiceAction.accountSet, () {
+        readOwnSettings(txn, g, (AccountSettings before) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, accountSettingsCanonical(before)))) return;
+            txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary), (ServiceFrame f) {
+                if (ambiguousWrite(txn, f)) return;
+                auto e = evaluateAccountSet(g, f, option, value, account, &txn.sameNick);
+                auto details = privateReply ? null : txn.details(f.lines);
+                if (e.conflicting) return completeConflict(txn, details);
+                if (!e.ack) {
+                    if (e.refused) txn.complete(e.refusalStatus, e.refusal, Json.undefined, "", Json.undefined, details);
+                    else txn.complete(ServiceStatus.unconfirmed, f.outcome == ServiceFrameOutcome.completed
+                        ? "no_ack" : incompleteReason(f), Json.undefined, "", Json.undefined, details);
+                    return;
+                }
+                auto data = Json(["kind": Json("accountSetting"), "option": Json(option), "value": Json(value),
+                    "effect": Json(e.effect)]);
+                if (option == "language") {
+                    // INFO never shows the language: accepted, not verified.
+                    data["verification"] = Json("acceptedOnly");
+                    txn.complete(ServiceStatus.unconfirmed, "language_unverified", data, "", Json.undefined, details);
+                    return;
+                }
+                if (e.effect == "confirmationSent") {
+                    data["verification"] = Json("acceptedOnly");
+                    txn.complete(ServiceStatus.unconfirmed, "email_confirmation_required", data, "", Json.undefined,
+                        null);
+                    return;
+                }
+                // INFO of the old display still works: it stays a nick of the account.
+                txn.frame(readSpec(info), (ServiceFrame after) {
+                    auto back = parseNickInfo(g, after);
+                    if (!readComplete(after) || !back.registered) {
+                        txn.complete(ServiceStatus.unconfirmed, "readback_unavailable", Json.undefined, "",
+                            Json.undefined, details);
+                        return;
+                    }
+                    auto now = accountSettingsFrom(g, back);
+                    const sameAccount = option == "display" || txn.sameNick(back.account, account);
+                    if (!sameAccount || !accountSetReadback(option, value, now, &txn.sameNick)) {
+                        txn.complete(ServiceStatus.unconfirmed, "readback_mismatch", Json.undefined, "",
+                            Json.undefined, details);
+                        return;
+                    }
+                    data["verification"] = Json("readback");
+                    // A new display renames the login, so the old review binding is over.
+                    const revision = option == "display" ? "" : servicesRevision(txn, accountSettingsCanonical(now));
+                    txn.complete(ServiceStatus.confirmed, "", data, revision, Json.undefined, details);
+                });
+            });
+        });
+    });
+}
+
+// ── CONFIRM EMAIL ──────────────────────────────────────────────────────────
+
+private void runAccountConfirmEmail(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const code = paramString(txn, "code");
+    const account = txn.actor.account;
+    const body_ = "CONFIRM EMAIL " ~ code;
+    if (!fitsOrReject(txn, body_)) return;
+    requireHelp(txn, ServiceAction.accountConfirmEmail, () {
+        txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary), (ServiceFrame f) {
+            if (ambiguousWrite(txn, f)) return;
+            string[] c;
+            // `%s` is the confirming nick: the account or the nick we use.
+            const ack = g.matches(M_EMAIL_CHANGE_CONFIRMED, f, c) && c.length == 3
+                && (txn.sameNick(c[0], account) || txn.sameNick(c[0], txn.ownNick()));
+            ServiceStatus st;
+            string reason;
+            const refused = findRefusal(g, f, CONFIRM_EMAIL_REFUSALS, st, reason);
+            if (ack && refused) return completeConflict(txn, null);
+            if (!ack) {
+                if (refused) txn.complete(st, reason);
+                else txn.complete(ServiceStatus.unconfirmed, unrecognizedReason(f));
+                return;
+            }
+            const email = c[2];
+            const info = "INFO " ~ account;
+            if (!fitsOrReject(txn, info)) return;
+            txn.frame(readSpec(info), (ServiceFrame after) {
+                auto back = parseNickInfo(g, after);
+                if (!readComplete(after) || !back.registered || !txn.sameNick(back.account, account)) {
+                    txn.complete(ServiceStatus.unconfirmed, "readback_unavailable");
+                    return;
+                }
+                auto s = accountSettingsFrom(g, back);
+                if (!s.hasEmail || !asciiSame(s.email, email)) {
+                    txn.complete(ServiceStatus.unconfirmed, "readback_mismatch");
+                    return;
+                }
+                txn.complete(ServiceStatus.confirmed, "",
+                    Json(["kind": Json("emailConfirmed"), "email": Json(email)]),
+                    servicesRevision(txn, accountSettingsCanonical(s)));
+            });
+        });
+    });
+}
+
+// ── UNGROUP / DROP ─────────────────────────────────────────────────────────
+
+/// Own GLIST as a pre-read; anything but a whole list answers the request.
+private void readOwnGroups(ServicesTransaction txn, AnopeGrammar g, void delegate(string[]) done) {
+    txn.frame(readSpec("GLIST"), (ServiceFrame f) {
+        ServiceStatus st;
+        string reason;
+        if (findRefusal(g, f, GLIST_REFUSALS, st, reason)) {
+            txn.complete(st, reason);
+            return;
+        }
+        if (readFailed(txn, f)) return;
+        auto groups = parseGroupList(g, f);
+        if (!groups.ok) {
+            txn.complete(ServiceStatus.unconfirmed, unrecognizedReason(f));
+            return;
+        }
+        done(groups.nicks);
+    });
+}
+
+/// Post-write GLIST: `nick` must be gone from the account.
+private void verifyNickRemoved(ServicesTransaction txn, AnopeGrammar g, string nick, Json data, string[] details) {
+    const account = txn.actor.account;
+    txn.frame(readSpec("GLIST"), (ServiceFrame gl) {
+        auto groups = parseGroupList(g, gl);
+        if (!readComplete(gl) || !groups.ok) {
+            txn.complete(ServiceStatus.unconfirmed, "readback_unavailable", data, "", Json.undefined, details);
+            return;
+        }
+        const revision = servicesRevision(txn, groupsCanonical(account, groups.nicks));
+        if (groups.nicks.canFind!((n) => txn.sameNick(n, nick)))
+            txn.complete(ServiceStatus.unconfirmed, "readback_mismatch", data, revision, Json.undefined, details);
+        else txn.complete(ServiceStatus.confirmed, "", data, revision, Json.undefined, details);
+    });
+}
+
+private void runAccountUngroup(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const nick = paramString(txn, "nick");
+    const account = txn.actor.account;
+    const body_ = "UNGROUP " ~ nick;
+    if (!fitsOrReject(txn, body_)) return;
+    requireHelp(txn, ServiceAction.accountUngroup, () {
+        readOwnGroups(txn, g, (string[] nicks) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, groupsCanonical(account, nicks)))) return;
+            if (!nicks.canFind!((n) => txn.sameNick(n, nick))) {
+                txn.complete(ServiceStatus.rejected, "not_in_group");
+                return;
+            }
+            if (txn.sameNick(nick, account)) {
+                txn.complete(ServiceStatus.rejected, "display_nick");
+                return;
+            }
+            txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary), (ServiceFrame f) {
+                if (ambiguousWrite(txn, f)) return;
+                auto details = txn.details(f.lines);
+                string[] c;
+                const ack = g.matches(M_UNGROUPED, f, c) && c.length == 2 && txn.sameNick(c[0], nick)
+                    && txn.sameNick(c[1], account);
+                ServiceStatus st;
+                string reason;
+                const refused = findRefusal(g, f, UNGROUP_REFUSALS, st, reason);
+                if (ack && refused) return completeConflict(txn, details);
+                if (!ack) return completeUnanswered(txn, g, f, UNGROUP_REFUSALS, details);
+                verifyNickRemoved(txn, g, nick, Json(["kind": Json("ungrouped"), "nick": Json(nick)]), details);
+            });
+        });
+    });
+}
+
+/// DROP evidence (ns_drop.cpp): the confirmation prompt's code, the drop
+/// acknowledgement for exactly `nick`, or a refusal.
+struct DropEval {
+    bool dropped;
+    string code;
+    bool refused;
+    ServiceStatus refusalStatus;
+    string refusal;
+
+    bool conflicting() const { return (dropped || code.length) && refused; }
+}
+
+/// `CONFIRM_DROP`: the command argument holds spaces, so the generic matcher
+/// finds the split ambiguous; both nicks and the code are space-free tokens.
+private bool dropPrompt(AnopeGrammar g, string line, string nick, NickEq same, out string code) {
+    static immutable bool[4] tight = [true, false, true, true];
+    const text = normalizeServiceText(line);
+    foreach (v; g.variants(M_CONFIRM_DROP)) {
+        string[] h;
+        if (!printfCapture(v, text, tight[], h) || h.length != 4) continue;
+        if (!same(h[0], nick) || !same(h[2], nick) || !h[3].length) continue;
+        bool alnum = true;
+        foreach (ch; h[3]) if (!isAlphaNum(ch)) alnum = false;
+        if (!alnum) continue;
+        code = h[3];
+        return true;
+    }
+    return false;
+}
+
+DropEval evaluateDrop(AnopeGrammar g, const ref ServiceFrame f, string nick, NickEq same) {
+    DropEval e;
+    string[] c;
+    e.dropped = g.matches(M_DROPPED, f, c) && c.length && same(c[0], nick);
+    if (!e.dropped) {
+        // One line, or one 2.1 LineWrapper split across two.
+        foreach (i, ref l; f.lines) {
+            string code;
+            if (dropPrompt(g, l.plain, nick, same, code)
+                    || (i + 1 < f.lines.length && dropPrompt(g, l.plain ~ " " ~ f.lines[i + 1].plain, nick, same, code))) {
+                e.code = code;
+                break;
+            }
+        }
+    }
+    e.refused = findRefusal(g, f, DROP_REFUSALS, e.refusalStatus, e.refusal);
+    return e;
+}
+
+private void runAccountDrop(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    // The Fiber network's account is the website login's; it is never dropped here.
+    if (txn.managed) {
+        txn.complete(ServiceStatus.rejected, "managed_account");
+        return;
+    }
+    const nick = paramString(txn, "nick");
+    const account = txn.actor.account;
+    const first = "DROP " ~ nick;
+    if (!fitsOrReject(txn, first)) return;
+    requireHelp(txn, ServiceAction.accountDrop, () {
+        readOwnGroups(txn, g, (string[] nicks) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, groupsCanonical(account, nicks)))) return;
+            if (!nicks.canFind!((n) => txn.sameNick(n, nick))) {
+                txn.complete(ServiceStatus.rejected, "not_in_group");
+                return;
+            }
+            const lastNick = nicks.length == 1;
+            auto data = Json(["kind": Json("dropped"), "nick": Json(nick)]);
+            void dropped() {
+                // Dropping the only nick deletes the account (and our login): no read-back.
+                if (lastNick) txn.complete(ServiceStatus.confirmed, "", data);
+                else verifyNickRemoved(txn, g, nick, data, null);
+            }
+            void unanswered(const ref ServiceFrame f, const ref DropEval e) {
+                if (e.refused) txn.complete(e.refusalStatus, e.refusal);
+                else txn.complete(ServiceStatus.unconfirmed, unrecognizedReason(f));
+            }
+            txn.frame(writeSpec(txn, first, ServiceFrameKind.ordinary), (ServiceFrame f1) {
+                if (ambiguousWrite(txn, f1)) return;
+                auto e1 = evaluateDrop(g, f1, nick, &txn.sameNick);
+                if (e1.conflicting) return completeConflict(txn, null);
+                if (e1.dropped) return dropped();
+                if (!e1.code.length) return unanswered(f1, e1);
+                const second = first ~ " " ~ e1.code;
+                if (!fitsOrReject(txn, second)) return;
+                txn.frame(writeSpec(txn, second, ServiceFrameKind.ordinary), (ServiceFrame f2) {
+                    if (ambiguousWrite(txn, f2)) return;
+                    auto e2 = evaluateDrop(g, f2, nick, &txn.sameNick);
+                    if (e2.dropped && e2.refused) return completeConflict(txn, null);
+                    if (!e2.dropped) return unanswered(f2, e2);
+                    dropped();
+                });
+            });
+        });
+    });
+}
+
+// ── LOGOUT ─────────────────────────────────────────────────────────────────
+
+/// The server stated the login ended while the frame was open.
+private bool logoutObserved(const ref ServiceFrame f) {
+    bool seen;
+    const change = lastAccountChange(f, seen);
+    return seen && change.state == ServicesActorState.none;
+}
+
+private void runAccountLogout(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    enum body_ = "LOGOUT";
+    // ns_logout replies before IRCD->SendLogout: wait for the server's logout too.
+    ServiceFrameTerminal terminal = (ref const ServiceFrame f) {
+        ServiceStatus st;
+        string reason;
+        return findRefusal(g, f, LOGOUT_REFUSALS, st, reason) || (g.has(M_LOGGED_OUT, f) && logoutObserved(f));
+    };
+    requireHelp(txn, ServiceAction.accountLogout, () {
+        txn.frame(writeSpec(txn, body_, ServiceFrameKind.asyncAuth, terminal), (ServiceFrame f) {
+            if (ambiguousWrite(txn, f)) return;
+            auto details = txn.details(f.lines);
+            const ack = g.has(M_LOGGED_OUT, f);
+            ServiceStatus st;
+            string reason;
+            const refused = findRefusal(g, f, LOGOUT_REFUSALS, st, reason);
+            if (ack && refused) return completeConflict(txn, details);
+            if (!ack) return completeUnanswered(txn, g, f, LOGOUT_REFUSALS, details);
+            if (logoutObserved(f))
+                txn.complete(ServiceStatus.confirmed, "", Json(["kind": Json("loggedOut")]), "", Json.undefined, details);
+            else txn.complete(ServiceStatus.unconfirmed, "logout_not_observed", Json.undefined, "", Json.undefined,
+                details);
+        });
+    });
+}
+
+// ── Lists: CERT VIEW / AJOIN LIST / ALIST ──────────────────────────────────
+
+/// Fixed-table cells (ListFormatter::SendFixed): columns padded and joined
+/// by two spaces, so a run of two or more spaces separates cells. Values
+/// keep their single spaces; trailing empty cells are absent. Only a
+/// fallback: a value may itself hold two spaces (`Sat Nov  7`).
+string[] fixedCells(string text) {
+    string[] cells;
+    size_t i;
+    while (i < text.length && text[i] == ' ') ++i;
+    while (i < text.length) {
+        const gap = text.indexOf("  ", i);
+        if (gap < 0) {
+            cells ~= text[i .. $].strip;
+            break;
+        }
+        cells ~= text[i .. gap];
+        i = gap;
+        while (i < text.length && text[i] == ' ') ++i;
+    }
+    return cells;
+}
+
+/// Byte offsets where the fixed header's column titles start.
+private size_t[] columnStarts(string header) {
+    size_t[] starts;
+    size_t i;
+    while (i < header.length && header[i] == ' ') ++i;
+    if (i >= header.length) return starts;
+    starts ~= i;
+    while (i < header.length) {
+        const gap = header.indexOf("  ", i);
+        if (gap < 0) break;
+        i = gap;
+        while (i < header.length && header[i] == ' ') ++i;
+        if (i < header.length) starts ~= i;
+    }
+    return starts;
+}
+
+/// Row cells at the header's column offsets: SendFixed pads every title and
+/// value to one byte width, so the offsets agree whenever no translated title
+/// outgrew its column. Every column after the first must follow the two-space
+/// separator there; otherwise the run-of-spaces split is used.
+string[] tableCells(string header, string row) {
+    const starts = columnStarts(header);
+    bool aligned = starts.length > 1 && starts[0] < row.length;
+    foreach (k; 1 .. starts.length) {
+        if (!aligned || starts[k] >= row.length) break;
+        if (starts[k] < 2 || row[starts[k] - 2 .. starts[k]] != "  ") aligned = false;
+    }
+    if (!aligned) return fixedCells(row);
+    string[] cells;
+    foreach (k, s; starts) {
+        if (s >= row.length) break;
+        const end = k + 1 < starts.length && starts[k + 1] < row.length ? starts[k + 1] : row.length;
+        cells ~= row[s .. end].strip;
+    }
+    while (cells.length && !cells[$ - 1].length) cells = cells[0 .. $ - 1];
+    return cells;
+}
+
+/// Body rows of a list; `header` is the fixed layout's column header ("" for
+/// flexible rows). A line that starts no row must be a 2.1 LineWrapper tail
+/// of the previous row and is joined to it with the space it was split at.
+private bool listRows(const ServiceReplyLine[] lines, bool delegate(string) startsRow, out string[] rows,
+        out string header) {
+    if (!lines.length) return false;
+    const fixed = !startsRow(rowText(lines[0]));
+    size_t i;
+    string prev;
+    if (fixed) {
+        // The column header wraps like any reply (a 64-byte fingerprint column).
+        header = rowText(lines[0]);
+        prev = lines[0].plain;
+        for (i = 1; i < lines.length && !startsRow(rowText(lines[i])) && wrapContinuation(prev, lines[i].plain); ++i) {
+            header ~= " " ~ rowText(lines[i]);
+            prev = lines[i].plain;
+        }
+    }
+    foreach (ref l; lines[i .. $]) {
+        const text = rowText(l);
+        if (startsRow(text)) rows ~= text;
+        else if (rows.length && wrapContinuation(prev, l.plain)) rows[$ - 1] ~= " " ~ text;
+        else return false;
+        prev = l.plain;
+    }
+    return rows.length > 0 && (!fixed || header.strip.length);
+}
+
+private bool fingerprintText(string s) {
+    if (s.length < 16 || s.length > 191) return false;
+    foreach (c; s) if (!isHexDigit(c) && c != ':') return false;
+    return true;
+}
+
+private bool numberedRow(string t) {
+    size_t i;
+    while (i < t.length && isDigit(t[i])) ++i;
+    return i > 0 && i < t.length && (t[i] == ':' || t[i] == ' ');
+}
+
+private string firstWord(string t) {
+    const sp = t.indexOf(' ');
+    return sp < 0 ? t : t[0 .. sp];
+}
+
+struct CertEntry {
+    string fingerprint;
+    string creator;
+    string created;
+    string description;
+}
+
+struct CertList {
+    bool ok;
+    string account;
+    CertEntry[] entries;
+}
+
+/// `CERT VIEW` (ns_cert.cpp DoList full): empty notice, or header then rows.
+/// No footer: completeness is the frame's.
+CertList parseCertList(AnopeGrammar g, const ref ServiceFrame f) {
+    CertList r;
+    if (!f.lines.length) return r;
+    string[] c;
+    if (g.matches(M_CERT_EMPTY, f.lines[0].plain, c) && c.length == 1 && f.lines.length == 1) {
+        r.ok = true;
+        r.account = c[0];
+        return r;
+    }
+    if (!g.matches(M_CERT_HEADER, f.lines[0].plain, c) || c.length != 1) return r;
+    string[] rows;
+    string header;
+    if (!listRows(f.lines[1 .. $], delegate(string t) => fingerprintText(firstWord(t)), rows, header)) return r;
+    const fixed = header.length > 0;
+    foreach (row; rows) {
+        CertEntry e;
+        if (fixed) {
+            auto cells = tableCells(header, row);
+            e.fingerprint = cells[0];
+            if (cells.length > 1) e.creator = cells[1];
+            if (cells.length > 2) e.created = cells[2];
+            if (cells.length > 3) e.description = cells[3 .. $].join("  ");
+        } else {
+            string[string] v;
+            if (!templateRow(g, M_CERT_ROW_DESC, row, v) && !templateRow(g, M_CERT_ROW, row, v)) return r;
+            e.fingerprint = v.get("fingerprint", "").strip;
+            e.creator = v.get("creator", "").strip;
+            e.created = v.get("created", "").strip;
+            e.description = v.get("description", "").strip;
+        }
+        if (!fingerprintText(e.fingerprint)) return r;
+        r.entries ~= e;
+    }
+    r.account = c[0];
+    r.ok = true;
+    return r;
+}
+
+private Json certsJson(const ref CertList l) {
+    Json[] entries;
+    foreach (ref e; l.entries) {
+        auto j = Json(["fingerprint": Json(e.fingerprint)]);
+        if (e.creator.length) j["creator"] = Json(e.creator);
+        if (e.created.length) j["created"] = Json(e.created);
+        if (e.description.length) j["description"] = Json(e.description);
+        entries ~= j;
+    }
+    return Json(["kind": Json("certs"), "account": Json(l.account), "entries": Json(entries)]);
+}
+
+private Json certsCanonical(const ref CertList l) {
+    string[] fps;
+    foreach (ref e; l.entries) fps ~= e.fingerprint;
+    fps.sort();
+    return Json(["kind": Json("certs"), "account": Json(l.account.toLower), "fingerprints": jsonStrings(fps)]);
+}
+
+private bool readOwnList(T)(ServicesTransaction txn, AnopeGrammar g, const ref ServiceFrame f,
+        T parsed, const string[3][] refusals) {
+    if (readFailed(txn, f)) return false;
+    if (!parsed.ok) {
+        completeUnanswered(txn, g, f, refusals);
+        return false;
+    }
+    if (!txn.sameNick(parsed.account, txn.actor.account)) {
+        txn.complete(ServiceStatus.unconfirmed, "unrecognized_reply");
+        return false;
+    }
+    return true;
+}
+
+private void readOwnCerts(ServicesTransaction txn, AnopeGrammar g, void delegate(CertList) done) {
+    txn.frame(readSpec("CERT VIEW"), (ServiceFrame f) {
+        auto certs = parseCertList(g, f);
+        if (readOwnList(txn, g, f, certs, CERT_REFUSALS)) done(certs);
+    });
+}
+
+private void runAccountCertList(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    readOwnCerts(txn, g, (CertList certs) {
+        readCapabilities(txn, [ServiceAction.accountCertDel], (Json caps) {
+            txn.complete(ServiceStatus.confirmed, "", certsJson(certs), servicesRevision(txn, certsCanonical(certs)),
+                caps);
+        });
+    });
+}
+
+private void runAccountCertDel(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const fingerprint = paramString(txn, "fingerprint");
+    const account = txn.actor.account;
+    const body_ = "CERT DEL " ~ fingerprint;
+    if (!fitsOrReject(txn, body_)) return;
+    requireHelp(txn, ServiceAction.accountCertDel, () {
+        readOwnCerts(txn, g, (CertList before) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, certsCanonical(before)))) return;
+            if (!before.entries.canFind!((e) => e.fingerprint == fingerprint)) {
+                txn.complete(ServiceStatus.rejected, "not_found");
+                return;
+            }
+            txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary), (ServiceFrame f) {
+                if (ambiguousWrite(txn, f)) return;
+                auto details = txn.details(f.lines);
+                string[] c;
+                const ack = g.matches(M_CERT_DELETED, f, c) && c.length == 2 && c[0] == fingerprint
+                    && txn.sameNick(c[1], account);
+                ServiceStatus st;
+                string reason;
+                const refused = findRefusal(g, f, CERT_REFUSALS, st, reason);
+                if (ack && refused) return completeConflict(txn, details);
+                if (!ack) return completeUnanswered(txn, g, f, CERT_REFUSALS, details);
+                auto data = Json(["kind": Json("certRemoved"), "fingerprint": Json(fingerprint)]);
+                txn.frame(readSpec("CERT VIEW"), (ServiceFrame after) {
+                    auto certs = parseCertList(g, after);
+                    if (!readComplete(after) || !certs.ok || !txn.sameNick(certs.account, account)) {
+                        txn.complete(ServiceStatus.unconfirmed, "readback_unavailable", data, "", Json.undefined, details);
+                        return;
+                    }
+                    const revision = servicesRevision(txn, certsCanonical(certs));
+                    if (certs.entries.canFind!((e) => e.fingerprint == fingerprint))
+                        txn.complete(ServiceStatus.unconfirmed, "readback_mismatch", data, revision, Json.undefined,
+                            details);
+                    else txn.complete(ServiceStatus.confirmed, "", data, revision, Json.undefined, details);
+                });
+            });
+        });
+    });
+}
+
+struct AjoinEntry {
+    string channel;
+    bool hasKey;
+}
+
+struct AjoinList {
+    bool ok;
+    string account;
+    AjoinEntry[] entries;
+}
+
+/// `AJOIN LIST` (ns_ajoin.cpp DoList): empty notice, or header then numbered
+/// rows. Keys are reduced to presence and never leave the parser.
+AjoinList parseAjoinList(AnopeGrammar g, const ref ServiceFrame f) {
+    AjoinList r;
+    if (!f.lines.length) return r;
+    string[] c;
+    if (g.matches(M_AJOIN_EMPTY, f.lines[0].plain, c) && c.length == 1 && f.lines.length == 1) {
+        r.ok = true;
+        r.account = c[0];
+        return r;
+    }
+    if (!g.matches(M_AJOIN_HEADER, f.lines[0].plain, c) || c.length != 1) return r;
+    string[] rows;
+    string header;
+    if (!listRows(f.lines[1 .. $], delegate(string t) => numberedRow(t), rows, header)) return r;
+    const fixed = header.length > 0;
+    foreach (i, row; rows) {
+        string number;
+        AjoinEntry e;
+        if (fixed) {
+            auto cells = tableCells(header, row);
+            if (cells.length < 2) return r;
+            number = cells[0];
+            e.channel = cells[1];
+            e.hasKey = cells.length > 2 && cells[2].length;
+        } else {
+            string[string] v;
+            if (templateRow(g, M_AJOIN_ROW_KEY, row, v)) e.hasKey = v.get("key", "").length > 0;
+            else if (!templateRow(g, M_AJOIN_ROW, row, v)) return r;
+            number = v.get("number", "").strip;
+            e.channel = v.get("channel", "").strip;
+        }
+        if (number != (i + 1).to!string || !e.channel.length || e.channel.canFind(' ')) return r;
+        r.entries ~= e;
+    }
+    r.account = c[0];
+    r.ok = true;
+    return r;
+}
+
+private Json ajoinJson(const ref AjoinList l) {
+    Json[] entries;
+    foreach (ref e; l.entries) entries ~= Json(["channel": Json(e.channel), "hasKey": Json(e.hasKey)]);
+    return Json(["kind": Json("ajoin"), "account": Json(l.account), "entries": Json(entries)]);
+}
+
+private Json ajoinCanonical(const ref AjoinList l) {
+    string[] items;
+    foreach (ref e; l.entries) items ~= e.channel.toLower ~ (e.hasKey ? "|key" : "|");
+    items.sort();
+    return Json(["kind": Json("ajoin"), "account": Json(l.account.toLower), "entries": jsonStrings(items)]);
+}
+
+private void readOwnAjoin(ServicesTransaction txn, AnopeGrammar g, void delegate(AjoinList) done) {
+    txn.frame(readSpec("AJOIN LIST"), (ServiceFrame f) {
+        auto list = parseAjoinList(g, f);
+        if (readOwnList(txn, g, f, list, AJOIN_REFUSALS)) done(list);
+    });
+}
+
+private bool ajoinHas(const ref AjoinList l, string channel) {
+    foreach (ref e; l.entries) if (asciiSame(e.channel, channel)) return true;
+    return false;
+}
+
+private Json ajoinChanged(const string[] added, const string[] already, const string[] ignored,
+        const string[] removed) {
+    return Json(["kind": Json("ajoinChanged"), "added": jsonStrings(added), "already": jsonStrings(already),
+        "ignored": jsonStrings(ignored), "removed": jsonStrings(removed)]);
+}
+
+/// Post-write AJOIN LIST; reply lines can carry a key, so never details.
+private void readAjoinAfter(ServicesTransaction txn, AnopeGrammar g, void delegate(AjoinList) done, Json data) {
+    txn.frame(readSpec("AJOIN LIST"), (ServiceFrame after) {
+        auto list = parseAjoinList(g, after);
+        if (!readComplete(after) || !list.ok || !txn.sameNick(list.account, txn.actor.account)) {
+            txn.complete(ServiceStatus.unconfirmed, "readback_unavailable", data);
+            return;
+        }
+        done(list);
+    });
+}
+
+private void runAccountAjoinList(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    readOwnAjoin(txn, g, (AjoinList list) {
+        readCapabilities(txn, [ServiceAction.accountAjoinAdd, ServiceAction.accountAjoinDel], (Json caps) {
+            txn.complete(ServiceStatus.confirmed, "", ajoinJson(list), servicesRevision(txn, ajoinCanonical(list)),
+                caps);
+        });
+    });
+}
+
+private void runAccountAjoinAdd(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const channels = paramString(txn, "channels");
+    const key = paramString(txn, "key");
+    const account = txn.actor.account;
+    const requested = commaList(channels);
+    const body_ = "AJOIN ADD " ~ channels ~ (key.length ? " " ~ key : "");
+    if (!fitsOrReject(txn, body_)) return;
+    requireHelp(txn, ServiceAction.accountAjoinAdd, () {
+        readOwnAjoin(txn, g, (AjoinList before) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, ajoinCanonical(before)))) return;
+            txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary), (ServiceFrame f) {
+                if (ambiguousWrite(txn, f)) return;
+                string[] added, already, ignored, c;
+                if (g.matches(M_AJOIN_ADDED, f, c) && c.length == 2 && txn.sameNick(c[1], account))
+                    added = commaList(c[0]);
+                if (g.matches(M_AJOIN_ALREADY, f, c) && c.length == 2 && txn.sameNick(c[1], account))
+                    already = commaList(c[0]);
+                if (g.matches(M_AJOIN_BAD_KEY, f, c) && c.length == 1) ignored = commaList(c[0]);
+                ServiceStatus st;
+                string reason;
+                const refused = findRefusal(g, f, AJOIN_REFUSALS, st, reason);
+                foreach (list; [added, already, ignored])
+                    foreach (ch; list)
+                        if (!hasChannel(requested, ch)) {
+                            // An acknowledgement naming a channel we never sent is not ours.
+                            txn.complete(ServiceStatus.unconfirmed, "unrecognized_reply");
+                            return;
+                        }
+                if (!added.length && !already.length && !ignored.length) {
+                    if (refused) txn.complete(st, reason);
+                    else txn.complete(ServiceStatus.unconfirmed, unrecognizedReason(f));
+                    return;
+                }
+                auto data = ajoinChanged(added, already, ignored, null);
+                readAjoinAfter(txn, g, (AjoinList list) {
+                    const revision = servicesRevision(txn, ajoinCanonical(list));
+                    bool all = true;
+                    foreach (ch; requested) if (!ajoinHas(list, ch)) all = false;
+                    if (all) txn.complete(ServiceStatus.confirmed, "", data, revision);
+                    else if (added.length) txn.complete(ServiceStatus.unconfirmed, "partial", data, revision);
+                    else if (refused) txn.complete(st, reason, data, revision);
+                    else txn.complete(ServiceStatus.unconfirmed, "readback_mismatch", data, revision);
+                }, data);
+            });
+        });
+    });
+}
+
+private void runAccountAjoinDel(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    const channel = paramString(txn, "channel");
+    const account = txn.actor.account;
+    const body_ = "AJOIN DEL " ~ channel;
+    if (!fitsOrReject(txn, body_)) return;
+    requireHelp(txn, ServiceAction.accountAjoinDel, () {
+        readOwnAjoin(txn, g, (AjoinList before) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, ajoinCanonical(before)))) return;
+            if (!ajoinHas(before, channel)) {
+                txn.complete(ServiceStatus.rejected, "not_found");
+                return;
+            }
+            txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary), (ServiceFrame f) {
+                if (ambiguousWrite(txn, f)) return;
+                string[] c;
+                const ack = g.matches(M_AJOIN_REMOVED, f, c) && c.length == 2 && txn.sameNick(c[1], account)
+                    && hasChannel(commaList(c[0]), channel);
+                ServiceStatus st;
+                string reason;
+                const refused = findRefusal(g, f, AJOIN_REFUSALS, st, reason);
+                if (ack && refused) return completeConflict(txn, null);
+                if (!ack) return completeUnanswered(txn, g, f, AJOIN_REFUSALS);
+                auto data = ajoinChanged(null, null, null, [channel]);
+                readAjoinAfter(txn, g, (AjoinList list) {
+                    const revision = servicesRevision(txn, ajoinCanonical(list));
+                    if (ajoinHas(list, channel))
+                        txn.complete(ServiceStatus.unconfirmed, "readback_mismatch", data, revision);
+                    else txn.complete(ServiceStatus.confirmed, "", data, revision);
+                }, data);
+            });
+        });
+    });
+}
+
+struct AlistEntry {
+    string channel;
+    string access;
+    string description;
+    bool noExpire;
+}
+
+struct AlistView {
+    bool ok;
+    string account;
+    AlistEntry[] entries;
+}
+
+/// `ALIST` (ns_alist.cpp): empty notice, or header, numbered rows and the
+/// count footer. A `!` before the channel marks CS_NO_EXPIRE.
+AlistView parseAlist(AnopeGrammar g, const ref ServiceFrame f) {
+    AlistView r;
+    if (!f.lines.length) return r;
+    string[] c;
+    if (g.matches(M_ALIST_EMPTY, f.lines[0].plain, c) && c.length == 1 && f.lines.length == 1) {
+        r.ok = true;
+        r.account = c[0];
+        return r;
+    }
+    if (!g.matches(M_ALIST_HEADER, f.lines[0].plain, c) || c.length != 1) return r;
+    const account = c[0];
+    ptrdiff_t footer = -1;
+    size_t count;
+    foreach (i, ref l; f.lines[1 .. $])
+        if (g.matches(M_ALIST_END, l.plain, c) && c.length == 1 && c[0].length && !c[0].canFind!(ch => !isDigit(ch))) {
+            footer = i + 1;
+            count = c[0].to!size_t;
+            break;
+        }
+    if (footer < 2 || footer != cast(ptrdiff_t) f.lines.length - 1) return r;
+    string[] rows;
+    string header;
+    if (!listRows(f.lines[1 .. footer], delegate(string t) => numberedRow(t), rows, header)) return r;
+    const fixed = header.length > 0;
+    foreach (i, row; rows) {
+        string number;
+        AlistEntry e;
+        if (fixed) {
+            auto cells = tableCells(header, row);
+            if (cells.length < 3) return r;
+            number = cells[0];
+            e.channel = cells[1];
+            e.access = cells[2];
+            if (cells.length > 3) e.description = cells[3 .. $].join("  ");
+        } else {
+            string[string] v;
+            // The description form first: the plain form would take `(…)` as access.
+            if (!templateRow(g, M_ALIST_ROW_DESC, row, v) && !templateRow(g, M_ALIST_ROW, row, v)) return r;
+            number = v.get("number", "").strip;
+            e.channel = v.get("channel", "").strip;
+            e.access = v.get("access", "").strip;
+            e.description = v.get("description", "").strip;
+        }
+        if (e.channel.length > 1 && e.channel[0] == '!' && (e.channel[1] == '#' || e.channel[1] == '&')) {
+            e.noExpire = true;
+            e.channel = e.channel[1 .. $];
+        }
+        if (number != (i + 1).to!string || !e.channel.length || e.channel.canFind(' ') || !e.access.length) return r;
+        r.entries ~= e;
+    }
+    if (r.entries.length != count) return r;
+    r.account = account;
+    r.ok = true;
+    return r;
+}
+
+private Json alistJson(const ref AlistView l) {
+    Json[] entries;
+    foreach (ref e; l.entries) {
+        auto j = Json(["channel": Json(e.channel), "access": Json(e.access), "noExpire": Json(e.noExpire)]);
+        if (e.description.length) j["description"] = Json(e.description);
+        entries ~= j;
+    }
+    return Json(["kind": Json("alist"), "account": Json(l.account), "entries": Json(entries)]);
+}
+
+private void runAccountAlist(ServicesTransaction txn, AnopeGrammar g) {
+    if (!accountHubReady(txn, g)) return;
+    txn.frame(readSpec("ALIST"), (ServiceFrame f) {
+        auto list = parseAlist(g, f);
+        if (!readOwnList(txn, g, f, list, ALIST_REFUSALS)) return;
+        txn.complete(ServiceStatus.confirmed, "", alistJson(list));
+    });
+}
+
 // ── Parser / transition boundary tests ─────────────────────────────────────
 
 version (unittest) {
@@ -3225,4 +4502,198 @@ unittest {
     auto inbox = parseMemoList(g, memos);
     assert(inbox.ok && inbox.entries.length == 2
         && inbox.entries[0].sentAt == "Sat Nov  7 01:08:31 2026 (5 minutes, 54 seconds ago) and more");
+}
+
+version (unittest) {
+    /// Anope 2.1 LineWrapper for one reply: a line over 100 bytes breaks at
+    /// the last space within the limit, dropping that space.
+    private string[] wrap21(string line) {
+        if (line.length <= ANOPE21_LINE_LENGTH) return [line];
+        const cut = line[0 .. ANOPE21_LINE_LENGTH + 1].lastIndexOf(' ');
+        return [line[0 .. cut]] ~ wrap21(line[cut + 1 .. $]);
+    }
+
+    /// A ListFormatter fixed row: every cell but the last padded to `widths`.
+    private string fixedRow(string[] cells, size_t[] widths) {
+        string s;
+        foreach (i, c; cells) {
+            if (i) s ~= "  ";
+            s ~= c;
+            if (i + 1 < cells.length) foreach (_; c.length .. widths[i]) s ~= ' ';
+        }
+        return s;
+    }
+}
+
+@("services account hub: catalog knows every new msgid")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    foreach (m; [M_SET_DISPLAY_CHANGED, M_SET_DISPLAY_FOREIGN, M_PROTECT_ON, M_PROTECT_OFF, M_PROTECT_AFTER,
+            M_PROTECT_RANGE, M_OWNERSHIP_DISABLED, M_AUTOOP_ON, M_AUTOOP_OFF, M_KEEPMODES_ON, M_KEEPMODES_OFF,
+            M_PRIVATE_ON, M_PRIVATE_OFF, M_GREET_CHANGED, M_GREET_UNSET, M_LANGUAGE_CHANGED, M_LANGUAGE_AMBIGUOUS,
+            M_EMAIL_CHANGED, M_EMAIL_CONFIRM_SENT, M_EMAIL_INVALID, M_EMAIL_LIMIT_ONE, M_EMAIL_LIMIT_MANY,
+            M_EMAIL_UNCONFIRMED, M_EMAIL_CHANGE_CONFIRMED, M_EMAIL_NO_PENDING, M_EMAIL_CODE_INCORRECT,
+            M_EMAIL_CODE_EXPIRED, M_UNGROUPED, M_UNGROUP_FOREIGN, M_UNGROUP_SINGLE, M_CONFIRM_DROP, M_DROPPED,
+            M_DROP_DISPLAY, M_LOGGED_OUT, M_NOT_IN_USE, M_CERT_EMPTY, M_CERT_HEADER, M_CERT_ROW, M_CERT_ROW_DESC,
+            M_CERT_DELETED, M_CERT_ABSENT, M_AJOIN_EMPTY, M_AJOIN_HEADER, M_AJOIN_ROW, M_AJOIN_ROW_KEY,
+            M_AJOIN_ADDED, M_AJOIN_ALREADY, M_AJOIN_BAD_KEY, M_AJOIN_MAX_ONE, M_AJOIN_MAX_MANY, M_AJOIN_REMOVED,
+            M_AJOIN_ABSENT, M_CHAN_INVALID, M_ALIST_HEADER, M_ALIST_ROW, M_ALIST_ROW_DESC, M_ALIST_END,
+            M_ALIST_EMPTY, "Protection after", "Auto op", "Keep modes", "Private", "Protection",
+            "Fingerprint", "Creator", "Created", "Description", "Number", "Channel", "Key", "Access"])
+        assert(g.knows(m), "Anope 2.1 catalog lacks: " ~ m);
+}
+
+@("services account hub: own INFO options, HELP SET options and SET bodies")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    auto f = testFrame(["Information about nick \x02alice\x02:", "Account: alice (ID: 7)",
+        "Email address: alice@example.org", "Options: Auto op, Keep modes, Private, Protection",
+        "Protection after: 1 minute"]);
+    auto info = parseNickInfo(g, f);
+    auto s = accountSettingsFrom(g, info);
+    assert(s.display == "alice" && s.hasEmail && s.email == "alice@example.org");
+    assert(s.protect && s.autoop && s.keepmodes && s.unlisted && s.protectAfter == "1 minute" && !s.hasGreet);
+    auto bare = testFrame(["Information about nick \x02alice\x02:", "Account: alice (ID: 7)", "Options: None"]);
+    auto bareInfo = parseNickInfo(g, bare);
+    auto none = accountSettingsFrom(g, bareInfo);
+    assert(!none.protect && !none.autoop && !none.keepmodes && !none.unlisted && !none.hasProtectAfter);
+
+    auto help = testFrame(["Syntax: \x02SET \x1Foption\x1F \x1Fparameters\x1F\x02", " ",
+        "Sets various nickname options. option can be one of:",
+        "    SET\x1BAUTOOP       Should services op you automatically.",
+        "    SET\x1BDISPLAY      Set the display nickname for your account",
+        "    SET\x1BEMAIL        Associate an email address with your nickname",
+        "    SET\x1BPASSWORD     Set your nickname password",
+        "    SET\x1BPRIVATE      Prevent your account from appearing in LIST",
+        "    SET\x1BPROTECT      Enable protection for your nickname",
+        "Type \x02/msg NickServ HELP SET \x1Foption\x1F\x02 for more information on a specific option."]);
+    const opts = helpSetOptions(help);
+    assert(opts == ["autoop", "display", "email", "unlisted", "protect"], opts.join(","));
+    auto flexible = testFrame(["\x02SET\x1BGREET\x02: Associate a greet message with your nickname"]);
+    assert(helpSetOptions(flexible) == ["greet"]);
+
+    assert(accountSetBody("protect", "20s") == "SET PROTECT 20", "TryConvert<time_t> takes plain seconds");
+    assert(accountSetBody("protect", "off") == "SET PROTECT OFF");
+    assert(accountSetBody("unlisted", "on") == "SET PRIVATE ON");
+    assert(accountSetBody("greet", "") == "SET GREET" && accountSetBody("language", "") == "SET LANGUAGE");
+    assert(accountSetBody("autoop", "maybe") == "" && accountSetBody("protect", "1m") == "");
+}
+
+@("services account hub: SET acks name the actor's account and the requested direction")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    NickEq same = (string a, string b) => testSame(a, b);
+    auto on = testFrame(["Protection is now \x02on\x02 for \x02alice\x02."]);
+    assert(evaluateAccountSet(g, on, "protect", "on", "alice", same).ack);
+    assert(!evaluateAccountSet(g, on, "protect", "on", "bob", same).ack, "another account's ack");
+    assert(!evaluateAccountSet(g, on, "protect", "off", "alice", same).ack, "opposite direction");
+    auto delay = testFrame(["Protection is now \x02on\x02 after \x0220 seconds\x02 for \x02alice\x02."]);
+    assert(evaluateAccountSet(g, delay, "protect", "20s", "alice", same).ack);
+    assert(!evaluateAccountSet(g, delay, "protect", "60s", "alice", same).ack, "another delay");
+    auto range = testFrame(["Protection delay must be between 10 seconds and 10 minutes."]);
+    auto r = evaluateAccountSet(g, range, "protect", "5s", "alice", same);
+    assert(!r.ack && r.refused && r.refusal == "protect_delay_range");
+    auto display = testFrame(["The new display is now \x02alice_\x02."]);
+    assert(evaluateAccountSet(g, display, "display", "alice_", "alice", same).ack);
+    auto sent = testFrame(["A confirmation email has been sent to \x02new@example.org\x02. Follow the instructions in it to change your email address."]);
+    auto e = evaluateAccountSet(g, sent, "email", "new@example.org", "alice", same);
+    assert(e.ack && e.effect == "confirmationSent");
+    auto unset = testFrame(["Greet message for \x02alice\x02 unset."]);
+    e = evaluateAccountSet(g, unset, "greet", "", "alice", same);
+    assert(e.ack && e.effect == "unset");
+    auto mixed = testFrame(["Keep modes for alice is now \x02on\x02.", "Access denied."]);
+    assert(evaluateAccountSet(g, mixed, "keepmodes", "on", "alice", same).conflicting);
+    AccountSettings s;
+    s.protect = true;
+    assert(accountSetReadback("protect", "20s", s, same) && !accountSetReadback("protect", "off", s, same));
+}
+
+@("services account hub: DROP takes the code only from its own confirmation prompt")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    NickEq same = (string a, string b) => testSame(a, b);
+    auto prompt = testFrame(["Please confirm that you want to drop \x02alice_\x02 with \x02/msg NickServ DROP\x1Balice_\x1BAbC123xyz\x02"]);
+    auto e = evaluateDrop(g, prompt, "alice_", same);
+    assert(!e.dropped && e.code == "AbC123xyz" && !e.refused);
+    assert(!evaluateDrop(g, prompt, "alice", same).code.length, "a prompt for another nick");
+    auto done = testFrame(["Nickname \x02alice_\x02 has been dropped."]);
+    assert(evaluateDrop(g, done, "alice_", same).dropped);
+    auto display = testFrame(["You may not drop \x02alice\x02 as it is the display nick for the account."]);
+    e = evaluateDrop(g, display, "alice", same);
+    assert(e.refused && e.refusal == "display_nick");
+}
+
+@("services account hub: CERT VIEW flexible, fixed and wrapped rows")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    enum fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    auto empty = testFrame(["alice's certificate list is empty."]);
+    auto r = parseCertList(g, empty);
+    assert(r.ok && r.account == "alice" && !r.entries.length);
+    // LineWrapper counts printable bytes; the bold markers around the
+    // fingerprint are formatting the template ignores.
+    auto flex = testFrame(["Certificate list for alice:"]
+        ~ wrap21(fp ~ " -- created by alice at Nov 06 2026 12:00:00 (laptop key)"));
+    r = parseCertList(g, flex);
+    assert(r.ok && r.entries.length == 1 && r.entries[0].fingerprint == fp && r.entries[0].creator == "alice"
+        && r.entries[0].created == "Nov 06 2026 12:00:00" && r.entries[0].description == "laptop key");
+    size_t[] widths = [64, 7, 24];
+    auto fixed = testFrame(["Certificate list for alice:"]
+        ~ wrap21(fixedRow(["Fingerprint", "Creator", "Created", "Description"], widths))
+        ~ wrap21(fixedRow([fp, "alice", "Sat Nov  7 01:08:31 2026", "laptop key"], widths))
+        ~ wrap21(fixedRow(["abcdef0123456789abcdef0123456789", "bob", "Sat Nov  7 01:09:00 2026"], widths)));
+    r = parseCertList(g, fixed);
+    assert(r.ok && r.entries.length == 2);
+    assert(r.entries[0].fingerprint == fp && r.entries[0].creator == "alice"
+        && r.entries[0].created == "Sat Nov  7 01:08:31 2026" && r.entries[0].description == "laptop key");
+    assert(r.entries[1].creator == "bob" && !r.entries[1].description.length);
+    auto junk = testFrame(["Certificate list for alice:", "not a fingerprint row"]);
+    assert(!parseCertList(g, junk).ok);
+}
+
+@("services account hub: AJOIN rows keep key presence, never key text")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    auto flex = testFrame(["alice's auto join list:", "1: \x02#a\x02", "2: \x02#k\x02 (key: hunter2)"]);
+    auto r = parseAjoinList(g, flex);
+    assert(r.ok && r.account == "alice" && r.entries.length == 2);
+    assert(r.entries[0].channel == "#a" && !r.entries[0].hasKey && r.entries[1].channel == "#k" && r.entries[1].hasKey);
+    assert(!ajoinJson(r).toString.canFind("hunter2"));
+    size_t[] widths = [6, 7];
+    auto fixed = testFrame(["alice's auto join list:", fixedRow(["Number", "Channel", "Key"], widths),
+        fixedRow(["1", "#a", ""], widths), fixedRow(["2", "#k", "hunter2"], widths)]);
+    r = parseAjoinList(g, fixed);
+    assert(r.ok && r.entries.length == 2 && !r.entries[0].hasKey && r.entries[1].hasKey);
+    assert(!ajoinJson(r).toString.canFind("hunter2"));
+    auto gap = testFrame(["alice's auto join list:", "1: \x02#a\x02", "3: \x02#b\x02"]);
+    assert(!parseAjoinList(g, gap).ok, "rows are numbered from 1 without gaps");
+    auto empty = testFrame(["alice's auto join list is empty."]);
+    assert(parseAjoinList(g, empty).ok);
+    assert(commaList("#a, #b") == ["#a", "#b"]);
+}
+
+@("services account hub: ALIST rows, no-expiry marker and count footer")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    auto flex = testFrame(["Channels that \x02alice\x02 has access on:", "1: \x02!#fiber\x02 = Founder (Fiber HQ)",
+        "2: \x02#dev\x02 = AOP", "End of list - 2 channels shown."]);
+    auto r = parseAlist(g, flex);
+    assert(r.ok && r.account == "alice" && r.entries.length == 2);
+    assert(r.entries[0].channel == "#fiber" && r.entries[0].noExpire && r.entries[0].access == "Founder"
+        && r.entries[0].description == "Fiber HQ");
+    assert(r.entries[1].channel == "#dev" && !r.entries[1].noExpire && r.entries[1].access == "AOP");
+    size_t[] widths = [6, 7, 12];
+    auto fixed = testFrame(["Channels that \x02alice\x02 has access on:",
+        fixedRow(["Number", "Channel", "Access", "Description"], widths),
+        fixedRow(["1", "!#fiber", "Founder, AOP", "Fiber HQ"], widths), fixedRow(["2", "#dev", "AOP"], widths),
+        "End of list - 2 channels shown."]);
+    r = parseAlist(g, fixed);
+    assert(r.ok && r.entries.length == 2 && r.entries[0].access == "Founder, AOP" && r.entries[0].noExpire
+        && r.entries[0].description == "Fiber HQ" && r.entries[1].channel == "#dev");
+    auto short_ = testFrame(["Channels that \x02alice\x02 has access on:", "1: \x02#dev\x02 = AOP",
+        "End of list - 2 channels shown."]);
+    assert(!parseAlist(g, short_).ok, "the footer count must match");
+    auto empty = testFrame(["\x02alice\x02 has no access in any channels."]);
+    r = parseAlist(g, empty);
+    assert(r.ok && !r.entries.length);
 }
