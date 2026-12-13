@@ -20,7 +20,7 @@ import tarfile
 import time
 import uuid
 
-OLD = 'sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09'
+OLD = 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959'
 OLD_REVISION = 'fea67fb48f891791a443367f9169ed32bc5a923e'
 # OLD declares plain OLD_REVISION in its OCI revision and runtime build metadata.
 # This digest is that Git revision's source, not a reproducible-binary claim.

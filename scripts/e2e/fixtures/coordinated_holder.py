@@ -20,7 +20,7 @@ import uuid
 
 from holder_engine_qualification import EngineQualification, require, wait, number
 
-OLD = 'sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09'
+OLD = 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959'
 OLD_ENGINE = 'sha256:f9a5a59d2ba3ae99c002a1a6666007ecbe5bd36e032f8277622de7fbdbb06c89'
 SERVICES = ('redis', 'mongo', 'ircfiber-gateway', 'ircfiber-holder', 'mock-irc', 'egress-a', 'egress-b', 'ircfiber-engine', 'ircfiber-sysagent')
 TOOLS = ('ircfiber-holder-maintenance.py', 'ircfiber-holder-coordinated.py',

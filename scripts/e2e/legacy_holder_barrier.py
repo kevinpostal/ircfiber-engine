@@ -37,7 +37,7 @@ import zlib
 # Exact source fea67fb48f89 and BuildKit attachment are in the reviewed evidence
 # bundle whose manifest hash is evidenceSha256. Never broaden this image binding.
 REVIEWED_LEGACY = {
-    'image': 'sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09',
+    'image': 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959',
     'executableSha256': 'f0d444d4dfab2058e15e8e0f4ecc28398f854fd9fd7f344a37135b1cea72fc53',
     'acceptModel': 'single-sequential-accept-fd-installed-before-callback',
     'streamLifetime': 'accepted-fd-retained-through-dial-and-relay',

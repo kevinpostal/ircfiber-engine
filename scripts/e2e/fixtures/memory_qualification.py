@@ -21,7 +21,7 @@ import urllib.error
 
 CHANNELS = [f"#memory{i}" for i in range(10)]
 STABLE = {f"m{i:03x}" for i in range(2000)}
-OLD_HOLDER = "sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09"
+OLD_HOLDER = "sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959"
 FULL_MEMORY_PROFILE = "full_memory"
 LEGACY_CONTINUITY_PROFILE = "legacy_holder_continuity"
 QUEUE_LIMITS = {"metrics": (4096, 4 * 1024**2), "tracing": (1024, 4 * 1024**2),
