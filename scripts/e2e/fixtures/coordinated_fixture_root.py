@@ -320,14 +320,19 @@ def route_attempt():
     while path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     require(not path.exists(), 'dynamic control exclusion was never physically held')
+    # The host socket path exceeds the 108-byte sun_path limit, so connect by
+    # basename from inside the directory; existence was checked above.
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous = os.getcwd()
     try:
+        os.chdir(str(path.parent))
         try:
-            client.connect(str(path))
+            client.connect(path.name)
         except FileNotFoundError:
             return {'externalRetargetConnectBlocked': True}
         raise m.Refused('external dynamic retarget producer could connect while excluded')
     finally:
+        os.chdir(previous)
         client.close()
 
 
