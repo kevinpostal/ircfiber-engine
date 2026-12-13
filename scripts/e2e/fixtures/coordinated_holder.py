@@ -274,7 +274,15 @@ class CoordinatedQualification(EngineQualification):
     def preflight_refusals(self):
         before = self.identity(self.owned('ircfiber-engine'))
         holder = self.identity(self.owned('ircfiber-holder'))
-        for case in ('writer-inflight', 'route-drain', 'missing-meta', 'stale-meta', 'owner-meta'):
+        cases = ['writer-inflight', 'route-drain', 'missing-meta', 'stale-meta', 'owner-meta']
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # route-drain drains the north slot; the direct-only pre-stop
+            # denominator has no north row, so the refusal cannot apply and the
+            # collector would correctly proceed into a real activation.
+            cases.remove('route-drain')
+            self.record('pre-stop-refusal-route-drain-inapplicable',
+                        reason='no north row in direct-only pre-stop denominator')
+        for case in cases:
             self.root('fault', case)
             process, operation, paths = self.invoke(case)
             code, _, error = self.finish(process, case)
