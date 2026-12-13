@@ -5,6 +5,7 @@ Uses the existing owned routing stack and real IRC/TLS/001 oracle. Kernel captur
 runs directly as Linux host root on Colima, never in a Docker authority/helper.
 This does NOT waive the separate full 250-session memory/load gates.
 """
+import atexit
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ class CoordinatedQualification(EngineQualification):
         self.new_engine = os.environ['COORDINATED_ENGINE_IMAGE']
         self.collector_source = Path(self.helper).parent
         self.phase = 'coordinated-prerequisites'
+        self.event_stream = None
 
     def dc(self, *args, **kwargs):
         return self.command('compose', '--project-name', self.project, '-f', self.compose,
