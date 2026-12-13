@@ -116,7 +116,19 @@ class Capacity(Qualification):
         return nid
 
     def remove(self, nid):
-        self.request("DELETE", "/api/networks/" + nid, expected=(200, 204))
+        # Retiring a deleted network's stale assignment briefly holds the
+        # global write exclusion (SET NX EX 15 in registry.d), during which
+        # the gateway answers network writes with a typed, transient
+        # 503 network_maintenance. Retry exactly that refusal, bounded.
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                self.request("DELETE", "/api/networks/" + nid, expected=(200, 204))
+                break
+            except RuntimeError as error:
+                if "503" not in str(error) or "network_maintenance" not in str(error) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
         self.networks.pop(nid, None)
 
     def snapshot(self):
