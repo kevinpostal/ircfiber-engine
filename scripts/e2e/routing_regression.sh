@@ -175,7 +175,7 @@ for component in ENGINE HOLDER GATEWAY; do
     export "$variable=$supplied"
 done
 if [[ $mode == holder_memory_reliability ]]; then
-    [[ $ROUTING_REGRESSION_HOLDER_IMAGE != sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09 ]] ||
+    [[ $ROUTING_REGRESSION_HOLDER_IMAGE != sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959 ]] ||
         fail 'corrected-holder working-set qualification requires an explicit new holder candidate'
 fi
 if [[ $mode == holder_engine_qualification || $mode == holder_memory_reliability || $mode == archive_reliability ]]; then
@@ -184,25 +184,25 @@ if [[ $mode == holder_engine_qualification || $mode == holder_memory_reliability
     export ROUTING_REGRESSION_HOLDER_SOURCE_COMMIT
 fi
 if [[ $mode == legacy_holder_continuity ]]; then
-    [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09 ]] ||
+    [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959 ]] ||
         fail 'legacy continuity requires the exact unchanged old holder image'
 fi
 if [[ $mode == coordinated_holder ]]; then
-    [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09 ]] ||
+    [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959 ]] ||
         fail 'coordinated qualification requires the exact preserved old holder'
-    [[ $ROUTING_REGRESSION_ENGINE_IMAGE == sha256:f9a5a59d2ba3ae99c002a1a6666007ecbe5bd36e032f8277622de7fbdbb06c89 ]] ||
+    [[ $ROUTING_REGRESSION_ENGINE_IMAGE == sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e ]] ||
         fail 'coordinated qualification requires the exact preserved old f9a5 engine'
     [[ $COORDINATED_HOLDER_IMAGE != "$ROUTING_REGRESSION_HOLDER_IMAGE" &&
        $COORDINATED_ENGINE_IMAGE != "$ROUTING_REGRESSION_ENGINE_IMAGE" ]] ||
         fail 'old and candidate application generations must be distinct'
 fi
 if [[ $mode == archive_reliability ]]; then
-    [[ $ROUTING_REGRESSION_HOLDER_IMAGE != sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09 ]] ||
+    [[ $ROUTING_REGRESSION_HOLDER_IMAGE != sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959 ]] ||
         fail 'B requires the qualified new holder candidate, not the old Rollout-A holder'
 fi
 if [[ $mode == memory_reliability ]]; then
     export ROUTING_REGRESSION_LOG_LEVEL=info ROUTING_REGRESSION_CA_FILE=/fixture-certs/ca-certificates.crt
-    [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09 ]] ||
+    [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959 ]] ||
         fail 'Rollout A must use the exact unchanged production holder image; step-8 qualification is separate'
     export MEMORY_EVIDENCE_DIR=${MEMORY_EVIDENCE_DIR:-${TMPDIR:-/tmp}/$ROUTING_REGRESSION_RUN-memory}
     [[ ! -e $MEMORY_EVIDENCE_DIR ]] || fail 'memory evidence directory must not already exist'

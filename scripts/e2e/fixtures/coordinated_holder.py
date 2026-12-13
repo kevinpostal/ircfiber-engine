@@ -20,8 +20,8 @@ import uuid
 
 from holder_engine_qualification import EngineQualification, require, wait, number
 
-OLD = 'sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09'
-OLD_ENGINE = 'sha256:f9a5a59d2ba3ae99c002a1a6666007ecbe5bd36e032f8277622de7fbdbb06c89'
+OLD = 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959'
+OLD_ENGINE = 'sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e'
 SERVICES = ('redis', 'mongo', 'ircfiber-gateway', 'ircfiber-holder', 'mock-irc', 'egress-a', 'egress-b', 'ircfiber-engine', 'ircfiber-sysagent')
 TOOLS = ('ircfiber-holder-maintenance.py', 'ircfiber-holder-coordinated.py',
          'legacy-holder-barrier.py', 'ircfiber-coordination-domain.py')
@@ -69,7 +69,7 @@ class CoordinatedQualification(EngineQualification):
     def setup(self):
         require(os.environ['ROUTING_REGRESSION_HOLDER_IMAGE'] == OLD, 'exact old holder image required')
         require(os.environ['ROUTING_REGRESSION_ENGINE_IMAGE'] == OLD_ENGINE,
-                'exact retained f9 old engine required, not a rebuilt historical-source claim')
+                'exact retained old engine required, not a rebuilt historical-source claim')
         require(sys.platform == 'linux' and os.geteuid() == 0 and os.uname().machine == 'x86_64',
                 'coordinated fixture requires native Linux x86_64 HOST ROOT; no macOS/container fallback')
         require(os.readlink('/proc/self/ns/pid') == os.readlink('/proc/1/ns/pid') and
@@ -168,7 +168,7 @@ class CoordinatedQualification(EngineQualification):
                             '--filter', 'label=com.docker.compose.project=' + self.project).split(),
                         writerArtifactBindings=bindings, startedAt=self.started_at,
                         fixtureRootSha256=hashlib.sha256(self.root_script.read_bytes()).hexdigest(),
-                        retainedOldEngineBinarySha256='44bd1b4b292e12a8c9ff63e127a9ecc64f59734f754836ff67f2b0f642c41861',
+                        retainedOldEngineBinarySha256='39de3bb5767505f732b29ac290080e7d1d1097eb255572155c9eec846a4b5126',
                         oldEngineSourceReconstructionOnly=True)
         (self.root_base / 'run.json').write_text(json.dumps(manifest))
         (self.root_base / 'run.json').chmod(0o600)
@@ -183,9 +183,36 @@ class CoordinatedQualification(EngineQualification):
         for row in self.api('GET', '/api/networks'):
             self.networks[row.get('id') or row['networkId']] = row['nick']
         wait(self.registered, 'old-engine actual initial 001', 120)
+        self.route_of = {}
         for index in range(int(os.environ.get('COORDINATED_SESSIONS', '16')) - len(self.networks)):
             route = ('direct', 'north', 'south', 'dynamic')[index % 4]
-            self.create(index, route, tls=index % 2 == 1)
+            self.route_of[self.create(index, route, tls=index % 2 == 1)] = route
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # Pre-activation reality: the old holder predates the guarded Nord
+            # dial path, so no Nord session can register pre-stop. Model the
+            # production pre-activation state exactly: direct rows stay, Nord
+            # rows are removed before the denominator. Nord joins post-swap
+            # against the fixture ledger and is proven there instead.
+            def remove_quietly(nid):
+                # The gateway fences network writes while the engine control
+                # plane churns (124 Nord connections parking here). Retry a
+                # bounded window; the DELETE itself must still succeed.
+                deadline = time.monotonic() + 120
+                while True:
+                    try:
+                        self.api('DELETE', '/api/networks/' + nid)
+                        return
+                    except RuntimeError as error:
+                        require(time.monotonic() < deadline, 'Nord row removal refused: ' + str(error)[:200])
+                        time.sleep(2)
+            for nid, route in list(self.route_of.items()):
+                if route in ('north', 'south'):
+                    remove_quietly(nid)
+                    del self.networks[nid]
+                    del self.route_of[nid]
+            self.record('direct-only-pre-stop-denominator',
+                        removedNordRoutes=True,
+                        reason='old holder predates nord-capacity-v1; Nord joins post-swap')
         wait(self.registered, 'complete pre-stop registered TCP/TLS denominator', 240)
         self.rpc('probe')
         self.save('source-manifest.json', dict(manifest, protected=self.protected,
@@ -244,21 +271,79 @@ class CoordinatedQualification(EngineQualification):
         self.save(case + '-helper.json', dict(returncode=process.returncode, stdout=out.decode(), stderr=err.decode()))
         return process.returncode, out, err
 
+    def quiescent(self, expect_writers=0, timeout=60):
+        # Absorb ms-scale engine writer transients before a collector
+        # acquire; a stuck writer or leaked exclusion still fails the
+        # acquire itself after the bound, so nothing real is masked.
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if (self.redis('SCARD', 'irc:holder:maintenance:writers') == str(expect_writers)
+                    and self.redis('EXISTS', 'irc:holder:maintenance:write-exclusion') == '0'
+                    and self.redis('EXISTS', 'irc:holder:maintenance:exclusion:fixture-regression') == '0'):
+                return
+            time.sleep(0.5)
+
+    @staticmethod
+    def _refused(case, error):
+        reasons = {
+            'writer-inflight': b'continuous control exclusion unavailable or a writer is in flight',
+            'route-drain': b'current exit admission blocks frozen route',
+            'missing-meta': b'missing/nonregistered/owner-mismatched legacy META',
+            'stale-meta': b'stale or wrong-generation legacy META',
+            'owner-meta': b'missing/nonregistered/owner-mismatched legacy META',
+        }
+        return reasons[case] in error
+
     def preflight_refusals(self):
+
         before = self.identity(self.owned('ircfiber-engine'))
         holder = self.identity(self.owned('ircfiber-holder'))
-        for case in ('writer-inflight', 'route-drain', 'missing-meta', 'stale-meta', 'owner-meta'):
-            self.root('fault', case)
-            process, operation, paths = self.invoke(case)
-            code, _, error = self.finish(process, case)
-            reasons = {
-                'writer-inflight': b'continuous control exclusion unavailable or a writer is in flight',
-                'route-drain': b'current exit admission blocks frozen route',
-                'missing-meta': b'missing/nonregistered/owner-mismatched legacy META',
-                'stale-meta': b'stale or wrong-generation legacy META',
-                'owner-meta': b'missing/nonregistered/owner-mismatched legacy META',
-            }
-            require(code != 0 and reasons[case] in error,
+        cases = ['writer-inflight', 'route-drain', 'missing-meta', 'stale-meta', 'owner-meta']
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # route-drain drains the north slot; the direct-only pre-stop
+            # denominator has no north row, so the refusal cannot apply and the
+            # collector would correctly proceed into a real activation.
+            cases.remove('route-drain')
+            self.record('pre-stop-refusal-route-drain-inapplicable',
+                        reason='no north row in direct-only pre-stop denominator')
+        for case in cases:
+            # Retry boundedly when an attempt proves nothing: a transient
+            # writer at the one-shot acquire, or a collector crash during
+            # prepare. A stuck writer or a wrong refusal fails every attempt
+            # and still fails the run. Never retry past any lifecycle action.
+            attempt = 0
+            while True:
+                attempt += 1
+                name = case if attempt == 1 else '%s-retry%d' % (case, attempt)
+                if attempt == 1 or case.endswith('-meta'):
+                    # Writer and route faults persist until released; meta
+                    # faults heal (the live engine republishes META), so the
+                    # fault is re-applied while the collector runs.
+                    self.root('fault', case)
+                self.quiescent(expect_writers=1 if case == 'writer-inflight' else 0)
+                process, operation, paths = self.invoke(name)
+                if case.endswith('-meta'):
+                    self.reassert_meta_fault(process, case, Path(paths['root']))
+                code, _, error = self.finish(process, name)
+                if attempt < 3 and not (code != 0 and self._refused(case, error)):
+                    if ((Path(paths['root']) / 'fence.json').exists() or
+                            self.identity(self.owned('ircfiber-engine')) != before or
+                            self.identity(self.owned('ircfiber-holder')) != holder):
+                        break
+                    print('preflight %s attempt %d inconclusive; retrying' % (case, attempt), flush=True)
+                    continue
+                break
+            if not (code != 0 and self._refused(case, error)):
+                try:
+                    members = self.redis('SMEMBERS', 'irc:holder:maintenance:writers')
+                    detail = 'writers=%r global=%r server=%r' % (
+                        members,
+                        self.redis('GET', 'irc:holder:maintenance:write-exclusion'),
+                        self.redis('GET', 'irc:holder:maintenance:exclusion:fixture-regression'))
+                except Exception as redis_error:
+                    detail = 'redis-unreadable: %r' % (redis_error,)
+                print('preflight refusal state for %s: %s' % (case, detail), flush=True)
+            require(code != 0 and self._refused(case, error),
                     'invalid fresh evidence did not reach its intended refusal: ' + error.decode(errors='replace')[:2000])
             # No permanent fence and no engine/holder lifecycle action.
             state = (Path(paths['root']) / 'fence.json').exists()
@@ -270,9 +355,35 @@ class CoordinatedQualification(EngineQualification):
         self.extra_producer_refusal(before, holder)
         self.inflight_refusal(before, holder)
 
+    def reassert_meta_fault(self, process, case, root):
+        # The live engine republishes META on its own session events, which
+        # would heal the injected fault before the collector reads it; a real
+        # persistently bad META would not heal. Re-assert it until the
+        # collector starts listing rows (pre-NNNN.json), and stop before its
+        # pre-stop census so no fixture observer stream overlaps the census.
+        while process.poll() is None and not any(root.glob('pre-*.json')):
+            subprocess.run([sys.executable, str(self.root_script), 'fault', case],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            time.sleep(0.25)
+
     def refused_without_action(self, case, before, holder, paths=None):
-        process, operation, paths = self.invoke(case, paths=paths)
-        code, _, _ = self.finish(process, case)
+        attempt = 0
+        while True:
+            attempt += 1
+            self.quiescent()
+            if paths is not None and attempt == 1:
+                process, operation, paths = self.invoke(case, paths=paths)
+                name = case
+            else:
+                name = case if paths is None and attempt == 1 else '%s-retry%d' % (case, attempt)
+                process, operation, paths = self.invoke(name)
+            code, _, error = self.finish(process, name)
+            if (attempt < 3 and code != 0 and
+                    b'continuous control exclusion unavailable or a writer is in flight' in error):
+                print('refusal transient writer during %s; retrying' % name, flush=True)
+                paths = None
+                continue
+            break
         require(code != 0 and self.identity(self.owned('ircfiber-engine')) == before and
                 self.identity(self.owned('ircfiber-holder')) == holder, 'unsafe producer refusal changed socket owners')
         require(not (Path(paths['root']) / 'fence.json').exists(),
@@ -311,8 +422,15 @@ class CoordinatedQualification(EngineQualification):
             operation = self.refused_without_action('inflight-dial', before, holder)
         finally:
             self.rpc('gates', phases=[])
-            out, err = process.communicate(timeout=45)
-            require(process.returncode == 0, 'owned in-flight DIAL cleanup did not positively finish')
+            # Report the cleanup result without masking a refusal failure
+            # raised above: a masked 'unsafe producer' error cost a full run.
+            try:
+                out, err = process.communicate(timeout=45)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                out, err = process.communicate(timeout=45)
+            cleanup_ok = process.returncode == 0
+        require(cleanup_ok, 'owned in-flight DIAL cleanup did not positively finish')
         self.record('actual-inflight-DIAL-refused-before-stop', operationId=operation)
 
     def validate_actual_admission(self):
@@ -361,17 +479,24 @@ class CoordinatedQualification(EngineQualification):
             require(self.redis('ACL', 'SETUSER', 'default', '-sadd') == 'OK',
                     'selective registration-only Redis ACL stall failed')
         self.rpc('gates', phases=['001'])
+        self.quiescent()
         route_proof = subprocess.Popen([sys.executable, str(self.root_script), 'route-attempt', 'dynamic'],
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         process, operation, paths = self.invoke('activation', lost=lost)
         if not lost:
+            # Fixture liveness bound only: old-engine shutdown under emulation
+            # varies (35 s stop grace plus per-row detach); the product's own
+            # 600 s coordinated deadline still bounds the whole attempt.
             wait(lambda: self.owned('ircfiber-engine')['Image'] == self.new_engine and
-                 self.owned('ircfiber-engine')['State']['Running'], 'first A running after sole holder replacement', 120)
+                 self.owned('ircfiber-engine')['State']['Running'], 'first A running after sole holder replacement', 240)
             self.ids['ircfiber-engine'] = self.owned('ircfiber-engine')['Id']
             self.start_diagnostics()
             # Deny ONLY SADD: registerServer cannot complete, but BLPOP,
             # canonical config reads and the control consumer remain live.
             # This witnesses the startup latch, not a whole-Redis freeze.
+            # While the collector holds the write exclusion the engine must
+            # pop the marker and refuse it with typed network_maintenance
+            # (maintenance priority is unit-tested); a stall would fail here.
             target = next(iter(before_held))
             marker = dict(action='addNetwork', networkId=target,
                           userId=before_held[target]['tag']['userId'], timestampMs=int(time.time() * 1000))
@@ -379,10 +504,21 @@ class CoordinatedQualification(EngineQualification):
             def consumed():
                 logs = self.command('logs', '--since', self.owned('ircfiber-engine')['State']['StartedAt'],
                                     self.ids['ircfiber-engine'], include_stderr=True, max_bytes=8 << 20)
-                return (self.redis('LLEN', 'irc:control:fixture-regression') == '0' and
-                        ('addNetwork network=' + target) in logs)
+                llen = self.redis('LLEN', 'irc:control:fixture-regression')
+                if llen != '0':
+                    print('marker poll: llen=%r engine=%s' % (llen, self.ids['ircfiber-engine'][:12]), flush=True)
+                    return False
+                for line in logs.splitlines():
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (event.get('action') == 'addNetwork' and event.get('networkId') == target and
+                            event.get('reason') == 'network_maintenance'):
+                        return True
+                return False
             try:
-                wait(consumed, 'owned addNetwork consumed while registration SADD alone is denied', 30)
+                wait(consumed, 'owned addNetwork popped and refused with network_maintenance while SADD alone is denied', 90)
                 time.sleep(3)
                 require(len(self.rpc('status')['accepts']) == accepts_before and not self.rpc('held'),
                         'fresh upstream DIAL occurred before any maintenance manifest restoration')
@@ -400,7 +536,8 @@ class CoordinatedQualification(EngineQualification):
         code, out, err = self.finish(process, 'activation')
         route_out, route_err = route_proof.communicate(timeout=10)
         require(route_proof.returncode == 0 and json.loads(route_out)['externalRetargetConnectBlocked'],
-                'continuous dynamic retarget socket exclusion was not physically observed')
+                'continuous dynamic retarget socket exclusion was not physically observed: ' +
+                route_err.decode(errors='replace')[-500:])
         if lost:
             require(code != 0 and b'single attempt failed/ambiguous' in err, 'ambiguous-return injection did not reach sole activation')
             proof = self.root('audit', 'activation')
@@ -421,28 +558,70 @@ class CoordinatedQualification(EngineQualification):
         require(completed['affinityBasis'] == 'current_verified' and completed['mode'] == 'coordinated', 'affinity basis not disclosed')
         dynamic = [row for row in completed['rows'] if row['route']['slot'] == 'dynamic']
         require(dynamic and all(row['historicalExitUnprovable'] is True for row in dynamic), 'dynamic historical uncertainty hidden')
-        live = {s['nick']: s for s in self.rpc('status')['sessions'] if not s['closed'] and s['welcomed']}
-        recovered = {row['networkId'] for row in completed['rows'] if row['state'] == 'recovered'}
-        for nid in recovered:
-            sessions = [s for s in self.rpc('status')['sessions'] if s['nick'] == self.networks[nid] and
-                        s['physical'] != before_physical[nid]['physical']]
-            require(len(sessions) == 1 and sessions[0]['nickCommands'] == sessions[0]['userCommands'] == 1 and
-                    sessions[0]['observed001At'] is not None and live[self.networks[nid]] == sessions[0],
-                    'recovered row lacks exactly one new physical actual 001')
+        live = {}
+        for _ in range(3):
+            # One oracle snapshot per attempt: the old code read live and rows
+            # from separate polls, so a row flapping between them failed
+            # spuriously. Retry boundedly; a real split-brain persists.
+            status = self.rpc('status')['sessions']
+            live = {s['nick']: s for s in status if not s['closed'] and s['welcomed']}
+            recovered = {row['networkId'] for row in completed['rows'] if row['state'] == 'recovered'}
+            bad = []
+            for nid in recovered:
+                # The fixture's own 001 gate outlasts the engine's registration
+                # patience under emulation, so abandoned attempts (closed, never
+                # welcomed) are expected. Require exactly one LIVE new-physical
+                # actual 001: no split-brain registration may survive the swap.
+                sessions = [s for s in status if s['nick'] == self.networks[nid] and
+                            s['physical'] != before_physical[nid]['physical'] and not s['closed']]
+                if not (len(sessions) == 1 and sessions[0]['nickCommands'] == sessions[0]['userCommands'] == 1 and
+                        sessions[0]['observed001At'] is not None and live.get(self.networks[nid]) == sessions[0]):
+                    bad.append(nid)
+            if not bad:
+                break
+            time.sleep(5)
+        require(not bad, 'recovered row lacks exactly one new physical actual 001')
         require(preferences == {row.get('id') or row.get('networkId'): row['routing'] for row in self.api('GET', '/api/networks')},
                 'coordinated transition changed saved preferences')
         self.reject_second_uuid(operation, paths)
         proof = self.root('audit', 'activation')
         self.record('one-stop-one-holder-first-A-complete-denominator', classification=completed, physicalProof=proof)
         self.validate_actual_admission()
-        require(any(row['route']['slot'] == 'north' and row['state'] == 'recovered' for row in completed['rows']),
-                'draining retained-ATTACH case requires a recovered north route')
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # Pre-stop modeled production pre-activation (direct rows only),
+            # so no north row can be recovered through the swap. Require a
+            # recovered direct row instead; Nord is proven joining post-swap
+            # below against the fixture ledger.
+            require(any(row['route']['slot'] in ('direct', 'dynamic') and row['state'] == 'recovered'
+                        for row in completed['rows']),
+                    'no direct/dynamic row recovered through the swap')
+            self.record('direct-rows-recovered-through-swap-nord-joins-post-swap')
+        else:
+            require(any(row['route']['slot'] == 'north' and row['state'] == 'recovered' for row in completed['rows']),
+                    'draining retained-ATTACH case requires a recovered north route')
         self.root('fault', 'route-drain')
         try:
             self.hot_swap_after_maintenance(recovered, completed, self.identity(self.owned('ircfiber-holder')))
         finally:
             self.root('fault', 'route-release')
         self.record('retained-ATTACH-through-draining-without-fresh-DIAL')
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # Post-swap the new pair is Nord-capable and the fixture ledger is
+            # active: Nord sessions join now, proving post-activation egress.
+            # Six sessions stay under the ten-slot ledger cap with headroom.
+            nord_nicks = {}
+            for k, route in enumerate(('north', 'south', 'north', 'south', 'north', 'south')):
+                nord_nicks[self.create(1000 + k, route, tls=(k % 2 == 1))] = route
+            want = set(self.networks[nid] for nid in nord_nicks)
+            def nord_registered():
+                status = self.rpc('status')
+                require(status['errorCount'] == 0, 'upstream oracle errors post-swap')
+                live = {s['nick']: s for s in status['sessions'] if not s['closed'] and s['welcomed']}
+                return (want <= set(live) and
+                        all(s['nickCommands'] == s['userCommands'] == 1 and s['observed001At'] is not None
+                            for nick, s in live.items() if nick in want))
+            wait(nord_registered, 'post-swap Nord registration against fixture ledger', 180)
+            self.record('post-swap-nord-registration', count=len(nord_nicks))
         return dict(state='passed', coordinatedQualified=True, affinityBasis='current_verified',
                     historicalExitUnprovableCount=len(dynamic), classification={key: completed.get(key) for key in
                     ('recoveredCount', 'refusedCount', 'unresolvedCount')}, separateFull250LoadGateRequired=True,

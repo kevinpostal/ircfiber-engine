@@ -17,12 +17,16 @@ class Egress:
     selected = 'a'
 
     def status(self):
+        # Real tailscaled keys Peer by the node public key; the tailscale CLI
+        # rejects any other map key while unmarshalling ipnstate.Status.
         return dict(BackendState='Running', Self=dict(Online=True, HostName='owned-dynamic-slot'),
                     ExitNodeStatus=dict(Online=True, ID='fixture-exit-' + self.selected),
-                    Peer={key: dict(ID='fixture-exit-' + key, HostName='fixture-exit-' + key,
-                                    PublicKey='nodekey:' + key * 64, Online=True, ExitNodeOption=True,
-                                    ExitNode=key == self.selected, TailscaleIPs=['100.64.0.' + str(index + 10)],
-                                    Location=dict(CountryCode='fixture', CityCode=key, Country='Fixture', City=key))
+                    Peer={'nodekey:' + key * 64: dict(ID='fixture-exit-' + key, HostName='fixture-exit-' + key,
+                                                       PublicKey='nodekey:' + key * 64, Online=True,
+                                                       ExitNodeOption=True, ExitNode=key == self.selected,
+                                                       TailscaleIPs=['100.64.0.' + str(index + 10)],
+                                                       Location=dict(CountryCode='fixture', CityCode=key,
+                                                                     Country='Fixture', City=key))
                           for index, key in enumerate(('a', 'b'))})
 
     async def api(self, reader, writer):

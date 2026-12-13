@@ -346,11 +346,16 @@ specific refusal and source/binary identity is retained before deleting only
 the exact temporary domain containers. These cases are not a coordinated cut
 or a full-load qualification receipt.
 
-The selected rollout is the atomic old `f9a5` engine + `8e7447` holder to the
-new engine + new holder. No interim or fallback new-engine/old-holder start is
-authorized. `legacy_holder_continuity` is therefore inapplicable to this order,
-not waived or passed. Exact old-source/kernel provenance, snapshot compatibility,
-positive producer absence and the physical paired cut remain mandatory.
+The selected rollout is the atomic old `07284629` engine (live 2026-12-10..12,
+source `3c6b704b`) + `f5258013` holder (live since 2026-11-16, source
+`fea67fb`) to the new engine + new holder (both source `e4cf2676`). No interim
+or fallback new-engine/old-holder start is authorized.
+`legacy_holder_continuity` is therefore inapplicable to this order, not waived
+or passed. The pinned old digests were re-pinned from the vanished `f9a5` /
+`8e7447` images to the live-provenance images above (operator-approved for
+WK-13); the receipt states the exact IDs. Exact old-source/kernel provenance,
+snapshot compatibility, positive producer absence and the physical paired cut
+remain mandatory.
 
 
 
