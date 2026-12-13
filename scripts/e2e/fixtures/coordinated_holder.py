@@ -420,9 +420,11 @@ class CoordinatedQualification(EngineQualification):
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         process, operation, paths = self.invoke('activation', lost=lost)
         if not lost:
+            # Fixture liveness bound only: old-engine shutdown under emulation
+            # varies (35 s stop grace plus per-row detach); the product's own
+            # 600 s coordinated deadline still bounds the whole attempt.
             wait(lambda: self.owned('ircfiber-engine')['Image'] == self.new_engine and
-                 self.owned('ircfiber-engine')['State']['Running'], 'first A running after sole holder replacement', 120)
-            self.ids['ircfiber-engine'] = self.owned('ircfiber-engine')['Id']
+                 self.owned('ircfiber-engine')['State']['Running'], 'first A running after sole holder replacement', 240)
             self.start_diagnostics()
             # Deny ONLY SADD: registerServer cannot complete, but BLPOP,
             # canonical config reads and the control consumer remain live.
