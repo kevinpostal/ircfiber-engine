@@ -242,7 +242,14 @@ def fault(kind):
     if kind.startswith('writer-'):
         token = 'f976b00b-3612-42f1-bb86-0699a4af1d94'
         m.REDIS = spec['containers']['redis']['name']
-        return {'result': docker.redis('SADD' if kind == 'writer-inflight' else 'SREM', c.WRITERS, token)}
+        # A real in-flight writer owns a heartbeat key (network_write_gate);
+        # without one the saturation-path orphan reaper removes the token.
+        heartbeat = c.WRITERS + ':hb:' + token
+        if kind == 'writer-inflight':
+            docker.redis('SET', heartbeat, '1', 'EX', '3600')
+            return {'result': docker.redis('SADD', c.WRITERS, token)}
+        docker.redis('DEL', heartbeat)
+        return {'result': docker.redis('SREM', c.WRITERS, token)}
     if kind.startswith('route-'):
         m.REDIS = spec['containers']['redis']['name']
         key = 'irc:egress:admission:north'
