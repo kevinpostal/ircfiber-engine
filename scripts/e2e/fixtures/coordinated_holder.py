@@ -285,6 +285,29 @@ class CoordinatedQualification(EngineQualification):
                 return
             time.sleep(0.5)
 
+    def start_event_stream(self, case):
+        # Live, complete container event record for the audit; replay via
+        # `docker events --since` only holds the daemon's last 256 events.
+        path = self.root_base / (case + '-events.jsonl')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self.event_file = os.fdopen(fd, 'wb')
+        self.event_stream = subprocess.Popen(
+            ['docker', '--host', 'unix:///var/run/docker.sock', 'events', '--filter', 'type=container',
+             '--format', '{{json .}}'], stdout=self.event_file, stderr=subprocess.DEVNULL)
+        atexit.register(self.stop_event_stream, settle=False)
+        time.sleep(1)
+        require(self.event_stream.poll() is None, 'live Docker event stream failed to start')
+
+    def stop_event_stream(self, settle=True):
+        if self.event_stream is None:
+            return
+        if settle:
+            time.sleep(2)  # let the daemon flush the last lifecycle events
+        self.event_stream.terminate()
+        self.event_stream.wait(timeout=10)
+        self.event_file.close()
+        self.event_stream = None
+
     @staticmethod
     def _refused(case, error):
         reasons = {
@@ -482,6 +505,7 @@ class CoordinatedQualification(EngineQualification):
                     'selective registration-only Redis ACL stall failed')
         self.rpc('gates', phases=['001'])
         self.quiescent()
+        self.start_event_stream('activation')
         route_proof = subprocess.Popen([sys.executable, str(self.root_script), 'route-attempt', 'dynamic'],
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         process, operation, paths = self.invoke('activation', lost=lost)
@@ -542,6 +566,7 @@ class CoordinatedQualification(EngineQualification):
                 route_err.decode(errors='replace')[-500:])
         if lost:
             require(code != 0 and b'single attempt failed/ambiguous' in err, 'ambiguous-return injection did not reach sole activation')
+            self.stop_event_stream()
             proof = self.root('audit', 'activation')
             require(not self.owned('ircfiber-sysagent')['State']['Running'] and
                     not self.inspect(self.ids['ircfiber-engine'])['State']['Running'], 'ambiguous return restarted an old actor')
@@ -586,6 +611,7 @@ class CoordinatedQualification(EngineQualification):
         require(preferences == {row.get('id') or row.get('networkId'): row['routing'] for row in self.api('GET', '/api/networks')},
                 'coordinated transition changed saved preferences')
         self.reject_second_uuid(operation, paths)
+        self.stop_event_stream()
         proof = self.root('audit', 'activation')
         self.record('one-stop-one-holder-first-A-complete-denominator', classification=completed, physicalProof=proof)
         self.validate_actual_admission()

@@ -421,12 +421,15 @@ def audit(case):
     collector.check_restart_authorities()
     require(record['historicalNamespaceUnprovable'] is (record['generation'] is None) and
             (record['generation'] is None or record['members']), 'invented/missing source namespace proof')
-    events = subprocess.run(['docker', '--host', 'unix:///var/run/docker.sock', 'events',
-                             '--since', str(spec['startedAt']), '--until', str(int(time.time()) + 1),
-                             '--filter', 'type=container', '--format', '{{json .}}'],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-    require(events.returncode == 0 and len(events.stdout) <= 16 << 20, 'actual Docker lifecycle event inventory unavailable')
-    rows = [json.loads(line) for line in events.stdout.splitlines()]
+    # `docker events --since` replays only the daemon's in-memory ring of the
+    # last 256 events; the collector's polling execs overflow it within one
+    # activation. The fixture streams container events live from before the
+    # attempt into a root-private file; read that complete record instead.
+    stream = BASE / (case + '-events.jsonl')
+    require(stream.is_file() and stream.stat().st_size <= 64 << 20 and
+            stream.stat().st_mode & 0o077 == 0, 'actual Docker lifecycle event inventory unavailable')
+    rows = [json.loads(line) for line in stream.read_text().splitlines() if line.strip()]
+    require(rows, 'actual Docker lifecycle event inventory unavailable')
     m.durable(root / 'docker-events.json', rows, exclusive=True)
     sid, eid = spec['containers']['sysagent']['id'], fence['oldEngineId']
     fence_ns, proof_ns = (root / 'fence.json').stat().st_mtime_ns, (root / 'quiesced-restart-authorities.json').stat().st_mtime_ns
