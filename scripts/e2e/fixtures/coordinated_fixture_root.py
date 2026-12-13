@@ -272,9 +272,15 @@ def fault(kind):
             client.request('META', {'id': saved['id'], 'meta': saved['meta']})
             backup.unlink()
             return {'restored': True}
-        rows = client.request('LIST', {})['connections']
-        row = next(row for row in rows if row.get('state') == 'open' and isinstance(row.get('meta'), dict))
-        m.durable(backup, {'id': row['id'], 'meta': row['meta']}, exclusive=True)
+        if backup.exists():
+            # Re-assert the same row's fault: the live engine refreshes META
+            # periodically, and a real persistently bad META would not heal.
+            saved = m.private_json(backup)
+            row = {'id': saved['id'], 'meta': saved['meta']}
+        else:
+            rows = client.request('LIST', {})['connections']
+            row = next(row for row in rows if row.get('state') == 'open' and isinstance(row.get('meta'), dict))
+            m.durable(backup, {'id': row['id'], 'meta': row['meta']}, exclusive=True)
         meta = dict(row['meta'])
         if kind == 'missing-meta':
             meta = None

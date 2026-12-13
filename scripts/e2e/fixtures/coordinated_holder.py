@@ -285,6 +285,8 @@ class CoordinatedQualification(EngineQualification):
         for case in cases:
             self.root('fault', case)
             process, operation, paths = self.invoke(case)
+            if case.endswith('-meta'):
+                self.reassert_meta_fault(process, case, Path(paths['root']))
             code, _, error = self.finish(process, case)
             reasons = {
                 'writer-inflight': b'continuous control exclusion unavailable or a writer is in flight',
@@ -304,6 +306,17 @@ class CoordinatedQualification(EngineQualification):
             self.record('pre-stop-refusal-' + case, operationId=operation)
         self.extra_producer_refusal(before, holder)
         self.inflight_refusal(before, holder)
+
+    def reassert_meta_fault(self, process, case, root):
+        # The live engine republishes META on its own session events, which
+        # would heal the injected fault before the collector reads it; a real
+        # persistently bad META would not heal. Re-assert it until the
+        # collector starts listing rows (pre-NNNN.json), and stop before its
+        # pre-stop census so no fixture observer stream overlaps the census.
+        while process.poll() is None and not any(root.glob('pre-*.json')):
+            subprocess.run([sys.executable, str(self.root_script), 'fault', case],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            time.sleep(0.25)
 
     def refused_without_action(self, case, before, holder, paths=None):
         process, operation, paths = self.invoke(case, paths=paths)
