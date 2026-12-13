@@ -464,15 +464,19 @@ class CoordinatedQualification(EngineQualification):
             def consumed():
                 logs = self.command('logs', '--since', self.owned('ircfiber-engine')['State']['StartedAt'],
                                     self.ids['ircfiber-engine'], include_stderr=True, max_bytes=8 << 20)
-                if self.redis('LLEN', 'irc:control:fixture-regression') != '0':
+                llen = self.redis('LLEN', 'irc:control:fixture-regression')
+                if llen != '0':
+                    print('marker poll: llen=%r engine=%s' % (llen, self.ids['ircfiber-engine'][:12]), flush=True)
                     return False
-                for line in logs.splitlines():
+                hits = [line for line in logs.splitlines() if 'network_control_refused' in line]
+                print('marker poll: llen=0 refusals=%d logbytes=%d engine=%s' % (
+                    len(hits), len(logs), self.ids['ircfiber-engine'][:12]), flush=True)
+                for line in hits:
                     try:
                         event = json.loads(line)
                     except ValueError:
                         continue
-                    if (event.get('event') == 'network_control_refused' and
-                            event.get('action') == 'addNetwork' and event.get('networkId') == target and
+                    if (event.get('action') == 'addNetwork' and event.get('networkId') == target and
                             event.get('reason') == 'network_maintenance'):
                         return True
                 return False
