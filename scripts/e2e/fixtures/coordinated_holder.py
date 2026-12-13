@@ -450,6 +450,7 @@ class CoordinatedQualification(EngineQualification):
             # 600 s coordinated deadline still bounds the whole attempt.
             wait(lambda: self.owned('ircfiber-engine')['Image'] == self.new_engine and
                  self.owned('ircfiber-engine')['State']['Running'], 'first A running after sole holder replacement', 240)
+            self.ids['ircfiber-engine'] = self.owned('ircfiber-engine')['Id']
             self.start_diagnostics()
             # Deny ONLY SADD: registerServer cannot complete, but BLPOP,
             # canonical config reads and the control consumer remain live.
@@ -468,10 +469,7 @@ class CoordinatedQualification(EngineQualification):
                 if llen != '0':
                     print('marker poll: llen=%r engine=%s' % (llen, self.ids['ircfiber-engine'][:12]), flush=True)
                     return False
-                hits = [line for line in logs.splitlines() if 'network_control_refused' in line]
-                print('marker poll: llen=0 refusals=%d logbytes=%d engine=%s' % (
-                    len(hits), len(logs), self.ids['ircfiber-engine'][:12]), flush=True)
-                for line in hits:
+                for line in logs.splitlines():
                     try:
                         event = json.loads(line)
                     except ValueError:
