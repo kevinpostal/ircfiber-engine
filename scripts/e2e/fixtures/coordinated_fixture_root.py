@@ -395,7 +395,7 @@ def authority_fault(kind):
     root = BASE / 'activation'
     require(root.is_dir() and not (root / 'fence.json').exists(), 'fault must start before sole activation fence')
     actor = docker.inspect(spec['containers']['sysagent']['id'])
-    require(actor['State']['Running'] and actor['Id'] == docker.inspect(actor['Name'])['Id'],
+    require(actor['State']['Running'] and actor['Id'] == docker.inspect(actor['Name'].lstrip('/'))['Id'],
             'fault target must be exact original running sysagent')
     m.durable(root / 'physical-fault-armed.json', {'kind': kind, 'atMs': m.now_ms()}, exclusive=True)
     if kind == 'continuous-restart':
