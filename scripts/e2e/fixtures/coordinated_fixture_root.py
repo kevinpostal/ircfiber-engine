@@ -77,10 +77,12 @@ def manifest():
                 'actual collector source differs from recorded source')
     docker = m.Docker()
     info = docker.request('GET', '/info')
-    require(re.fullmatch(r'colima(?:-[A-Za-z0-9_.-]+)?', info.get('Name', '')) and
+    # Owned non-production qualification daemons only: Colima VMs or the
+    # dedicated Ocean droplet. Never the production host.
+    require(re.fullmatch(r'colima(?:-[A-Za-z0-9_.-]+)?|ocean-small', info.get('Name', '')) and
             info.get('CgroupDriver') == 'systemd' and info.get('CgroupVersion') == '2' and
             not any('rootless' in option for option in info.get('SecurityOptions', [])),
-            'only native owned Colima systemd/cgroup-v2 Docker daemon permitted')
+            'only owned qualification systemd/cgroup-v2 Docker daemon permitted')
     require(set(spec['containers']) == {'holder', 'engine', 'gateway', 'sysagent', 'redis', 'mongo',
                                       'mock-irc', 'egress-a', 'egress-b'},
             'complete exact fixture container manifest required')

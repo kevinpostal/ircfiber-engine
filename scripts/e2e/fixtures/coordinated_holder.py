@@ -79,10 +79,12 @@ class CoordinatedQualification(EngineQualification):
         require(endpoint == 'unix:///var/run/docker.sock' and stat.S_ISSOCK(Path('/var/run/docker.sock').stat().st_mode),
                 'exact native local Unix Docker daemon required')
         daemon = json.loads(self.command('info', '--format', '{{json .}}'))
-        require(re.fullmatch(r'colima(?:-[A-Za-z0-9_.-]+)?', daemon.get('Name', '')) and
+        # Owned non-production qualification daemons only: Colima VMs or the
+        # dedicated Ocean droplet. Never the production host.
+        require(re.fullmatch(r'colima(?:-[A-Za-z0-9_.-]+)?|ocean-small', daemon.get('Name', '')) and
                 daemon.get('CgroupDriver') == 'systemd' and daemon.get('CgroupVersion') == '2' and
                 not any('rootless' in option for option in daemon.get('SecurityOptions', [])),
-                'isolated Colima native systemd/cgroup-v2 daemon required')
+                'isolated owned qualification systemd/cgroup-v2 daemon required')
         for service in SERVICES:
             info = self.owned(service)
             self.ids[service] = info['Id']
