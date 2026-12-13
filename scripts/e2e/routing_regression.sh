@@ -190,8 +190,8 @@ fi
 if [[ $mode == coordinated_holder ]]; then
     [[ $ROUTING_REGRESSION_HOLDER_IMAGE == sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959 ]] ||
         fail 'coordinated qualification requires the exact preserved old holder'
-    [[ $ROUTING_REGRESSION_ENGINE_IMAGE == sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e ]] ||
-        fail 'coordinated qualification requires the exact preserved old f9a5 engine'
+    [[ $ROUTING_REGRESSION_ENGINE_IMAGE == sha256:9b4d9698367abd64677e5fd937c72c4e8f6f457c6a3dc1aedbb245b01f094109 ]] ||
+        fail 'coordinated qualification requires the exact live production engine (748bec2a)'
     [[ $COORDINATED_HOLDER_IMAGE != "$ROUTING_REGRESSION_HOLDER_IMAGE" &&
        $COORDINATED_ENGINE_IMAGE != "$ROUTING_REGRESSION_ENGINE_IMAGE" ]] ||
         fail 'old and candidate application generations must be distinct'

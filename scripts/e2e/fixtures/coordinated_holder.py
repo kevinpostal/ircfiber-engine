@@ -22,7 +22,7 @@ import uuid
 from holder_engine_qualification import EngineQualification, require, wait, number
 
 OLD = 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959'
-OLD_ENGINE = 'sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e'
+OLD_ENGINE = 'sha256:9b4d9698367abd64677e5fd937c72c4e8f6f457c6a3dc1aedbb245b01f094109'
 SERVICES = ('redis', 'mongo', 'ircfiber-gateway', 'ircfiber-holder', 'mock-irc', 'egress-a', 'egress-b', 'ircfiber-engine', 'ircfiber-sysagent')
 TOOLS = ('ircfiber-holder-maintenance.py', 'ircfiber-holder-coordinated.py',
          'legacy-holder-barrier.py', 'ircfiber-coordination-domain.py')
@@ -172,7 +172,7 @@ class CoordinatedQualification(EngineQualification):
                             '--filter', 'label=com.docker.compose.project=' + self.project).split(),
                         writerArtifactBindings=bindings, startedAt=self.started_at,
                         fixtureRootSha256=hashlib.sha256(self.root_script.read_bytes()).hexdigest(),
-                        retainedOldEngineBinarySha256='39de3bb5767505f732b29ac290080e7d1d1097eb255572155c9eec846a4b5126',
+                        retainedOldEngineBinarySha256='dfda7817ab07e4016f9ff521a786f55d768105d3e6db1242a6a41314e2e2cdbb',
                         oldEngineSourceReconstructionOnly=True)
         (self.root_base / 'run.json').write_text(json.dumps(manifest))
         (self.root_base / 'run.json').chmod(0o600)

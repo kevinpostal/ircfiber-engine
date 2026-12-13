@@ -28,8 +28,8 @@ OLD_REVISION = 'fea67fb48f891791a443367f9169ed32bc5a923e'
 # synchronously, with the accepted control FD retained through relay. Actual
 # image/executable identity and kernel accepted-FD/in-flight proof remain required.
 OLD_IPC_SHA = '264822932e60e3c8200a8844a6cc21433be3c2e19635efe2ec0fca3e396b774f'
-OLD_ENGINE = 'sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e'
-OLD_ENGINE_EXE = '39de3bb5767505f732b29ac290080e7d1d1097eb255572155c9eec846a4b5126'
+OLD_ENGINE = 'sha256:9b4d9698367abd64677e5fd937c72c4e8f6f457c6a3dc1aedbb245b01f094109'
+OLD_ENGINE_EXE = 'dfda7817ab07e4016f9ff521a786f55d768105d3e6db1242a6a41314e2e2cdbb'
 BASE = Path(os.environ['COORDINATED_ROOT_DIR'])
 TOOLS = BASE / 'tools'
 
