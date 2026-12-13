@@ -427,6 +427,9 @@ class CoordinatedQualification(EngineQualification):
             # Deny ONLY SADD: registerServer cannot complete, but BLPOP,
             # canonical config reads and the control consumer remain live.
             # This witnesses the startup latch, not a whole-Redis freeze.
+            # While the collector holds the write exclusion the engine must
+            # pop the marker and refuse it with typed network_maintenance
+            # (maintenance priority is unit-tested); a stall would fail here.
             target = next(iter(before_held))
             marker = dict(action='addNetwork', networkId=target,
                           userId=before_held[target]['tag']['userId'], timestampMs=int(time.time() * 1000))
@@ -434,10 +437,20 @@ class CoordinatedQualification(EngineQualification):
             def consumed():
                 logs = self.command('logs', '--since', self.owned('ircfiber-engine')['State']['StartedAt'],
                                     self.ids['ircfiber-engine'], include_stderr=True, max_bytes=8 << 20)
-                return (self.redis('LLEN', 'irc:control:fixture-regression') == '0' and
-                        ('addNetwork network=' + target) in logs)
+                if self.redis('LLEN', 'irc:control:fixture-regression') != '0':
+                    return False
+                for line in logs.splitlines():
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (event.get('event') == 'network_control_refused' and
+                            event.get('action') == 'addNetwork' and event.get('networkId') == target and
+                            event.get('reason') == 'network_maintenance'):
+                        return True
+                return False
             try:
-                wait(consumed, 'owned addNetwork consumed while registration SADD alone is denied', 30)
+                wait(consumed, 'owned addNetwork popped and refused with network_maintenance while SADD alone is denied', 30)
                 time.sleep(3)
                 require(len(self.rpc('status')['accepts']) == accepts_before and not self.rpc('held'),
                         'fresh upstream DIAL occurred before any maintenance manifest restoration')
