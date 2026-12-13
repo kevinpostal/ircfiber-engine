@@ -3,11 +3,6 @@ services:
   mongo:
     command: [mongod, --bind_ip_all, --setParameter, enableTestCommands=1]
   ircfiber-engine:
-    # Production envelope for ircfiber-engine-ovh (observed 2026-12-13:
-    # Memory 2684354560, MemorySwap 4831838208); the base 2g cap is tighter
-    # than production and made the 250+ session archive load hit memory.max.
-    mem_limit: 2560m
-    memswap_limit: 4608m
     environment:
       IRCFIBER_ARCHIVE_DIR: /var/lib/ircfiber/archive
       IRCFIBER_ARCHIVE_MAX_BYTES: ${ROUTING_REGRESSION_ARCHIVE_MAX_BYTES:?archive launcher supplies the bound}
