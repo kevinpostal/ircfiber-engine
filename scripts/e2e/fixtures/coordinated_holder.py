@@ -359,8 +359,15 @@ class CoordinatedQualification(EngineQualification):
             operation = self.refused_without_action('inflight-dial', before, holder)
         finally:
             self.rpc('gates', phases=[])
-            out, err = process.communicate(timeout=45)
-            require(process.returncode == 0, 'owned in-flight DIAL cleanup did not positively finish')
+            # Report the cleanup result without masking a refusal failure
+            # raised above: a masked 'unsafe producer' error cost a full run.
+            try:
+                out, err = process.communicate(timeout=45)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                out, err = process.communicate(timeout=45)
+            cleanup_ok = process.returncode == 0
+        require(cleanup_ok, 'owned in-flight DIAL cleanup did not positively finish')
         self.record('actual-inflight-DIAL-refused-before-stop', operationId=operation)
 
     def validate_actual_admission(self):

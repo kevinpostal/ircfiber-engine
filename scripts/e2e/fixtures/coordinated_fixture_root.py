@@ -317,35 +317,58 @@ def route_attempt():
 
 
 def hold_dial():
+    # A production in-flight DIAL persists on the engine's open holder stream;
+    # a single 40 s attempt would die before the collector's pre-stop census
+    # (and the holder aborts the pending DIAL with its requester), so the
+    # census would see nothing and wrongly proceed. Keep overlapping pending
+    # DIALs until one reaches CONNECTED (gates cleared) or the bound hits.
     spec, docker = manifest()
     holder = docker.inspect(spec['containers']['holder']['name'])
     pid, _, _ = k.holder_process(holder)
     env = m.env_map(holder['Config']['Env'])
     path = Path('/proc/%d/root' % pid) / env['IRCFIBER_HOLDER_ADDR'][7:].lstrip('/')
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(40)
     network = str(uuid.uuid4())
     request = {'tag': {'networkId': network, 'userId': str(uuid.uuid4()), 'name': 'owned-inflight-fixture'},
                'host': 'mock-irc', 'port': 16669, 'tls': 'implicit', 'sni': 'mock-irc',
                'token': env.get('IRCFIBER_HOLDER_TOKEN', '')}
+    pending = []
     held_id = None
+    stop = time.monotonic() + 900
     try:
-        with k.network_namespace(pid):
-            sock.connect(str(path))
-        sock.sendall(('DIAL ' + json.dumps(request) + '\n').encode())
-        stream = sock.makefile('rb')
-        for _ in range(64):
-            line = stream.readline(65536)
-            if not line or line.startswith(b'FAILED '):
-                break
-            if line.startswith(b'CONNECTED '):
-                held_id = json.loads(line[len(b'CONNECTED '):])['id']
-                break
+        while held_id is None and time.monotonic() < stop:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(40)
+            try:
+                with k.network_namespace(pid):
+                    sock.connect(str(path))
+                sock.sendall(('DIAL ' + json.dumps(request) + '\n').encode())
+                pending.append(sock)
+                if len(pending) > 3:
+                    pending.pop(0).close()
+                stream = sock.makefile('rb')
+                for _ in range(64):
+                    try:
+                        line = stream.readline(65536)
+                    except socket.timeout:
+                        break
+                    if not line or line.startswith(b'FAILED '):
+                        break
+                    if line.startswith(b'CONNECTED '):
+                        held_id = json.loads(line[len(b'CONNECTED '):])['id']
+                        break
+            except (OSError, ValueError):
+                sock.close()
+                if pending and pending[-1] is sock:
+                    pending.pop()
+                time.sleep(1)
         require(held_id is not None, 'in-flight DIAL never positively reached CONNECTED')
-        stream.close()
         return {'actualDialAdmitted': True, 'holderId': held_id}
     finally:
-        sock.close()
+        for sock in pending:
+            try:
+                sock.close()
+            except OSError:
+                pass
         if held_id:
             control = observer(spec, docker)
             try:
