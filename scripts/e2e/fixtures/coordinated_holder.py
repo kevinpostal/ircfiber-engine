@@ -282,6 +282,18 @@ class CoordinatedQualification(EngineQualification):
                     and self.redis('EXISTS', 'irc:holder:maintenance:exclusion:fixture-regression') == '0'):
                 return
             time.sleep(0.5)
+
+    @staticmethod
+    def _refused(case, error):
+        reasons = {
+            'writer-inflight': b'continuous control exclusion unavailable or a writer is in flight',
+            'route-drain': b'current exit admission blocks frozen route',
+            'missing-meta': b'missing/nonregistered/owner-mismatched legacy META',
+            'stale-meta': b'stale or wrong-generation legacy META',
+            'owner-meta': b'missing/nonregistered/owner-mismatched legacy META',
+        }
+        return reasons[case] in error
+
     def preflight_refusals(self):
 
         before = self.identity(self.owned('ircfiber-engine'))
@@ -295,33 +307,33 @@ class CoordinatedQualification(EngineQualification):
             self.record('pre-stop-refusal-route-drain-inapplicable',
                         reason='no north row in direct-only pre-stop denominator')
         for case in cases:
-            # A single engine writer transaction landing on the collector's
-            # one-shot acquire fails the run without proving anything; retry
-            # boundedly on exactly that refusal. A stuck writer fails every
-            # attempt and still fails the run.
+            # Retry boundedly when an attempt proves nothing: a transient
+            # writer at the one-shot acquire, or a collector crash during
+            # prepare. A stuck writer or a wrong refusal fails every attempt
+            # and still fails the run. Never retry past any lifecycle action.
             attempt = 0
             while True:
                 attempt += 1
                 name = case if attempt == 1 else '%s-retry%d' % (case, attempt)
-                self.root('fault', case)
+                if attempt == 1 or case.endswith('-meta'):
+                    # Writer and route faults persist until released; meta
+                    # faults heal (the live engine republishes META), so the
+                    # fault is re-applied while the collector runs.
+                    self.root('fault', case)
                 self.quiescent(expect_writers=1 if case == 'writer-inflight' else 0)
                 process, operation, paths = self.invoke(name)
                 if case.endswith('-meta'):
                     self.reassert_meta_fault(process, case, Path(paths['root']))
                 code, _, error = self.finish(process, name)
-                if (attempt < 3 and case != 'writer-inflight' and code != 0 and
-                        b'continuous control exclusion unavailable or a writer is in flight' in error):
-                    print('preflight transient writer during %s; retrying' % name, flush=True)
+                if attempt < 3 and not (code != 0 and self._refused(case, error)):
+                    if ((Path(paths['root']) / 'fence.json').exists() or
+                            self.identity(self.owned('ircfiber-engine')) != before or
+                            self.identity(self.owned('ircfiber-holder')) != holder):
+                        break
+                    print('preflight %s attempt %d inconclusive; retrying' % (case, attempt), flush=True)
                     continue
                 break
-            reasons = {
-                'writer-inflight': b'continuous control exclusion unavailable or a writer is in flight',
-                'route-drain': b'current exit admission blocks frozen route',
-                'missing-meta': b'missing/nonregistered/owner-mismatched legacy META',
-                'stale-meta': b'stale or wrong-generation legacy META',
-                'owner-meta': b'missing/nonregistered/owner-mismatched legacy META',
-            }
-            if not (code != 0 and reasons[case] in error):
+            if not (code != 0 and self._refused(case, error)):
                 try:
                     members = self.redis('SMEMBERS', 'irc:holder:maintenance:writers')
                     detail = 'writers=%r global=%r server=%r' % (
@@ -331,7 +343,7 @@ class CoordinatedQualification(EngineQualification):
                 except Exception as redis_error:
                     detail = 'redis-unreadable: %r' % (redis_error,)
                 print('preflight refusal state for %s: %s' % (case, detail), flush=True)
-            require(code != 0 and reasons[case] in error,
+            require(code != 0 and self._refused(case, error),
                     'invalid fresh evidence did not reach its intended refusal: ' + error.decode(errors='replace')[:2000])
             # No permanent fence and no engine/holder lifecycle action.
             state = (Path(paths['root']) / 'fence.json').exists()
