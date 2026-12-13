@@ -193,9 +193,21 @@ class CoordinatedQualification(EngineQualification):
             # production pre-activation state exactly: direct rows stay, Nord
             # rows are removed before the denominator. Nord joins post-swap
             # against the fixture ledger and is proven there instead.
+            def remove_quietly(nid):
+                # The gateway fences network writes while the engine control
+                # plane churns (124 Nord connections parking here). Retry a
+                # bounded window; the DELETE itself must still succeed.
+                deadline = time.monotonic() + 120
+                while True:
+                    try:
+                        self.api('DELETE', '/api/networks/' + nid)
+                        return
+                    except RuntimeError as error:
+                        require(time.monotonic() < deadline, 'Nord row removal refused: ' + str(error)[:200])
+                        time.sleep(2)
             for nid, route in list(self.route_of.items()):
                 if route in ('north', 'south'):
-                    self.api('DELETE', '/api/networks/' + nid)
+                    remove_quietly(nid)
                     del self.networks[nid]
                     del self.route_of[nid]
             self.record('direct-only-pre-stop-denominator',
