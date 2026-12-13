@@ -761,7 +761,12 @@ class EngineQualification(Qualification):
             self.rpc("gates", phases=[phase, "001"])
             created = []
             try:
-                for index in range(20):
+                # Twelve per phase still fill all eight permits, leave waiters
+                # and admit exactly one more after cancellation. More would
+                # exceed the Nord ten-connection ledger (north/south are Nord
+                # slots): 2 earlier + 8 here, and each phase is disconnected
+                # after its 001 proof so the next starts from the same base.
+                for index in range(12):
                     route = ("direct", "north", "south")[index % 3]
                     created.append(self.create(f"admission_{phase}_{index}", route,
                                                tls=phase == "TLS" or index % 2 == 0,
@@ -814,6 +819,10 @@ class EngineQualification(Qualification):
             finally:
                 self.rpc("gates", phases=[])
             wait(self.registered, "all uncancelled registrations actually observed 001", 240)
+            for nid in [nid for nid in created if nid in self.networks]:
+                self.api("POST", f"/api/networks/{nid}/disconnect")
+                self.networks.pop(nid)
+            wait(self.registered, "phase admission networks disconnected; Nord slots released", 120)
             start = len(self.rpc("status")["events"])
         self.validate_registration_events()
         self.fallback()
