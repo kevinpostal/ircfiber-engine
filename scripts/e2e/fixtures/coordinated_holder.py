@@ -308,6 +308,16 @@ class CoordinatedQualification(EngineQualification):
                 'stale-meta': b'stale or wrong-generation legacy META',
                 'owner-meta': b'missing/nonregistered/owner-mismatched legacy META',
             }
+            if not (code != 0 and reasons[case] in error):
+                try:
+                    members = self.redis('SMEMBERS', 'irc:holder:maintenance:writers')
+                    detail = 'writers=%r global=%r server=%r' % (
+                        members,
+                        self.redis('GET', 'irc:holder:maintenance:write-exclusion'),
+                        self.redis('GET', 'irc:holder:maintenance:exclusion:fixture-regression'))
+                except Exception as redis_error:
+                    detail = 'redis-unreadable: %r' % (redis_error,)
+                print('preflight refusal state for %s: %s' % (case, detail), flush=True)
             require(code != 0 and reasons[case] in error,
                     'invalid fresh evidence did not reach its intended refusal: ' + error.decode(errors='replace')[:2000])
             # No permanent fence and no engine/holder lifecycle action.
