@@ -468,7 +468,8 @@ class CoordinatedQualification(EngineQualification):
         code, out, err = self.finish(process, 'activation')
         route_out, route_err = route_proof.communicate(timeout=10)
         require(route_proof.returncode == 0 and json.loads(route_out)['externalRetargetConnectBlocked'],
-                'continuous dynamic retarget socket exclusion was not physically observed')
+                'continuous dynamic retarget socket exclusion was not physically observed: ' +
+                route_err.decode(errors='replace')[-500:])
         if lost:
             require(code != 0 and b'single attempt failed/ambiguous' in err, 'ambiguous-return injection did not reach sole activation')
             proof = self.root('audit', 'activation')
