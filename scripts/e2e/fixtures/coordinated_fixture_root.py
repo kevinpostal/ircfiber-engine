@@ -28,8 +28,8 @@ OLD_REVISION = 'fea67fb48f891791a443367f9169ed32bc5a923e'
 # synchronously, with the accepted control FD retained through relay. Actual
 # image/executable identity and kernel accepted-FD/in-flight proof remain required.
 OLD_IPC_SHA = '264822932e60e3c8200a8844a6cc21433be3c2e19635efe2ec0fca3e396b774f'
-OLD_ENGINE = 'sha256:f9a5a59d2ba3ae99c002a1a6666007ecbe5bd36e032f8277622de7fbdbb06c89'
-OLD_ENGINE_EXE = '44bd1b4b292e12a8c9ff63e127a9ecc64f59734f754836ff67f2b0f642c41861'
+OLD_ENGINE = 'sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e'
+OLD_ENGINE_EXE = '39de3bb5767505f732b29ac290080e7d1d1097eb255572155c9eec846a4b5126'
 BASE = Path(os.environ['COORDINATED_ROOT_DIR'])
 TOOLS = BASE / 'tools'
 
@@ -182,12 +182,12 @@ def initialize(case):
     engine = docker.inspect(spec['containers']['engine']['id'])
     require(holder['Image'] == OLD and engine['Image'] == spec['oldEngineImageId'] and
             holder['State']['Running'] and engine['State']['Running'], 'exact preserved old pair required')
-    require(engine['Image'] == OLD_ENGINE, 'exact physically retained f9 engine required')
+    require(engine['Image'] == OLD_ENGINE, 'exact physically retained old engine required')
     members = {int(pid) for file in (Path('/sys/fs/cgroup' + k.proc_cgroups(engine['State']['Pid']))).rglob('cgroup.procs')
                for pid in file.read_text().split()}
     binaries = [pid for pid in members if os.readlink('/proc/%d/exe' % pid) == '/app/irc-fiber-engine']
     require(len(binaries) == 1 and k.executable_sha256(binaries[0]) == OLD_ENGINE_EXE,
-            'actual old engine executable differs from retained f9 binary')
+            'actual old engine executable differs from retained old binary')
     pid, _, _ = k.holder_process(holder)
     image_sha = image_binary_digest(docker, spec)
     require(k.executable_sha256(pid) == image_sha, 'running old holder binary differs from immutable image')

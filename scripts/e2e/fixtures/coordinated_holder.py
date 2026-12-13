@@ -21,7 +21,7 @@ import uuid
 from holder_engine_qualification import EngineQualification, require, wait, number
 
 OLD = 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959'
-OLD_ENGINE = 'sha256:f9a5a59d2ba3ae99c002a1a6666007ecbe5bd36e032f8277622de7fbdbb06c89'
+OLD_ENGINE = 'sha256:072846294f0cd34401b6a9796e876f8b61d21b6a79096b59359dbab3842e744e'
 SERVICES = ('redis', 'mongo', 'ircfiber-gateway', 'ircfiber-holder', 'mock-irc', 'egress-a', 'egress-b', 'ircfiber-engine', 'ircfiber-sysagent')
 TOOLS = ('ircfiber-holder-maintenance.py', 'ircfiber-holder-coordinated.py',
          'legacy-holder-barrier.py', 'ircfiber-coordination-domain.py')
@@ -69,7 +69,7 @@ class CoordinatedQualification(EngineQualification):
     def setup(self):
         require(os.environ['ROUTING_REGRESSION_HOLDER_IMAGE'] == OLD, 'exact old holder image required')
         require(os.environ['ROUTING_REGRESSION_ENGINE_IMAGE'] == OLD_ENGINE,
-                'exact retained f9 old engine required, not a rebuilt historical-source claim')
+                'exact retained old engine required, not a rebuilt historical-source claim')
         require(sys.platform == 'linux' and os.geteuid() == 0 and os.uname().machine == 'x86_64',
                 'coordinated fixture requires native Linux x86_64 HOST ROOT; no macOS/container fallback')
         require(os.readlink('/proc/self/ns/pid') == os.readlink('/proc/1/ns/pid') and
@@ -168,7 +168,7 @@ class CoordinatedQualification(EngineQualification):
                             '--filter', 'label=com.docker.compose.project=' + self.project).split(),
                         writerArtifactBindings=bindings, startedAt=self.started_at,
                         fixtureRootSha256=hashlib.sha256(self.root_script.read_bytes()).hexdigest(),
-                        retainedOldEngineBinarySha256='44bd1b4b292e12a8c9ff63e127a9ecc64f59734f754836ff67f2b0f642c41861',
+                        retainedOldEngineBinarySha256='39de3bb5767505f732b29ac290080e7d1d1097eb255572155c9eec846a4b5126',
                         oldEngineSourceReconstructionOnly=True)
         (self.root_base / 'run.json').write_text(json.dumps(manifest))
         (self.root_base / 'run.json').chmod(0o600)
