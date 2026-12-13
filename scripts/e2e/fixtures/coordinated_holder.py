@@ -546,18 +546,29 @@ class CoordinatedQualification(EngineQualification):
         require(completed['affinityBasis'] == 'current_verified' and completed['mode'] == 'coordinated', 'affinity basis not disclosed')
         dynamic = [row for row in completed['rows'] if row['route']['slot'] == 'dynamic']
         require(dynamic and all(row['historicalExitUnprovable'] is True for row in dynamic), 'dynamic historical uncertainty hidden')
-        live = {s['nick']: s for s in self.rpc('status')['sessions'] if not s['closed'] and s['welcomed']}
-        recovered = {row['networkId'] for row in completed['rows'] if row['state'] == 'recovered'}
-        for nid in recovered:
-            # The fixture's own 001 gate outlasts the engine's registration
-            # patience under emulation, so abandoned attempts (closed, never
-            # welcomed) are expected. Require exactly one LIVE new-physical
-            # actual 001: no split-brain registration may survive the swap.
-            sessions = [s for s in self.rpc('status')['sessions'] if s['nick'] == self.networks[nid] and
-                        s['physical'] != before_physical[nid]['physical'] and not s['closed']]
-            require(len(sessions) == 1 and sessions[0]['nickCommands'] == sessions[0]['userCommands'] == 1 and
-                    sessions[0]['observed001At'] is not None and live[self.networks[nid]] == sessions[0],
-                    'recovered row lacks exactly one new physical actual 001')
+        live = {}
+        for _ in range(3):
+            # One oracle snapshot per attempt: the old code read live and rows
+            # from separate polls, so a row flapping between them failed
+            # spuriously. Retry boundedly; a real split-brain persists.
+            status = self.rpc('status')['sessions']
+            live = {s['nick']: s for s in status if not s['closed'] and s['welcomed']}
+            recovered = {row['networkId'] for row in completed['rows'] if row['state'] == 'recovered'}
+            bad = []
+            for nid in recovered:
+                # The fixture's own 001 gate outlasts the engine's registration
+                # patience under emulation, so abandoned attempts (closed, never
+                # welcomed) are expected. Require exactly one LIVE new-physical
+                # actual 001: no split-brain registration may survive the swap.
+                sessions = [s for s in status if s['nick'] == self.networks[nid] and
+                            s['physical'] != before_physical[nid]['physical'] and not s['closed']]
+                if not (len(sessions) == 1 and sessions[0]['nickCommands'] == sessions[0]['userCommands'] == 1 and
+                        sessions[0]['observed001At'] is not None and live.get(self.networks[nid]) == sessions[0]):
+                    bad.append(nid)
+            if not bad:
+                break
+            time.sleep(5)
+        require(not bad, 'recovered row lacks exactly one new physical actual 001')
         require(preferences == {row.get('id') or row.get('networkId'): row['routing'] for row in self.api('GET', '/api/networks')},
                 'coordinated transition changed saved preferences')
         self.reject_second_uuid(operation, paths)
