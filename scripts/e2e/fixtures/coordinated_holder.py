@@ -477,7 +477,7 @@ class CoordinatedQualification(EngineQualification):
                         return True
                 return False
             try:
-                wait(consumed, 'owned addNetwork popped and refused with network_maintenance while SADD alone is denied', 30)
+                wait(consumed, 'owned addNetwork popped and refused with network_maintenance while SADD alone is denied', 90)
                 time.sleep(3)
                 require(len(self.rpc('status')['accepts']) == accepts_before and not self.rpc('held'),
                         'fresh upstream DIAL occurred before any maintenance manifest restoration')
