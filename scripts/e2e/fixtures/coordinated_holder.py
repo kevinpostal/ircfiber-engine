@@ -183,9 +183,24 @@ class CoordinatedQualification(EngineQualification):
         for row in self.api('GET', '/api/networks'):
             self.networks[row.get('id') or row['networkId']] = row['nick']
         wait(self.registered, 'old-engine actual initial 001', 120)
+        self.route_of = {}
         for index in range(int(os.environ.get('COORDINATED_SESSIONS', '16')) - len(self.networks)):
             route = ('direct', 'north', 'south', 'dynamic')[index % 4]
-            self.create(index, route, tls=index % 2 == 1)
+            self.route_of[self.create(index, route, tls=index % 2 == 1)] = route
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # Pre-activation reality: the old holder predates the guarded Nord
+            # dial path, so no Nord session can register pre-stop. Model the
+            # production pre-activation state exactly: direct rows stay, Nord
+            # rows are removed before the denominator. Nord joins post-swap
+            # against the fixture ledger and is proven there instead.
+            for nid, route in list(self.route_of.items()):
+                if route in ('north', 'south'):
+                    self.api('DELETE', '/api/networks/' + nid)
+                    del self.networks[nid]
+                    del self.route_of[nid]
+            self.record('direct-only-pre-stop-denominator',
+                        removedNordRoutes=True,
+                        reason='old holder predates nord-capacity-v1; Nord joins post-swap')
         wait(self.registered, 'complete pre-stop registered TCP/TLS denominator', 240)
         self.rpc('probe')
         self.save('source-manifest.json', dict(manifest, protected=self.protected,
@@ -435,14 +450,41 @@ class CoordinatedQualification(EngineQualification):
         proof = self.root('audit', 'activation')
         self.record('one-stop-one-holder-first-A-complete-denominator', classification=completed, physicalProof=proof)
         self.validate_actual_admission()
-        require(any(row['route']['slot'] == 'north' and row['state'] == 'recovered' for row in completed['rows']),
-                'draining retained-ATTACH case requires a recovered north route')
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # Pre-stop modeled production pre-activation (direct rows only),
+            # so no north row can be recovered through the swap. Require a
+            # recovered direct row instead; Nord is proven joining post-swap
+            # below against the fixture ledger.
+            require(any(row['route']['slot'] in ('direct', 'dynamic') and row['state'] == 'recovered'
+                        for row in completed['rows']),
+                    'no direct/dynamic row recovered through the swap')
+            self.record('direct-rows-recovered-through-swap-nord-joins-post-swap')
+        else:
+            require(any(row['route']['slot'] == 'north' and row['state'] == 'recovered' for row in completed['rows']),
+                    'draining retained-ATTACH case requires a recovered north route')
         self.root('fault', 'route-drain')
         try:
             self.hot_swap_after_maintenance(recovered, completed, self.identity(self.owned('ircfiber-holder')))
         finally:
             self.root('fault', 'route-release')
         self.record('retained-ATTACH-through-draining-without-fresh-DIAL')
+        if os.environ.get('COORDINATED_DIRECT_PRESTOP') == '1':
+            # Post-swap the new pair is Nord-capable and the fixture ledger is
+            # active: Nord sessions join now, proving post-activation egress.
+            # Six sessions stay under the ten-slot ledger cap with headroom.
+            nord_nicks = {}
+            for k, route in enumerate(('north', 'south', 'north', 'south', 'north', 'south')):
+                nord_nicks[self.create(1000 + k, route, tls=(k % 2 == 1))] = route
+            want = set(self.networks[nid] for nid in nord_nicks)
+            def nord_registered():
+                status = self.rpc('status')
+                require(status['errorCount'] == 0, 'upstream oracle errors post-swap')
+                live = {s['nick']: s for s in status['sessions'] if not s['closed'] and s['welcomed']}
+                return (want <= set(live) and
+                        all(s['nickCommands'] == s['userCommands'] == 1 and s['observed001At'] is not None
+                            for nick, s in live.items() if nick in want))
+            wait(nord_registered, 'post-swap Nord registration against fixture ledger', 180)
+            self.record('post-swap-nord-registration', count=len(nord_nicks))
         return dict(state='passed', coordinatedQualified=True, affinityBasis='current_verified',
                     historicalExitUnprovableCount=len(dynamic), classification={key: completed.get(key) for key in
                     ('recoveredCount', 'refusedCount', 'unresolvedCount')}, separateFull250LoadGateRequired=True,
