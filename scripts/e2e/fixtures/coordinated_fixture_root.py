@@ -297,9 +297,24 @@ def fault(kind):
 
 
 def route_attempt():
-    spec, docker = manifest()
-    engine = docker.inspect(spec['containers']['engine']['id'])
-    mount = next(mount for mount in engine['Mounts'] if mount['Destination'] == '/egress')
+    # The Docker daemon is heavily loaded during activation (the collector
+    # polls it every second); its 20 s API timeout can fire transiently.
+    # Retry resolution boundedly. Every step here is read-only and the
+    # 90 s disappearance window below still bounds the whole attempt.
+    detail = None
+    for _ in range(4):
+        try:
+            spec, docker = manifest()
+            engine = docker.inspect(spec['containers']['engine']['id'])
+            mount = next(mount for mount in engine['Mounts'] if mount['Destination'] == '/egress')
+            break
+        except m.Refused:
+            raise
+        except Exception as error:
+            detail = '%s errno=%s' % (type(error).__name__, getattr(error, 'errno', '-'))
+            time.sleep(5)
+    else:
+        raise m.Refused('dynamic control resolution unavailable: %s' % detail)
     path = c.host_path(mount['Source']) / 'dynamic/tailscaled.sock'
     deadline = time.monotonic() + 90
     while path.exists() and time.monotonic() < deadline:
