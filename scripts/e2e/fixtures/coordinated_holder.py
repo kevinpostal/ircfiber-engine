@@ -295,12 +295,25 @@ class CoordinatedQualification(EngineQualification):
             self.record('pre-stop-refusal-route-drain-inapplicable',
                         reason='no north row in direct-only pre-stop denominator')
         for case in cases:
-            self.root('fault', case)
-            self.quiescent(expect_writers=1 if case == 'writer-inflight' else 0)
-            process, operation, paths = self.invoke(case)
-            if case.endswith('-meta'):
-                self.reassert_meta_fault(process, case, Path(paths['root']))
-            code, _, error = self.finish(process, case)
+            # A single engine writer transaction landing on the collector's
+            # one-shot acquire fails the run without proving anything; retry
+            # boundedly on exactly that refusal. A stuck writer fails every
+            # attempt and still fails the run.
+            attempt = 0
+            while True:
+                attempt += 1
+                name = case if attempt == 1 else '%s-retry%d' % (case, attempt)
+                self.root('fault', case)
+                self.quiescent(expect_writers=1 if case == 'writer-inflight' else 0)
+                process, operation, paths = self.invoke(name)
+                if case.endswith('-meta'):
+                    self.reassert_meta_fault(process, case, Path(paths['root']))
+                code, _, error = self.finish(process, name)
+                if (attempt < 3 and case != 'writer-inflight' and code != 0 and
+                        b'continuous control exclusion unavailable or a writer is in flight' in error):
+                    print('preflight transient writer during %s; retrying' % name, flush=True)
+                    continue
+                break
             reasons = {
                 'writer-inflight': b'continuous control exclusion unavailable or a writer is in flight',
                 'route-drain': b'current exit admission blocks frozen route',
@@ -342,9 +355,23 @@ class CoordinatedQualification(EngineQualification):
             time.sleep(0.25)
 
     def refused_without_action(self, case, before, holder, paths=None):
-        self.quiescent()
-        process, operation, paths = self.invoke(case, paths=paths)
-        code, _, _ = self.finish(process, case)
+        attempt = 0
+        while True:
+            attempt += 1
+            self.quiescent()
+            if paths is not None and attempt == 1:
+                process, operation, paths = self.invoke(case, paths=paths)
+                name = case
+            else:
+                name = case if paths is None and attempt == 1 else '%s-retry%d' % (case, attempt)
+                process, operation, paths = self.invoke(name)
+            code, _, error = self.finish(process, name)
+            if (attempt < 3 and code != 0 and
+                    b'continuous control exclusion unavailable or a writer is in flight' in error):
+                print('refusal transient writer during %s; retrying' % name, flush=True)
+                paths = None
+                continue
+            break
         require(code != 0 and self.identity(self.owned('ircfiber-engine')) == before and
                 self.identity(self.owned('ircfiber-holder')) == holder, 'unsafe producer refusal changed socket owners')
         require(not (Path(paths['root']) / 'fence.json').exists(),
