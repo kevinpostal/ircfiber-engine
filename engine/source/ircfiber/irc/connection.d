@@ -2544,6 +2544,23 @@ unittest {
     assert(countsAgainstExitHealth(new Exception("unexpected")));
 }
 
+/// Only an unavailable Nord ledger (no activated ledger, a holder without
+/// nord-capacity-v1, or a holder refusal) can last hours and earns the slow
+/// park. A full ledger frees a slot as soon as any Nord session closes, so it
+/// keeps the short holder-outage cadence and takes the freed slot promptly.
+private bool parksForNordCapacity(Throwable e) nothrow {
+    auto refused = cast(NordCapacityException) e;
+    return refused !is null && refused.reason == "nord_capacity_unavailable";
+}
+
+@("parksForNordCapacity: only an unavailable ledger parks; a full one retries promptly")
+unittest {
+    assert(parksForNordCapacity(new NordCapacityException("nord_capacity_unavailable")));
+    assert(!parksForNordCapacity(new NordCapacityException("nord_capacity_full")));
+    assert(!parksForNordCapacity(new HolderUnavailableException("holder restarting")));
+    assert(!parksForNordCapacity(new Exception("unexpected")));
+}
+
 /// Backup selection needs stronger evidence than route-health accounting.
 private bool provenTerminalDnsTcp(Throwable error) nothrow {
     auto failed = cast(DialFailedException) error;
@@ -5541,6 +5558,12 @@ final class PersistentIRCClient {
         HolderEntry        pendingHolderGap;
         bool[string]       gapNamesPending;
         bool               gapRefreshPending;
+        // Re-arms of a handled generation whose membership stays unknown:
+        // bounded and spaced so unjoinable wanted channels cannot turn the
+        // per-iteration recovery check into a NAMES/WHO/history flood.
+        long               gapRearmGeneration;
+        int                gapRearmCount;
+        long               gapRearmAtMs;
         bool               gapReplayUncertain;
         string             lastHolderCloseReason;
         long               lastHolderClosedAtMs;
@@ -7441,21 +7464,70 @@ final class PersistentIRCClient {
         pendingHolderGap.meta = Json.undefined;
         if (partialLost || generation > lastGapHandled || generation == 0) {
             invalidateHolderGapState();
+            if (!gapNamesPending.length) {
+                // Membership is unknown and no refresh is queued: the
+                // invalidating pass found channelState already empty, or a
+                // rebind re-invalidated before any 353/366 rebuilt it.
+                // Re-probe what the config wants instead of ACKing a loss
+                // we never repaired. An acknowledged generation with zero
+                // refresh elicits no 353/366, channelState stays empty, and
+                // every later gap ACKs the same empty set forever
+                // (production gap_rebind: 3 GAP_ACKs, 0 NAMES while history
+                // recovery on the same session worked).
+                foreach (chan; unrecordedWantedChannels()) gapNamesPending[chan] = true;
+            }
             logJsonMap("error", "connection", "Holder delivery gap: NAMES cannot restore missing messages",
                 ["event": "holder_delivery_gap", "networkId": config.id.toString(),
                  "holderId": entry.id, "gapGeneration": generation.to!string,
                  "droppedBytes": entry.droppedBytes.to!string, "droppedLines": entry.droppedLines.to!string,
                  "deliveryAmbiguous": entry.deliveryAmbiguous.to!string,
                  "servicesAccountState": "unknown", "rosterEntries": "0",
+                 "namesPending": gapNamesPending.length.to!string,
                  "replayBatches": openBatches.length.to!string]);
             emitLog("error", "Holder delivery gap: messages may be missing; membership and authentication are unverified. Requesting NAMES and supported server history.");
             lastGapHandled = generation;
+        }
+        // The last refresh may have died with a replaced relay stream (or on
+        // a dead one): its generation is handled and ACKed, so nothing above
+        // re-arms it. If membership is still unknown, re-arm the refresh so
+        // a later pass re-emits NAMES + history on the live stream instead of
+        // considering the loss repaired. This runs on every event-loop pass,
+        // and membership never arrives for unjoinable channels, so each
+        // generation gets at most GAP_REARM_LIMIT re-arms, the first
+        // GAP_REARM_FIRST_MS after its refresh and each later one twice as far.
+        enum GAP_REARM_LIMIT = 3;
+        enum long GAP_REARM_FIRST_MS = 10_000;
+        if (!channelState.length && !confirmedMembership.length && lastGapHandled > 0
+                && !gapRefreshPending) {
+            const now = unixMsNow();
+            if (gapRearmGeneration != lastGapHandled) {
+                gapRearmGeneration = lastGapHandled;
+                gapRearmCount = 0;
+                gapRearmAtMs = now + GAP_REARM_FIRST_MS;
+            } else if (gapRearmCount < GAP_REARM_LIMIT && now >= gapRearmAtMs) {
+                if (!gapNamesPending.length)
+                    foreach (chan; unrecordedWantedChannels()) gapNamesPending[chan] = true;
+                if (gapNamesPending.length) {
+                    gapRefreshPending = true;
+                    ++gapRearmCount;
+                    gapRearmAtMs = now + (GAP_REARM_FIRST_MS << gapRearmCount);
+                }
+            }
         }
         if (state != ConnectionState.connected || unixMsNow() < nextGapAckAtMs) return;
         if (!gapRefreshPending && generation > 0 && generation <= lastGapAcknowledged) return;
         nextGapAckAtMs = unixMsNow() + 1000;
         if (gapRefreshPending) {
-            foreach (channel; gapNamesPending.byKey) sendRaw("NAMES " ~ channel);
+            foreach (channel; gapNamesPending.byKey) {
+                // A previous probe's unanswered 366 must not coalesce this
+                // generation's re-baseline away: each recovery emits its own
+                // NAMES. (Production gap_rebind: the first recovery's NAMES
+                // went nowhere on a dead relay yet stayed outstanding, so
+                // every later generation's identical re-probe was suppressed
+                // while GAP_ACKs kept flowing.)
+                forgetOptionalRead("NAMES " ~ channel);
+                sendRaw("NAMES " ~ channel);
+            }
             requestSelfWho();
             startHistoryRecovery();
             gapRefreshPending = false;
@@ -9144,11 +9216,12 @@ final class PersistentIRCClient {
                     }
                     continue;
                 }
-                // Nord capacity is refused account-wide until its ledger is
-                // (re)activated by a fenced maintenance step, which can take
+                // An unavailable Nord ledger stays refused account-wide until
+                // a fenced maintenance step (re)activates it, which can take
                 // hours. Park on a slow fixed cadence instead of the 5 s
                 // holder-outage loop; still no backoff growth, ban or report.
-                if (cast(NordCapacityException) e) {
+                // A full ledger falls through to the 5 s cadence below.
+                if (parksForNordCapacity(e)) {
                     logJsonMap("warn", "connection", "Nord capacity unavailable — retrying in 60s",
                         ["network": config.name, "host": config.host, "err": errMsg,
                          "event": "nord_capacity_retry"]);
@@ -10014,6 +10087,8 @@ final class PersistentIRCClient {
             pendingHolderGap = HolderEntry.init;
             gapNamesPending = null;
             gapRefreshPending = false;
+            gapRearmGeneration = gapRearmAtMs = 0;
+            gapRearmCount = 0;
             gapReplayUncertain = false;
             activeEgressLabel = used.label;
             activeEgressHost = used.host;
@@ -23021,6 +23096,107 @@ Ircv3Check[] holderRecoveryRegressionChecks() {
     } while (unixMsNow() < commandDeadline);
     checks ~= Ircv3Check("gap initiates NAMES and negotiated history before acknowledging exactly the new generation",
         names && history && acknowledgments == [1L, 2L] && client.lastGapAcknowledged == 2);
+    // Production gap_rebind: the first recovery's NAMES never reached the
+    // server (dead relay), so no 353/366 rebuilt membership, and a later
+    // generation re-invalidated with channelState already null. The engine
+    // ACKed the generation three times with zero NAMES while history on
+    // the same session worked. Finish the previous recovery's NAMES first
+    // so the re-probe below is a fresh read, not a coalesced duplicate.
+    client.processLine(":s 366 me #room :End of names");
+    client.config.autoJoinChannels = ["#room"];
+    client.channelState = null;
+    client.confirmedMembership = null;
+    client.gapNamesPending = null;
+    client.nextGapAckAtMs = 0;
+    // The previous recovery's sends charged the fake-lag model; a later gap
+    // starts from zero accrual, like a fresh registration does.
+    client.pacer.resetAccrual();
+    gap = 3;
+    const size_t unknownMark = upstream.length;
+    auto unknownGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(unknownGap);
+    bool unknownNames, unknownHistory;
+    const unknownDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[unknownMark .. $]) {
+            if (line == "NAMES #room") unknownNames = true;
+            if (line.startsWith("CHATHISTORY ")) unknownHistory = true;
+        }
+        if (unknownNames && unknownHistory) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < unknownDeadline);
+    checks ~= Ircv3Check("gap recovery with unknown membership still re-probes wanted channels before ACKing",
+        unknownNames && unknownHistory && acknowledgments == [1L, 2L, 3L] && client.lastGapAcknowledged == 3);
+    // The re-probe above got no 366 (dead relay again): its read stays
+    // outstanding. A later generation must still emit its own NAMES rather
+    // than coalesce against the unanswered probe.
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    gap = 4;
+    const size_t relossMark = upstream.length;
+    auto relossGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(relossGap, true); // rebind with partial backlog
+    bool relossNames;
+    const relossDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[relossMark .. $]) {
+            if (line == "NAMES #room") { relossNames = true; break; }
+        }
+        if (relossNames) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < relossDeadline);
+    checks ~= Ircv3Check("gap recovery re-emits NAMES even when the previous probe never answered",
+        relossNames && acknowledgments == [1L, 2L, 3L, 4L] && client.lastGapAcknowledged == 4);
+    // The holder still reports the same loss (INFO lagging the ACKs) after a
+    // rebind: handled and ACKed, refresh consumed, membership still unknown.
+    // The re-observation must re-emit the refresh on the live stream.
+    // Bounded re-arm: the first re-observation only schedules it; the
+    // refresh is not re-sent before its reply could arrive.
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    client.gapRearmGeneration = 0;
+    const size_t earlyMark = upstream.length;
+    auto earlyGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(earlyGap);
+    sleep(300.msecs);
+    bool earlyNames;
+    foreach (line; upstream[earlyMark .. $]) if (line == "NAMES #room") earlyNames = true;
+    checks ~= Ircv3Check("unknown-membership re-arm waits before re-sending NAMES",
+        !earlyNames && client.gapRearmGeneration == client.lastGapHandled
+        && client.gapRearmCount == 0 && client.gapRearmAtMs > unixMsNow());
+    // Its scheduled time reached:
+    client.gapRearmAtMs = 0;
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    const size_t repeatMark = upstream.length;
+    auto repeatGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(repeatGap);
+    bool repeatNames;
+    const repeatDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[repeatMark .. $]) {
+            if (line == "NAMES #room") { repeatNames = true; break; }
+        }
+        if (repeatNames) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < repeatDeadline);
+    checks ~= Ircv3Check("handled-and-acked generation with unknown membership re-emits NAMES on re-observation",
+        repeatNames && acknowledgments == [1L, 2L, 3L, 4L, 4L] && client.lastGapAcknowledged == 4);
+    // The cap: an exhausted generation never re-sends again, however long
+    // membership stays unknown (e.g. channels the network refuses).
+    client.gapRearmCount = 3;
+    client.gapRearmAtMs = 0;
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    const size_t cappedMark = upstream.length;
+    auto cappedGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(cappedGap);
+    sleep(300.msecs);
+    bool cappedNames;
+    foreach (line; upstream[cappedMark .. $]) if (line == "NAMES #room") cappedNames = true;
+    checks ~= Ircv3Check("unknown-membership re-arm stops after its per-generation cap",
+        !cappedNames && !client.gapRefreshPending && acknowledgments == [1L, 2L, 3L, 4L, 4L]);
+    client.config.autoJoinChannels = null;
     client.processLine(":s 353 me = #room :alice");
     client.processLine(":s 366 me #room :End of names");
     checks ~= Ircv3Check("fresh NAMES without self never invents own channel membership",
