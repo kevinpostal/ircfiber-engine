@@ -271,7 +271,19 @@ class CoordinatedQualification(EngineQualification):
         self.save(case + '-helper.json', dict(returncode=process.returncode, stdout=out.decode(), stderr=err.decode()))
         return process.returncode, out, err
 
+    def quiescent(self, expect_writers=0, timeout=60):
+        # Absorb ms-scale engine writer transients before a collector
+        # acquire; a stuck writer or leaked exclusion still fails the
+        # acquire itself after the bound, so nothing real is masked.
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if (self.redis('SCARD', 'irc:holder:maintenance:writers') == str(expect_writers)
+                    and self.redis('EXISTS', 'irc:holder:maintenance:write-exclusion') == '0'
+                    and self.redis('EXISTS', 'irc:holder:maintenance:exclusion:fixture-regression') == '0'):
+                return
+            time.sleep(0.5)
     def preflight_refusals(self):
+
         before = self.identity(self.owned('ircfiber-engine'))
         holder = self.identity(self.owned('ircfiber-holder'))
         cases = ['writer-inflight', 'route-drain', 'missing-meta', 'stale-meta', 'owner-meta']
@@ -284,6 +296,7 @@ class CoordinatedQualification(EngineQualification):
                         reason='no north row in direct-only pre-stop denominator')
         for case in cases:
             self.root('fault', case)
+            self.quiescent(expect_writers=1 if case == 'writer-inflight' else 0)
             process, operation, paths = self.invoke(case)
             if case.endswith('-meta'):
                 self.reassert_meta_fault(process, case, Path(paths['root']))
@@ -319,6 +332,7 @@ class CoordinatedQualification(EngineQualification):
             time.sleep(0.25)
 
     def refused_without_action(self, case, before, holder, paths=None):
+        self.quiescent()
         process, operation, paths = self.invoke(case, paths=paths)
         code, _, _ = self.finish(process, case)
         require(code != 0 and self.identity(self.owned('ircfiber-engine')) == before and
@@ -416,6 +430,7 @@ class CoordinatedQualification(EngineQualification):
             require(self.redis('ACL', 'SETUSER', 'default', '-sadd') == 'OK',
                     'selective registration-only Redis ACL stall failed')
         self.rpc('gates', phases=['001'])
+        self.quiescent()
         route_proof = subprocess.Popen([sys.executable, str(self.root_script), 'route-attempt', 'dynamic'],
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         process, operation, paths = self.invoke('activation', lost=lost)
