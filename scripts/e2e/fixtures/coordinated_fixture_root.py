@@ -779,6 +779,9 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        # Name the fault class without host paths: a StopIteration is a
+        # missing mount, an OSError carries errno, anything else is a bug.
         print(str(error) if isinstance(error, m.Refused) else
-              'owned Linux helper refused; private evidence retained', file=sys.stderr)
+              'owned Linux helper refused (%s errno=%s); private evidence retained' %
+              (type(error).__name__, getattr(error, 'errno', '-')), file=sys.stderr)
         sys.exit(1)
