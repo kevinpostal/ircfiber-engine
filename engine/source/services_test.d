@@ -843,6 +843,23 @@ void nativeIdentityChecks() {
     }
     {
         auto r = nativeRig();
+        r.run(r.request(ServiceAction.accountInfo, `{"account":"ACCT"}`));
+        ok("identified own INFO goes to the trusted NickServ, not the native self view",
+            !r.results.length && r.host.written == ["WHOIS NickServ"]);
+        r.verify("services.test", "services.test", "NickServ", ANOPE_21_VERSION ~ " services.test");
+        r.fenceReply(0);
+        ok("identified own INFO sends the real NickServ INFO for the account",
+            !r.results.length && r.host.written.canFind("PRIVMSG NickServ@services.test :INFO ACCT"));
+    }
+    {
+        auto r = nativeRig(false);
+        r.run(r.request(ServiceAction.accountInfo, `{"account":"ACCT"}`));
+        ok("identified own INFO keeps the native self view without a trusted NickServ",
+            r.last.status == ServiceStatus.confirmed && r.last.data["identified"].get!bool
+            && !r.host.written.length);
+    }
+    {
+        auto r = nativeRig();
         r.host.cfg.provider = ServicesProvider.disabled;
         foreach (params; [`{"account":"other"}`, `{"targetNick":"other"}`,
                 `{"account":"acct","targetNick":"other"}`, `{"account":"other","targetNick":"me"}`]) {

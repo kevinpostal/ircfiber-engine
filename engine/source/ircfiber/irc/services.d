@@ -822,6 +822,15 @@ final class ServicesTransport {
         if (targetNick.length && !host.isOwnNick(targetNick)) return false;
         if (!account.length) return targetNick.length != 0;
         const actor = host.actor();
+        // An identified actor manages the account through NickServ INFO
+        // (its own view carries the account-hub capabilities). The native
+        // self view stays for registration/verification before login and
+        // for networks without a trusted NickServ.
+        if (actor.state == ServicesActorState.account) {
+            const cfg = host.servicesConfig();
+            if (cfg.provider != ServicesProvider.disabled && isServiceTrusted(cfg, ServiceId.nickServ))
+                return false;
+        }
         return host.sameNick(account,
             actor.state == ServicesActorState.account ? actor.account : host.ownNick());
     }
