@@ -549,8 +549,12 @@ class CoordinatedQualification(EngineQualification):
         live = {s['nick']: s for s in self.rpc('status')['sessions'] if not s['closed'] and s['welcomed']}
         recovered = {row['networkId'] for row in completed['rows'] if row['state'] == 'recovered'}
         for nid in recovered:
+            # The fixture's own 001 gate outlasts the engine's registration
+            # patience under emulation, so abandoned attempts (closed, never
+            # welcomed) are expected. Require exactly one LIVE new-physical
+            # actual 001: no split-brain registration may survive the swap.
             sessions = [s for s in self.rpc('status')['sessions'] if s['nick'] == self.networks[nid] and
-                        s['physical'] != before_physical[nid]['physical']]
+                        s['physical'] != before_physical[nid]['physical'] and not s['closed']]
             require(len(sessions) == 1 and sessions[0]['nickCommands'] == sessions[0]['userCommands'] == 1 and
                     sessions[0]['observed001At'] is not None and live[self.networks[nid]] == sessions[0],
                     'recovered row lacks exactly one new physical actual 001')
