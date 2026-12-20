@@ -2547,19 +2547,36 @@ unittest {
 
 /// Only an unavailable Nord ledger (no activated ledger, a holder without
 /// nord-capacity-v1, or a holder refusal) can last hours and earns the slow
-/// park. A full ledger frees a slot as soon as any Nord session closes, so it
-/// keeps the short holder-outage cadence and takes the freed slot promptly.
+/// park. A full ledger waits for a freed seat instead (waitsForNordSeat).
 private bool parksForNordCapacity(Throwable e) nothrow {
     auto refused = cast(NordCapacityException) e;
     return refused !is null && refused.reason == "nord_capacity_unavailable";
 }
 
-@("parksForNordCapacity: only an unavailable ledger parks; a full one retries promptly")
+/// A full ledger frees a seat as soon as any Nord session closes. Its refusal
+/// is the plan's last failure only when every other permitted route already
+/// failed, is banned, or is closed to new connections, so the loop waits for
+/// a seat (PersistentIRCClient.waitForNordSeat) instead of re-planning,
+/// logging and reporting "holder unavailable" every 5 s.
+private bool waitsForNordSeat(Throwable e) nothrow {
+    auto refused = cast(NordCapacityException) e;
+    return refused !is null && refused.reason == "nord_capacity_full";
+}
+
+/// Reservations the Nord ledger holds at most: its acquire refuses at eleven
+/// hash fields, `active` plus ten seats (ircfiber.irc.nord_capacity).
+private enum NORD_LEDGER_SEATS = 10;
+
+@("Nord capacity: an unavailable ledger parks, a full one waits for a seat")
 unittest {
     assert(parksForNordCapacity(new NordCapacityException("nord_capacity_unavailable")));
     assert(!parksForNordCapacity(new NordCapacityException("nord_capacity_full")));
     assert(!parksForNordCapacity(new HolderUnavailableException("holder restarting")));
     assert(!parksForNordCapacity(new Exception("unexpected")));
+    assert(waitsForNordSeat(new NordCapacityException("nord_capacity_full")));
+    assert(!waitsForNordSeat(new NordCapacityException("nord_capacity_unavailable")));
+    assert(!waitsForNordSeat(new HolderUnavailableException("holder restarting")));
+    assert(!waitsForNordSeat(new Exception("unexpected")));
 }
 
 /// Backup selection needs stronger evidence than route-health accounting.
@@ -9123,6 +9140,9 @@ final class PersistentIRCClient {
         // repeating errors are deduped via failureReasons + buildFailureSummary
         // on the next successful connect.
         string lastEmittedReason;
+        // Set while this network waits for a free NordVPN seat: the user is
+        // told once per wait, not on every re-check.
+        bool awaitingNordSeat;
 
         // Bug 3 fix (Jul 8 2026): the engine previously ignored
         // `config.disabled` once the network was already loaded. An admin
@@ -9179,6 +9199,7 @@ final class PersistentIRCClient {
                     wasEverConnected = true;
                     lastEmittedReason = "";
                     lastDisconnectReason = "";
+                    awaitingNordSeat = false;
 
                     if (failureReasons.length > 0) {
                         auto summaryEvt          = IRCRawEvent(config.name, "CONNECT");
@@ -9209,6 +9230,7 @@ final class PersistentIRCClient {
                 try { errMsg = e.msg; } catch (Throwable) { errMsg = "unknown throwable"; }
                 if (holderConnId.length && !hadServerError && !isShutdownRequested
                         && recoverHolderRelay()) continue;
+                if (!waitsForNordSeat(e)) awaitingNordSeat = false;
                 if (holderGenerationLost && maintenanceActive()) {
                     // Planned process loss is not an egress health signal.
                     lastDisconnectReason = hadServerError ? lastErrorText : errMsg;
@@ -9226,7 +9248,6 @@ final class PersistentIRCClient {
                 // a fenced maintenance step (re)activates it, which can take
                 // hours. Park on a slow fixed cadence instead of the 5 s
                 // holder-outage loop; still no backoff growth, ban or report.
-                // A full ledger falls through to the 5 s cadence below.
                 if (parksForNordCapacity(e)) {
                     logJsonMap("warn", "connection", "Nord capacity unavailable — retrying in 60s",
                         ["network": config.name, "host": config.host, "err": errMsg,
@@ -9239,6 +9260,26 @@ final class PersistentIRCClient {
                         if (isShutdownRequested) break;
                         sleep(100.msecs);
                     }
+                    continue;
+                }
+                // A full ledger: every other permitted route already failed or
+                // is closed here, so a free Nord seat is the way in. Say so
+                // once per wait, then wait for the seat instead of re-dialing
+                // on the 5 s holder-outage cadence. No backoff growth or ban.
+                if (waitsForNordSeat(e)) {
+                    if (!awaitingNordSeat) {
+                        awaitingNordSeat = true;
+                        logJsonMap("warn", "connection", "Nord seats full — waiting for one to free",
+                            ["network": config.name, "host": config.host, "err": errMsg,
+                             "event": "nord_capacity_wait"]);
+                        emitLog("error", "Can't reach " ~ config.host ~ " right now: the other routes "
+                            ~ "allowed for this network are banned or unavailable there, and all NordVPN "
+                            ~ "sessions are in use. Reconnecting as soon as one frees up.");
+                    }
+                    state = ConnectionState.waiting_to_retry;
+                    backoff.reset();
+                    emitZeroRetryStatus();
+                    waitForNordSeat();
                     continue;
                 }
                 // Holder outage: not a network failure and not this network's
@@ -9675,6 +9716,29 @@ final class PersistentIRCClient {
                 config.name, e.msg);
             catch (Exception) {}
         }
+    }
+
+    /// Waits for a free seat on the Nord ledger: re-reads it every 5 s and
+    /// returns once it holds fewer than NORD_LEDGER_SEATS reservations, or
+    /// after 60 s so bans and policy are planned again with fresh state. An
+    /// unreadable ledger just waits the 60 s out.
+    private void waitForNordSeat() {
+        foreach (tick; 1 .. 601) {
+            if (isShutdownRequested) return;
+            sleep(100.msecs);
+            if (tick % 50 == 0) {
+                const occupied = nordSeatsOccupied();
+                if (occupied >= 0 && occupied < NORD_LEDGER_SEATS) return;
+            }
+        }
+    }
+
+    /// Reservations on the Nord ledger, or -1 when it cannot be read.
+    private long nordSeatsOccupied() nothrow {
+        import ircfiber.irc.nord_capacity : nordReservations;
+        if (redis is null) return -1;
+        try return cast(long) nordReservations(redis.getDb()).length;
+        catch (Exception) return -1;
     }
 
     /// W1-T01: build a structured FailInfo from a disconnect reason
