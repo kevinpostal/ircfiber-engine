@@ -28,6 +28,7 @@ import holder.dial : dnsCacheStats, DNS_CACHE_TTL_MS, DNS_CACHE_MAX_ADDRESSES;
 import holder.protocol;
 import holder.held : HeldMemoryCounters, HeldQueueCounters, sampleHeldMemory;
 import ircfiber.runtime_memory : sampleRuntimeMemory, runtimeMemorySampleJson, compactRuntimeDiagnosticJson;
+import ircfiber.gc_release : releaseIdleGcPools;
 import ircfiber.runtime_diagnostic : RuntimeDiagnosticWriter, DiagnosticStatus, DiagnosticAdmission,
     runtimeDiagnosticDefaultPath;
 
@@ -35,32 +36,6 @@ import ircfiber.runtime_diagnostic : RuntimeDiagnosticWriter, DiagnosticStatus, 
 private enum EXIT_CONFIG = 78;
 /// Client-side timeout for `--check` / `--status` / `--list`.
 private enum CLIENT_TIMEOUT = 3.seconds;
-/// Free GC heap above which idle pools are handed back (and only if it is also
-/// several times the live heap); bursts leave far more than this behind.
-private enum ulong GC_RELEASE_FREE_BYTES = 256UL * 1024 * 1024;
-private enum ulong GC_RELEASE_FREE_TO_USED = 4;
-private enum long GC_RELEASE_COOLDOWN_MS = 5 * 60 * 1000;
-
-/// Collects and returns whole idle GC pools to the OS when free heap dominates.
-/// `lastMs` is the monotonic time of the previous attempt; at most one attempt
-/// per cooldown even when fragmentation keeps pools from being released.
-private void releaseIdleGcPools(ref long lastMs) {
-    import core.memory : GC;
-    import core.time : MonoTime;
-    import std.conv : to;
-    const before = GC.stats();
-    if (before.freeSize < GC_RELEASE_FREE_BYTES || before.freeSize < GC_RELEASE_FREE_TO_USED * before.usedSize)
-        return;
-    const nowMs = (MonoTime.currTime - MonoTime.zero).total!"msecs";
-    if (lastMs != 0 && nowMs - lastMs < GC_RELEASE_COOLDOWN_MS) return;
-    lastMs = nowMs;
-    GC.collect();
-    GC.minimize();
-    const after = GC.stats();
-    logJsonMap("info", "holder", "Returned idle GC pools", ["event": "gc_pools_released",
-        "freeBytesBefore": before.freeSize.to!string, "freeBytesAfter": after.freeSize.to!string,
-        "usedBytesAfter": after.usedSize.to!string]);
-}
 
 int main(string[] args) {
     string mode;
@@ -183,7 +158,7 @@ private int runDaemon() {
                         logJsonMap("warn", "holder", "Runtime diagnostic not admitted",
                             ["event": "memory_diagnostic_unavailable", "reason": "mailbox_not_admitted"]);
                     logJsonMap("info", "holder", "Runtime memory sample", diagnostic, true);
-                    releaseIdleGcPools(lastMinimizeMs);
+                    releaseIdleGcPools("holder", lastMinimizeMs);
                 } catch (Exception) {
                     logJsonMap("warn", "holder", "Runtime memory sample unavailable",
                         ["event": "memory_sample_unavailable", "reason": "sampling_error"]);

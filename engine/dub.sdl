@@ -331,7 +331,7 @@ subPackage {
     targetType "executable"
     targetName "irc-fiber-holder"
     sourcePaths "holder/source"
-    sourceFiles "source/ircfiber/term_signal.d"
+    sourceFiles "source/ircfiber/term_signal.d" "source/ircfiber/gc_release.d"
     importPaths "holder/source" "source"
     mainSourceFile "holder/source/holder/app.d"
     versions "VibeUseFibers"
