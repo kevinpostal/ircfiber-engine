@@ -57,3 +57,36 @@ struct EngineEventChannel {
     }
     size_t bufferFill() nothrow @safe { return state.channel.bufferFill; }
 }
+
+/// Ordered processor workers behind the dispatcher (processor.d).
+enum PROCESSOR_SHARDS = 16;
+/// Bounded: a full shard blocks the dispatcher (backpressure, no drops),
+/// and with it every producer behind this channel.
+enum SHARD_QUEUE_EVENTS = 2048;
+/// Depth from which producers shed flooding channel chatter for the shard's
+/// owners (ircfiber.irc.chatter_shed), so the shard never fills and stalls
+/// every other owner behind the dispatcher.
+enum SHARD_SHED_EVENTS = SHARD_QUEUE_EVENTS * 3 / 4;
+
+/// Events dispatched to each shard and not yet processed, kept by the
+/// processor and read by producers. Thread-local like the event loop that
+/// owns both: a producer on another thread reads zero and never sheds.
+private size_t[PROCESSOR_SHARDS] shardDepths;
+
+/// FNV-1a 32-bit; stable shard for an owner key.
+size_t shardIndexOf(const(char)[] key) pure nothrow @safe @nogc {
+    uint h = 2166136261u;
+    foreach (c; key) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h % PROCESSOR_SHARDS;
+}
+
+/// The dispatcher admitted one event to `shard`.
+void noteShardDispatched(size_t shard) nothrow @safe @nogc { ++shardDepths[shard]; }
+/// A worker finished one event of `shard`.
+void noteShardProcessed(size_t shard) nothrow @safe @nogc { --shardDepths[shard]; }
+size_t shardDepth(size_t shard) nothrow @safe @nogc { return shardDepths[shard]; }
+/// Whether `shard` is deep enough that producers should shed flood chatter.
+bool shardCongested(size_t shard) nothrow @safe @nogc { return shardDepths[shard] >= SHARD_SHED_EVENTS; }

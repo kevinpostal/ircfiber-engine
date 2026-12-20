@@ -20,7 +20,8 @@ import core.sync.mutex : Mutex;
 import core.sys.posix.unistd : getpid;
 
 import vibe.core.core : runTask, sleep, yield;
-import ircfiber.engine.event_channel : EngineEventChannel;
+import ircfiber.engine.event_channel : EngineEventChannel, shardIndexOf, shardCongested;
+import ircfiber.irc.chatter_shed : ChatterShedder;
 import vibe.core.log;
 import vibe.core.net : connectTCP, TCPConnection;
 import vibe.core.task : Task;
@@ -6002,6 +6003,10 @@ final class PersistentIRCClient {
         // Ownership metadata is independent of the saved connection's IID.
         import std.uuid : UUID;
         UUID                ownerId;
+        /// Processor shard this owner's events queue on (shardKeyOf in processor.d).
+        size_t              processorShard;
+        /// Drops a flooding channel's chatter while that shard is near full.
+        ChatterShedder      chatterShedder;
         /// Browser IP forwarded via WEBIRC on the fiber network ("" = none).
         string              clientIp;
         // Smart routing: Redis access for failure reporting + reassignment detection.
@@ -6158,6 +6163,7 @@ final class PersistentIRCClient {
         this.redis        = redisStore;
         this.serverId     = sid;
         this.ownerId      = owner;
+        this.processorShard = shardIndexOf(owner == UUID.init ? cfg.id.toString() : owner.toString());
         this.nativeSocketId = randomUUID().toString();
         // Never park: Duration.zero = retry forever at the 6 h tier (tiers/caps/jitter unchanged). The reconnect_gave_up path below is retained but unreachable unless a future cap returns.
         this.backoff      = new ExponentialBackoff(3.seconds, RECONNECT_MAX_DELAY_SECS.seconds, 0, Duration.zero);
@@ -13736,6 +13742,13 @@ private void processEvents() {
         if (event.command == "PRIVMSG" || event.command == "NOTICE")
             stampAuthorMode(event);
 
+        // Never block this reader behind a flood: a full shard stalls every
+        // owner and the holder then detaches relays (ircfiber.irc.chatter_shed).
+        const nowMs = unixMsNow();
+        if (chatterShedder.shed(event.channel, event.command, event.tagsJson, nowMs,
+                shardCongested(processorShard)))
+            return;
+        if (chatterShedder.reportsPending) reportShedChatter(nowMs);
         eventChannel.put(event);
 
         // Broadcast QUIT / NICK / CHGHOST events to each affected channel
@@ -13756,6 +13769,21 @@ private void processEvents() {
             dup.channel = chan;
             dup.id      = randomUUID().toString();
             eventChannel.put(dup);
+        }
+    }
+
+    /// Tells the user, in this network's server log, how much of a flood was
+    /// not delivered while the processor was saturated.
+    private void reportShedChatter(long nowMs) {
+        import std.format : format;
+        foreach (report; chatterShedder.takeReports(nowMs)) {
+            logJsonMap("warn", "engine", "Shed flooding channel chatter",
+                ["event": "chatter_shed", "network": config.name, "networkId": config.id.toString(),
+                 "channel": report.channel, "lines": report.lines.to!string]);
+            emitLog("warn", report.lines == 1
+                ? format("Flood protection: 1 message in %s was not delivered while the channel was flooding", report.channel)
+                : format("Flood protection: %d messages in %s were not delivered while the channel was flooding",
+                    report.lines, report.channel));
         }
     }
 
