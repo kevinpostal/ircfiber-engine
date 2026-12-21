@@ -14,9 +14,95 @@ import ircfiber.redis.protocol : RedisKeys, NetworkStateSnapshot,
     RetryStatus, FailInfoSnapshot, TlsInfo, PROTOCOL_VERSION;
 import ircfiber.irc.mls_peer : IrcPrefix, canonicalNetworkKey, normalizeFiberChannel, parseFullPrefix;
 import ircfiber.irc.connection : EgressSlotView, egressLocations, egressSlotViews,
-    refreshEgressState, servicesAccountStateName;
+    refreshEgressState, servicesAccountStateName,
+    AwayLeaseState, AwayPolicy, AWAY_IDLE_TEXT;
 import ircfiber.irc.egress_catalog : ExitLocation;
+import ircfiber.db.preferences : PreferencesRepository;
+import ircfiber.redis.away_leases : AWAY_LEASE_SAMPLE_LUA;
 import std.conv : to;
+import std.string : strip;
+import std.uuid : UUID, parseUUID;
+
+/// Samples one owner's client lease: unknown/active/idle/empty. Throws on
+/// Redis failure or an out-of-contract verdict; callers treat that as
+/// unknown (change nothing, drop the pending absence, retry next pass).
+/// Public for the registration harness's live script test.
+AwayLeaseState sampleAwayLease(ref EngineContext ctx, string owner) {
+    auto db = ctx.redis.getDb();
+    auto reply = db.eval!string(AWAY_LEASE_SAMPLE_LUA, [RedisKeys.awayClients(owner)]);
+    if (reply.empty) throw new Exception("empty away-lease sample reply");
+    const verdict = reply.front.idup;
+    switch (verdict) {
+        case "unknown": return AwayLeaseState.unknown;
+        case "active": return AwayLeaseState.active;
+        case "idle": return AwayLeaseState.idle;
+        case "empty": return AwayLeaseState.empty;
+        default: throw new Exception("out-of-contract away-lease verdict: " ~ verdict);
+    }
+}
+
+/// One writer per IRC connection: sample each distinct owner's lease once and
+/// drive that owner's connected networks through
+/// `PersistentIRCClient.applyAwayLeaseSample`. Runs inside the periodic
+/// snapshot pass (10 s), not per message or per network, and never scans the
+/// global client lists — only this engine's own connected networks. Failed
+/// reads, unavailable ownership and unknown tracking leave status unchanged
+/// (pending absences reset) for the next pass. No unload handler, no daemon.
+private void sampleAwayLeases(ref EngineContext ctx, Network[] networks) {
+    UUID[][string] netsByOwner;
+    foreach (net; networks) {
+        if (!net.isConnected) continue;
+        auto client = ctx.connManager.getClient(net.config.id);
+        if (client is null) continue;
+        const owner = ctx.connManager.getOwnerId(net.config.id);
+        if (!owner.length) {
+            client.applyAwayLeaseSample("", AwayLeaseState.unknown, 0, null);
+            continue;
+        }
+        netsByOwner[owner] ~= net.config.id;
+    }
+    foreach (owner, ids; netsByOwner) {
+        AwayLeaseState lease;
+        try lease = sampleAwayLease(ctx, owner);
+        catch (Exception e) {
+            logWarn("Away lease sample failed, leaving status unchanged: %s", e.msg);
+            lease = AwayLeaseState.unknown;
+        }
+        // The owner's closed-state policy, loaded at most once per pass and
+        // only when a confirmed transition actually needs it — never per
+        // message or per network. A failed load degrades this owner to
+        // unknown for the pass.
+        const at = Clock.currTime;
+        const nowMs = at.toUnixTime!long * 1000 + at.fracSecs.total!"msecs";
+        AwayPolicy policy;
+        bool loaded, failed;
+        AwayPolicy getPolicy() {
+            if (failed) throw new Exception("away policy unavailable");
+            if (!loaded) {
+                try {
+                    const prefs = (new PreferencesRepository(ctx.redis)).loadStrict(parseUUID(owner));
+                    const text = prefs.bncAwayMessage.strip();
+                    policy = AwayPolicy(prefs.markAwayWhenClosed, text.length ? text : AWAY_IDLE_TEXT);
+                    loaded = true;
+                } catch (Exception e) {
+                    failed = true;
+                    logWarn("Away policy unavailable, leaving status unchanged: %s", e.msg);
+                    throw e;
+                }
+            }
+            return policy;
+        }
+        foreach (id; ids) {
+            try {
+                if (auto client = ctx.connManager.getClient(id))
+                    client.applyAwayLeaseSample(owner, lease, nowMs, &getPolicy);
+            } catch (Exception e) {
+                logWarn("Failed to apply away lease for network %s: %s",
+                    id.toString(), e.msg);
+            }
+        }
+    }
+}
 private void runSafeTask(void delegate() dg) {
     runTask(() nothrow {
         try {
@@ -48,7 +134,9 @@ void writeStateSnapshots(ref EngineContext ctx) {
     // because this task is off every connection fiber: refreshEgressState()
     // shells out to each slot's tailscaled.
     publishEgressState(ctx, serverId);
-    foreach (net; ctx.connManager.getNetworks()) {
+    auto networks = ctx.connManager.getNetworks();
+    sampleAwayLeases(ctx, networks);
+    foreach (net; networks) {
         try {
             if (auto client = ctx.connManager.getClient(net.config.id))
                 client.flushHistoryCoverage();

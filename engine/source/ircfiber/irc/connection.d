@@ -5540,6 +5540,176 @@ struct ClientMemoryCounters {
     ulong ordinaryMetaPublishers;
 }
 
+// ── Last-client away (step 6.4, Messenger) ───────────────────────────────────
+// The engine is the one writer per IRC connection of automatic AWAY state.
+// The gateway counts live web/bouncer clients into per-account leases
+// (`irc:away:clients:<userId>`); the 10 s snapshot pass samples each owner's
+// lease once and drives every connected network through decideAwayAction.
+// Manual AWAY always wins: while awaySource is manual the engine emits
+// zero automatic writes, even when the manual text is literally "Away".
+
+/// Who owns our current IRC away state. Tracked, never guessed from text.
+enum AwaySource : byte {
+    none,   // present (or no away set by anyone)
+    manual, // a person typed AWAY, or a pre-contract snapshot restored away
+    idle,   // engine set `AWAY :Away` while only idle clients remain
+    closed, // engine set the closed-state text after the last client left
+}
+
+/// Presence of live clients for one account, sampled from the lease set by
+/// `ircfiber.redis.away_leases` (or the contract-identical fallback in
+/// `ircfiber.engine.state` until that module lands): unknown (no `seen`
+/// sentinel — tracking never observed a departure, never means "everyone
+/// left"), active (any web-active or bouncer client), idle (only idle web
+/// tabs), empty (no live lease).
+enum AwayLeaseState : byte {
+    unknown,
+    active,
+    idle,
+    empty,
+}
+
+/// Two `empty` samples confirm a departure only when this far apart. Absorbs
+/// gateway/engine reloads and the grace window after the final client leaves.
+enum long AWAY_EMPTY_CONFIRM_MS = 10_000;
+
+/// Text the engine sets while only idle clients remain.
+enum string AWAY_IDLE_TEXT = "Away";
+
+/// Closed-state policy for one account: the account opt-out plus the
+/// resolved closed text (saved bncAwayMessage, falling back to "Away").
+struct AwayPolicy {
+    bool markAwayWhenClosed = true;
+    string closedText = AWAY_IDLE_TEXT;
+}
+
+/// What one lease sample means for one connection. `write` emits `line` on
+/// the wire now and adopts `source`; `adoptOnly` changes ownership without a
+/// wire line (idle → closed with identical text); `stampStreak` records the
+/// first empty sample; `clearStreak` drops a pending absence. publish and META
+/// updates are the caller's job: only `write` and server numerics change
+/// effective state.
+struct AwayAction {
+    bool write;
+    string line;
+    AwaySource source;
+    bool adoptOnly;
+    bool stampStreak;
+    bool clearStreak;
+}
+
+/// Pure policy: what should this connection's away state do given one lease
+/// sample. `emptyFirstSeenMs` is the client's pending-absence timestamp (0 =
+/// none); `nowMs` is injected so tests drive the two-sample rule with a
+/// controlled clock. Never touches the wire, the clock or preferences.
+AwayAction decideAwayAction(AwayLeaseState lease, AwaySource source, bool isAway,
+        string awayMessage, long emptyFirstSeenMs, long nowMs, AwayPolicy policy) {
+    AwayAction noop;
+    final switch (lease) {
+        case AwayLeaseState.unknown:
+            // Tracking never observed a departure: change nothing, drop any
+            // pending absence, retry next pass.
+            noop.clearStreak = true;
+            return noop;
+        case AwayLeaseState.active:
+            // Someone is back (or was here all along): automatic state goes
+            // with a bare AWAY; manual state is never touched.
+            noop.clearStreak = true;
+            if (source != AwaySource.idle && source != AwaySource.closed)
+                return noop;
+            if (!isAway) {
+                noop.adoptOnly = true;
+                noop.source = AwaySource.none;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY";
+            noop.source = AwaySource.none;
+            return noop;
+        case AwayLeaseState.idle:
+            // Only idle tabs remain: `AWAY :Away`, unless a person owns it.
+            noop.clearStreak = true;
+            if (source == AwaySource.manual)
+                return noop;
+            if (isAway && awayMessage == AWAY_IDLE_TEXT) {
+                if (source == AwaySource.idle)
+                    return noop;
+                // Closed text that reads exactly "Away": ownership changes,
+                // the wire line would be identical, so adopt silently.
+                noop.adoptOnly = true;
+                noop.source = AwaySource.idle;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY :" ~ AWAY_IDLE_TEXT;
+            noop.source = AwaySource.idle;
+            return noop;
+        case AwayLeaseState.empty:
+            // No live lease. A single sample proves nothing (reloads,
+            // races): stamp the first, act only on a second at least
+            // AWAY_EMPTY_CONFIRM_MS later.
+            if (emptyFirstSeenMs == 0) {
+                noop.stampStreak = true;
+                return noop;
+            }
+            if (nowMs - emptyFirstSeenMs < AWAY_EMPTY_CONFIRM_MS)
+                return noop;
+            if (source == AwaySource.manual)
+                return noop;
+            if (!policy.markAwayWhenClosed) {
+                // Opt-out: the closed state never applies; an automatic
+                // state still clears like an active lease would.
+                noop.clearStreak = true;
+                if (source != AwaySource.idle && source != AwaySource.closed)
+                    return noop;
+                if (!isAway) {
+                    noop.adoptOnly = true;
+                    noop.source = AwaySource.none;
+                    return noop;
+                }
+                noop.write = true;
+                noop.line = "AWAY";
+                noop.source = AwaySource.none;
+                return noop;
+            }
+            const closed = policy.closedText.length ? policy.closedText : AWAY_IDLE_TEXT;
+            if (isAway && awayMessage == closed) {
+                if (source == AwaySource.closed)
+                    return noop;
+                // Identical text, new ownership: no wire line.
+                noop.adoptOnly = true;
+                noop.source = AwaySource.closed;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY :" ~ closed;
+            noop.source = AwaySource.closed;
+            return noop;
+    }
+}
+
+/// Restores away ownership from a held-session snapshot. Old snapshots
+/// predate the field ("" here): those count as manual when away, matching
+/// the rule that only the engine ever tags idle/closed.
+AwaySource restoreAwaySource(string stored, bool away) pure nothrow {
+    switch (stored) {
+        case "none": return AwaySource.none;
+        case "manual": return AwaySource.manual;
+        case "idle": return AwaySource.idle;
+        case "closed": return AwaySource.closed;
+        default: return away ? AwaySource.manual : AwaySource.none;
+    }
+}
+
+private string awaySourceName(AwaySource s) pure nothrow {
+    final switch (s) {
+        case AwaySource.none: return "none";
+        case AwaySource.manual: return "manual";
+        case AwaySource.idle: return "idle";
+        case AwaySource.closed: return "closed";
+    }
+}
+
 /// Persistent IRC client with auto-reconnect and IRCv3 support.
 final class PersistentIRCClient {
     private {
@@ -5707,6 +5877,21 @@ final class PersistentIRCClient {
         string              forcedFromNick;
         bool                isAway = false;
         string              awayMessage;
+        /// Who owns the current away state (step 6.4, Messenger last-client
+        /// away). Ordinary raw AWAY writes (including manual bouncer input)
+        /// set manual/none; engine automatic writes tag idle/closed at the
+        /// actual write; 305 resets to none. Manual wins even when its text
+        /// is literally "Away": ownership is tracked, never guessed from text.
+        AwaySource          awaySource = AwaySource.none;
+        /// First unix-ms an `empty` lease sample was seen for this network's
+        /// owner; 0 = no pending absence. A second consecutive sample at
+        /// least AWAY_EMPTY_CONFIRM_MS later confirms the departure (this
+        /// absorbs gateway/engine reloads). Reset on any non-empty sample,
+        /// failed read, unknown tracking or unavailable ownership.
+        long                awayEmptyFirstSeenMs;
+        /// A completed empty transition needs no more preferences reads until
+        /// the account becomes active, idle or untracked again.
+        bool                awayEmptySettled;
         string[string]      channelState;
         string[string]      channelTopics;
         string[][string]    channelUsers;
@@ -6470,6 +6655,7 @@ final class PersistentIRCClient {
         s.sessionNick = sessionNick;
         s.isAway = isAway;
         s.awayMessage = awayMessage;
+        s.awaySource = awaySourceName(awaySource);
         s.ackedCaps = getAckedCaps();
         s.capValues = getCapValues();
         s.queryBuffers = queryBuffers.dup;
@@ -6717,6 +6903,11 @@ final class PersistentIRCClient {
         if (s.sessionNick.length) sessionNick = s.sessionNick;
         isAway = s.isAway;
         awayMessage = s.awayMessage;
+        // Old snapshots predate the field (""): those count as manual when
+        // away, since only this engine ever tags idle/closed.
+        awaySource = restoreAwaySource(s.awaySource, s.isAway);
+        awayEmptyFirstSeenMs = 0;
+        awayEmptySettled = false;
         foreach (cap; s.ackedCaps) ackedCaps[cap] = true;
         queryBuffers = s.queryBuffers.dup;
         queryAccounts = s.queryAccounts.dup;
@@ -9088,7 +9279,13 @@ final class PersistentIRCClient {
 
     /// Owner UUID exposed for the manager / session snapshot, not allocation.
     @property UUID getOwnerId() const { return ownerId; }
-    void setOwnerId(UUID uid) { ownerId = uid; }
+    void setOwnerId(UUID uid) {
+        if (uid != ownerId) {
+            awayEmptyFirstSeenMs = 0;
+            awayEmptySettled = false;
+        }
+        ownerId = uid;
+    }
 
     /// Reserved address for this saved connection on this engine's pool.
     /// Missing/malformed IID or prefix means no native candidate, never a
@@ -11204,9 +11401,11 @@ final class PersistentIRCClient {
             sendRaw("OPER " ~ config.operUsername ~ " " ~ config.operPassword);
         }
         // Our away state outlives the socket; the server forgot it. With
-        // draft/pre-away it already went out before CAP END.
+        // draft/pre-away it already went out before CAP END. The resend
+        // re-asserts the current state, so it preserves ownership rather
+        // than deriving manual from its own text.
         if (isAway && awayMessage.length && !hasCap("draft/pre-away"))
-            sendRaw("AWAY :" ~ awayMessage);
+            enqueuePaced("AWAY :" ~ awayMessage, BncCommandOwner.init, "", "", awaySourceName(awaySource));
         // draft/metadata-2: subscribe before the JOINs below so the
         // server's join-sync batches already carry members' keys, then
         // publish our own (avatar default/override plus profile keys).
@@ -12621,17 +12820,31 @@ private void processEvents() {
                             break;
 
             case "305": // RPL_UNAWAY — no longer away
-                isAway = false;
-                awayMessage = "";
-                markMetaDirty();
+                // The server removed our away: ownership returns to none
+                // with the state (a manual AWAY removed elsewhere is not
+                // ours to reclaim). Publish only on an effective change.
+                if (isAway) {
+                    isAway = false;
+                    awayMessage = "";
+                    awaySource = AwaySource.none;
+                    markMetaDirty();
+                    publishSelfAway();
+                } else if (awaySource != AwaySource.none) {
+                    awaySource = AwaySource.none;
+                    markMetaDirty();
+                }
                 break;
 
             case "306": // RPL_NOWAWAY — marked as away
-                // Keep our own text: the server's "You have been marked as
-                // being away" is not the message, and the reconnect re-send
-                // (pre-away / post-registration) needs the real one.
-                isAway = true;
-                markMetaDirty();
+                // Keep our own text and ownership: the server's "You have
+                // been marked as being away" is not the message, and the
+                // reconnect re-send (pre-away / post-registration) needs
+                // the real one with its source intact.
+                if (!isAway) {
+                    isAway = true;
+                    markMetaDirty();
+                    publishSelfAway();
+                }
                 break;
 
             case "335": { // RPL_WHOISBOT — `335 <me> <nick> :is a bot`
@@ -15108,7 +15321,7 @@ private void processEvents() {
     private void maybeEndCap(string acks) {
         if (capEndSent || !saslDone || capReqOutstanding > 0) return;
         if (hasCap("draft/pre-away") && isAway && awayMessage.length)
-            sendRaw("AWAY :" ~ awayMessage);
+            writeRaw("AWAY :" ~ awayMessage, awaySource);
         sendRaw("CAP END");
         capEndSent = true;
         logJsonMap("info", "connection",
@@ -15446,7 +15659,7 @@ private void processEvents() {
 
     /// Queues noncritical traffic, retaining each owned request separately.
     private bool enqueuePaced(string line, BncCommandOwner owner = BncCommandOwner.init,
-            string epoch = "", string wireLabel = "") {
+            string epoch = "", string wireLabel = "", string awayResendSource = "") {
         if (pacedQueue.length >= MAX_PACED_QUEUE) {
             logJsonMap("warn", "connection",
                 "Paced outbound queue full — dropping line",
@@ -15466,6 +15679,7 @@ private void processEvents() {
             return false;
         }
         auto entry = BncPendingWrite(line, owner, epoch, wireLabel);
+        entry.awayResendSource = awayResendSource;
         entry.acceptedAtMs = unixMsNow();
         // A foreground line passes only the trailing run of background lines,
         // never another foreground line; no lane state is stored, so this
@@ -15672,6 +15886,12 @@ private void processEvents() {
             if (noncriticalWriting || metaDetachPending || detachedForHotSwap) return;
             const now = unixMsNow();
             const entry = pacedQueue[0];
+            if (entry.awayResendSource.length && (entry.awayResendSource != awaySourceName(awaySource)
+                    || !isAway || entry.line != "AWAY :" ~ awayMessage)) {
+                // A newer manual change supersedes a queued registration resend.
+                pacedQueue = pacedQueue[1 .. $];
+                continue;
+            }
             const background = backgroundPacedLine(entry);
             string line = entry.line;
             if (!entry.owner.request.length) {
@@ -15785,7 +16005,7 @@ private void processEvents() {
                     sent = bncState().writeOwned(line, entry.owner, now, entry.epoch, entry.wireLabel).length != 0;
                 else {
                     const alive = transportAlive;
-                    writeRaw(line);
+                    writeRaw(line, restoreAwaySource(entry.awayResendSource, true));
                     sent = alive;
                 }
                 if (sent) {
@@ -16027,7 +16247,7 @@ private void processEvents() {
 
     /// Outgoing state changes start at admission to the actual transport,
     /// never when a command merely enters a queue.
-    private void noteRawWrite(string line) {
+    private void noteRawWrite(string line, AwaySource source = AwaySource.manual) {
         import std.algorithm : splitter;
         auto commandLine = line;
         bool privateLabel, labeled;
@@ -16049,8 +16269,9 @@ private void processEvents() {
         if (auto read = line in optionalReads) read.sentAtMs = unixMsNow();
         switch (command) {
             case "AWAY":
-                isAway = args.length != 0;
                 awayMessage = args.startsWith(":") ? args[1 .. $] : args;
+                isAway = awayMessage.length != 0;
+                awaySource = isAway ? source : AwaySource.none;
                 break;
             case "NICK":
                 if (args.length) {
@@ -16089,7 +16310,87 @@ private void processEvents() {
         }
     }
 
-    private void writeRaw(string line) {
+    // ── Last-client away writer (step 6.4) ───────────────────────────────────
+    // The engine is the one writer per IRC connection of automatic AWAY.
+    /// Never queue an automatic transition behind user work. Retry against
+    /// a fresh lease on the next snapshot pass instead.
+    private bool automaticAwayReadyNow(string line) {
+        return state == ConnectionState.connected && transportAlive && !isShutdownRequested
+            && !detachedForHotSwap && !metaDetachPending && !relayRecoveryPending
+            && !noncriticalWriting && noncriticalReadyNow(line);
+    }
+
+    /// Publishes changed effective away state to the owner's event stream
+    /// alongside state publication: `{type:'self_away', nid, isAway,
+    /// awayMessage}` (message "" when present). The gateway forwards it to
+    /// the web client verbatim. Ownership-only changes publish nothing.
+    private void publishSelfAway() {
+        if (redis is null || ownerId == UUID.init) return;
+        try {
+            auto j = Json.emptyObject;
+            j["type"] = Json("self_away");
+            j["nid"] = Json(config.id.toString());
+            j["isAway"] = Json(isAway);
+            j["awayMessage"] = Json(isAway ? awayMessage : "");
+            redis.publish(RedisKeys.events(ownerId.toString()), j.toString());
+        } catch (Exception e) {
+            logWarn("Failed to publish self_away for network %s: %s", config.name, e.msg);
+        }
+    }
+
+    /// Only confirmed departures read preferences. An unknown sample is not
+    /// an active client: neither a Redis outage nor a missing lease clears AWAY.
+    void applyAwayLeaseSample(string expectedOwner, AwayLeaseState lease,
+            long nowMs, scope AwayPolicy delegate() getPolicy) {
+        bool current() {
+            return state == ConnectionState.connected && ownerId != UUID.init
+                && ownerId.toString() == expectedOwner;
+        }
+        if (!current()) lease = AwayLeaseState.unknown;
+        AwayPolicy policy;
+        if (lease != AwayLeaseState.empty) awayEmptySettled = false;
+        else if (awayEmptySettled || awaySource == AwaySource.manual) return;
+        else if (awayEmptyFirstSeenMs && nowMs - awayEmptyFirstSeenMs >= AWAY_EMPTY_CONFIRM_MS) {
+            try policy = getPolicy();
+            catch (Exception) {
+                awayEmptyFirstSeenMs = 0;
+                return;
+            }
+            if (!current()) {
+                awayEmptyFirstSeenMs = 0;
+                return;
+            }
+        }
+        const action = decideAwayAction(lease, awaySource, isAway, awayMessage,
+            awayEmptyFirstSeenMs, nowMs, policy);
+        if (action.clearStreak) awayEmptyFirstSeenMs = 0;
+        if (action.stampStreak) awayEmptyFirstSeenMs = nowMs;
+        if (action.write) {
+            if (!automaticAwayReadyNow(action.line)) return;
+            noncriticalWriting = true;
+            scope (exit) noncriticalWriting = false;
+            const savedAway = isAway;
+            const savedMessage = awayMessage;
+            const savedSource = awaySource;
+            try writeRaw(action.line, action.source);
+            catch (Exception) {
+                isAway = savedAway;
+                awayMessage = savedMessage;
+                awaySource = savedSource;
+                return;
+            }
+            lastPacedWriteMs = unixMsNow();
+            chargeUserFlood(lastPacedWriteMs);
+        } else if (action.adoptOnly) {
+            awaySource = action.source;
+            markMetaDirty();
+        }
+        if (lease == AwayLeaseState.empty && !action.stampStreak &&
+                (action.clearStreak || nowMs - awayEmptyFirstSeenMs >= AWAY_EMPTY_CONFIRM_MS))
+            awayEmptySettled = true;
+    }
+
+    private void writeRaw(string line, AwaySource source = AwaySource.manual) {
         // A popped paced read can fail before noteRawWrite starts its response
         // deadline. Retire it at the transport boundary on every failed write.
         scope (failure) forgetOptionalRead(line);
@@ -16108,8 +16409,16 @@ private void processEvents() {
         // without de-opering us, and must restore both admission and charging.
         if (floodTrusted) cmdBucket.record(unixMsNow(), trustedRate, 1, pacer.isImmune());
         if (transportAlive) {
-            noteRawWrite(line);
-            try transportWrite(line);
+            const wasAway = isAway;
+            const oldMessage = awayMessage;
+            noteRawWrite(line, source);
+            try {
+                transportWrite(line);
+                if (isAway != wasAway || awayMessage != oldMessage) {
+                    markMetaDirty();
+                    publishSelfAway();
+                }
+            }
             catch (Exception e) {
                 logJsonMap("error", "connection",
                     "Transport write failed",
@@ -21331,6 +21640,419 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         results ~= Ircv3Check("NAMES mapping change rebuilds the pending index before merging equivalent nicks",
             client.snapshotSession().channelUsers["#linear"] == ["me!m@hm", "+a[b"]);
     }
+    return results;
+}
+
+/// Last-client away policy transitions with an injected clock, no socket:
+/// the two-sample rule, manual immunity (even when the manual text is
+/// literally "Away"), opt-out, ownership-only adoption, and the exact wire
+/// lines each transition emits. The lease sample itself is covered by
+/// selfAwayWireChecks (loopback TCP) and the registration harness's live
+/// Redis script test.
+Ircv3Check[] selfAwayPolicyChecks() {
+    Ircv3Check[] results;
+    void check(string name, bool passed) { results ~= Ircv3Check(name, passed); }
+    const open = AwayPolicy(true, "Lunch");
+    const optout = AwayPolicy(false, "Lunch");
+    const emptyText = AwayPolicy(true, "");
+    const t0 = 1_700_000_000_000L;
+
+    // unknown: never means "everyone left" — change nothing, clear pending.
+    {
+        const a = decideAwayAction(AwayLeaseState.unknown,
+            AwaySource.closed, true, "Lunch", t0 - 5_000, t0, open);
+        check("unknown lease changes nothing and clears the pending absence",
+            !a.write && !a.adoptOnly && !a.stampStreak && a.clearStreak);
+    }
+    // active: automatic state clears with a bare AWAY; manual is untouched.
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.manual, true, "brb", 0, t0, open);
+        check("active lease never disturbs a manual away",
+            !a.write && !a.adoptOnly && a.clearStreak);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("active lease clears idle away with a bare AWAY",
+            a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.closed, true, "Lunch", 0, t0, open);
+        check("active lease clears closed away with a bare AWAY",
+            a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.closed, false, "", 0, t0, open);
+        check("active lease with no effective away adopts presence silently",
+            !a.write && a.adoptOnly && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.none, false, "", 0, t0, open);
+        check("active lease on a present user is a steady-state no-op",
+            !a.write && !a.adoptOnly && a.clearStreak);
+    }
+    // idle: `AWAY :Away`, unless a person owns it.
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.none, false, "", 0, t0, open);
+        check("idle lease sets AWAY :Away on a present user",
+            a.write && a.line == "AWAY :Away" && a.source == AwaySource.idle);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.manual, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("manual away with literally the idle text still blocks automation",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.manual, true, "brb", 0, t0, open);
+        check("idle lease never disturbs a manual away",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("steady idle away emits nothing",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.closed, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("closed text reading exactly Away adopts idle ownership without a wire line",
+            !a.write && a.adoptOnly && a.source == AwaySource.idle);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.closed, true, "Lunch", 0, t0, open);
+        check("idle lease overwrites a differing closed text with AWAY :Away",
+            a.write && a.line == "AWAY :Away" && a.source == AwaySource.idle);
+    }
+    // empty: one sample proves nothing; the second (>=10 s later) decides.
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", 0, t0, open);
+        check("first empty sample only stamps the pending absence",
+            !a.write && !a.adoptOnly && a.stampStreak && !a.clearStreak);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 5_000, t0, open);
+        check("a second empty sample inside the grace window still waits",
+            !a.write && !a.adoptOnly && !a.stampStreak && !a.clearStreak);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.manual, true, "brb", t0 - 60_000, t0, open);
+        check("confirmed empty never disturbs a manual away",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, t0 - 60_000, t0, optout);
+        check("confirmed empty with opt-out clears automatic state like active",
+            a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 60_000, t0, optout);
+        check("confirmed empty with opt-out and no automatic state is a no-op",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.closed, true, "Lunch", t0 - 60_000, t0, open);
+        check("steady closed away emits nothing",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, t0 - 60_000, t0, open);
+        check("confirmed empty sets the closed text over idle away",
+            a.write && a.line == "AWAY :Lunch" && a.source == AwaySource.closed);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.idle, true, "Lunch", t0 - 60_000, t0, open);
+        check("confirmed empty with identical text adopts closed ownership without a wire line",
+            !a.write && a.adoptOnly && a.source == AwaySource.closed);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 60_000, t0, open);
+        check("confirmed empty sets the closed text on a present user",
+            a.write && a.line == "AWAY :Lunch" && a.source == AwaySource.closed);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 60_000, t0, emptyText);
+        check("an empty closed text falls back to Away, never a bare AWAY set",
+            a.write && a.line == "AWAY :Away" && a.source == AwaySource.closed);
+    }
+    // Ownership restore vocabulary.
+    check("restore keeps idle", restoreAwaySource("idle", true) == AwaySource.idle);
+    check("restore keeps closed", restoreAwaySource("closed", true) == AwaySource.closed);
+    check("restore keeps manual", restoreAwaySource("manual", true) == AwaySource.manual);
+    check("restore keeps none", restoreAwaySource("none", false) == AwaySource.none);
+    check("a pre-contract snapshot away counts as manual",
+        restoreAwaySource("", true) == AwaySource.manual);
+    check("a pre-contract present snapshot counts as none",
+        restoreAwaySource("", false) == AwaySource.none);
+    check("garbage restores as manual when away, never trusted as automatic",
+        restoreAwaySource("idle ", true) == AwaySource.manual
+        && restoreAwaySource("CLOSED", false) == AwaySource.none);
+    return results;
+}
+
+/// Builds the exact `self_away` event payload published to the owner's
+/// stream on every effective away change. Pure so the contract shape is
+/// pinned without a Redis round trip; the gateway forwards it verbatim.
+string buildSelfAwayPayload(string networkId, bool isAway, string awayMessage) {
+    auto j = Json.emptyObject;
+    j["type"] = Json("self_away");
+    j["nid"] = Json(networkId);
+    j["isAway"] = Json(isAway);
+    j["awayMessage"] = Json(isAway ? awayMessage : "");
+    return j.toString();
+}
+
+/// Last-client away over a real loopback ircd: exact outgoing AWAY lines,
+/// manual immunity on the wire, busy-writer deferral, owner scoping, 305/306
+/// ownership, resend preservation and snapshot round trips. A failing policy
+/// load (Redis down) changes nothing and resets the pending absence.
+Ircv3Check[] selfAwayWireChecks(out string[] wire) {
+    import vibe.core.net : listenTCP;
+    import vibe.stream.operations : readLine;
+    import vibe.data.json : parseJsonString;
+    import ircfiber.engine.session_snapshot : fromJSON;
+
+    Ircv3Check[] results;
+    void check(string name, bool passed) { results ~= Ircv3Check(name, passed); }
+    auto ch = EngineEventChannel.create();
+    scope (exit) ch.close();
+    const owner = parseUUID("11111111-2222-3333-4444-555555555555");
+    const ownerStr = owner.toString();
+    AwayPolicy openPolicy() { return AwayPolicy(true, "Lunch"); }
+    AwayPolicy throwingPolicy() { throw new Exception("policy store unavailable"); }
+
+    class Capture {
+        TCPConnection socket;
+        string[] lines;
+    }
+    Capture[PersistentIRCClient] peers;
+    Capture accepting;
+    auto listener = listenTCP(0, (TCPConnection peer) {
+        auto capture = accepting;
+        try {
+            while (!peer.empty) capture.lines ~= (cast(const(char)[]) peer.readLine()).idup;
+        } catch (Exception) {}
+        try peer.close(); catch (Exception) {}
+    }, "127.0.0.1");
+    void closeAwayPeers() {
+        foreach (capture; peers.byValue) {
+            try capture.socket.close(); catch (Exception) {}
+        }
+        try listener.stopListening(); catch (Exception) {}
+    }
+    scope (exit) closeAwayPeers();
+    PersistentIRCClient dial() {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        auto client = new PersistentIRCClient(cfg, ch);
+        client.ownerId = owner;
+        accepting = new Capture;
+        accepting.socket = connectTCP("127.0.0.1", listener.bindAddress.port);
+        client.connection = accepting.socket;
+        client.state = ConnectionState.connected;
+        peers[client] = accepting;
+        sleep(10.msecs);
+        return client;
+    }
+    string[] writes(PersistentIRCClient client) {
+        client.processOutboundQueue();
+        sleep(10.msecs);
+        return peers[client].lines;
+    }
+    size_t count(PersistentIRCClient client) { return writes(client).length; }
+
+    // Manual tracking through noteRawWrite, including the literal-"Away" win.
+    {
+        auto c = dial();
+        c.noteRawWrite("AWAY :brb");
+        check("manual AWAY text is stored with manual ownership",
+            c.isAway && c.awayMessage == "brb" && c.awaySource == AwaySource.manual);
+        c.noteRawWrite("AWAY");
+        check("bare AWAY clears with none ownership",
+            !c.isAway && c.awayMessage == "" && c.awaySource == AwaySource.none);
+        c.noteRawWrite("AWAY :Away");
+        check("manual AWAY with literally Away still counts as manual",
+            c.isAway && c.awayMessage == "Away" && c.awaySource == AwaySource.manual);
+    }
+    // Engine tagging at the actual write (the path registration resends use).
+    {
+        auto c = dial();
+        const before = count(c);
+        c.writeRaw("AWAY :Away", AwaySource.closed);
+        check("an engine AWAY write tags its source instead of deriving manual",
+            count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY :Away"
+            && c.awaySource == AwaySource.closed && c.isAway && c.awayMessage == "Away");
+        c.noncriticalWriting = true;
+        c.enqueuePaced("AWAY :Away", BncCommandOwner.init, "", "", "closed");
+        auto queuedSnapshot = c.snapshotSession(true);
+        auto restored = fromJSON(parseJsonString(toJSON(queuedSnapshot).toString()));
+        c.pacedQueue = restored.bncPendingWrites;
+        c.noncriticalWriting = false;
+        check("a queued resend retains its ownership through handoff and drain",
+            count(c) == before + 2 && peers[c].lines[$ - 1] == "AWAY :Away"
+            && c.awaySource == AwaySource.closed);
+        c.noncriticalWriting = true;
+        c.enqueuePaced("AWAY :Away", BncCommandOwner.init, "", "", "closed");
+        c.noteRawWrite("AWAY :Away");
+        c.noncriticalWriting = false;
+        check("a manual AWAY with identical text supersedes a queued resend",
+            count(c) == before + 2 && c.awaySource == AwaySource.manual && c.awayMessage == "Away");
+    }
+    // Idle lease end to end: exact lines, steady silence, manual immunity.
+    {
+        auto c = dial();
+        AwayPolicy boom() { throw new Exception("policy must stay unloaded off the empty path"); }
+        const before = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.idle, unixMsNow(), &boom);
+        check("idle lease writes exactly one AWAY :Away and tags idle",
+            count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY :Away"
+            && c.awaySource == AwaySource.idle && c.isAway);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.idle, unixMsNow(), &boom);
+        check("steady idle away emits nothing more",
+            count(c) == before + 1);
+        c.noteRawWrite("AWAY :Away");
+        const manualAt = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.idle, unixMsNow(), &boom);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, unixMsNow(), &boom);
+        check("zero automatic writes while manual away is set, even for idle text",
+            count(c) == manualAt && c.awaySource == AwaySource.manual);
+    }
+    // Empty lease: stamp, grace, confirm; busy defers; owner scopes; failure resets.
+    {
+        auto c = dial();
+        const now = unixMsNow();
+        const before = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &openPolicy);
+        check("first empty sample stamps without writing",
+            count(c) == before && c.awayEmptyFirstSeenMs == now);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now + 5_000, &openPolicy);
+        check("grace-window sample still waits",
+            count(c) == before && c.awayEmptyFirstSeenMs == now);
+        // A reload between samples (unknown tracking) drops the absence.
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.unknown, now + 6_000, &openPolicy);
+        check("unknown tracking between samples resets the pending absence",
+            count(c) == before && c.awayEmptyFirstSeenMs == 0);
+        // A failed policy load changes nothing and resets the absence.
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &throwingPolicy);
+        check("policy failure changes nothing and resets the pending absence",
+            count(c) == before && c.awayEmptyFirstSeenMs == 0 && !c.isAway);
+        // A foreign owner changes nothing and resets the absence.
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        c.applyAwayLeaseSample("00000000-0000-0000-0000-000000000000",
+            AwayLeaseState.empty, now, &openPolicy);
+        check("an owner change changes nothing and resets the pending absence",
+            count(c) == before && c.awayEmptyFirstSeenMs == 0 && !c.isAway);
+        // Busy writer defers without losing the confirmed absence.
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        c.noncriticalWriting = true;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &openPolicy);
+        const busyKept = c.awayEmptyFirstSeenMs == now - 60_000;
+        c.noncriticalWriting = false;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &openPolicy);
+        check("a busy writer defers the confirmed write but keeps the absence",
+            busyKept && count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY :Lunch"
+            && c.awaySource == AwaySource.closed);
+        // Identical text adopts ownership without another wire line.
+        const closedAt = count(c);
+        int reads;
+        AwayPolicy countReads() { ++reads; return openPolicy(); }
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now + 10_000, &countReads);
+        check("settled absence does not reload preferences", reads == 0);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.unknown, now + 10_000, &countReads);
+        check("unknown tracking never clears automatic away",
+            count(c) == closedAt && c.isAway && c.awaySource == AwaySource.closed);
+        c.awayEmptyFirstSeenMs = now;
+        c.awaySource = AwaySource.idle;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now + 11_000, &openPolicy);
+        check("idle to closed with identical text changes ownership silently",
+            count(c) == closedAt && c.awaySource == AwaySource.closed && c.isAway);
+        // Active clears only the automatic state.
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.active, now + 11_000, &openPolicy);
+        check("active clears closed away with exactly one bare AWAY",
+            count(c) == closedAt + 1 && peers[c].lines[$ - 1] == "AWAY"
+            && c.awaySource == AwaySource.none && !c.isAway);
+    }
+    // Opt-out: confirmed empty behaves like active.
+    {
+        auto c = dial();
+        AwayPolicy optout() { return AwayPolicy(false, "Lunch"); }
+        c.noteRawWrite("AWAY :Away");
+        c.awaySource = AwaySource.idle;
+        const now = unixMsNow();
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        const before = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &optout);
+        check("opt-out confirmed empty clears automatic away without setting closed",
+            count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY"
+            && c.awaySource == AwaySource.none);
+    }
+    // 305 clears, 306 keeps the sent text and source.
+    {
+        auto c = dial();
+        c.noteRawWrite("AWAY :brb");
+        c.processLine(":s 305 me :You are no longer marked as being away");
+        check("305 clears state and ownership",
+            !c.isAway && c.awayMessage == "" && c.awaySource == AwaySource.none);
+        c.processLine(":s 306 me :You have been marked as being away");
+        check("306 marks away without inventing a text or source",
+            c.isAway && c.awayMessage == "" && c.awaySource == AwaySource.none);
+        c.noteRawWrite("AWAY :brb");
+        c.processLine(":s 306 me :You have been marked as being away");
+        check("306 keeps the sent text and source",
+            c.isAway && c.awayMessage == "brb" && c.awaySource == AwaySource.manual);
+    }
+    // Snapshot capture, legacy restore and JSON round trip.
+    {
+        auto c = dial();
+        c.noteRawWrite("AWAY :brb");
+        auto snap = c.snapshotSession(true);
+        check("snapshotSession captures manual ownership",
+            snap.isAway && snap.awayMessage == "brb" && snap.awaySource == "manual");
+        const back = fromJSON(parseJsonString(toJSON(snap).toString()));
+        check("snapshot JSON round-trips the ownership",
+            back.isAway && back.awayMessage == "brb" && back.awaySource == "manual");
+        // A pre-contract snapshot has no awaySource key at all.
+        auto legacyAway = Json.emptyObject;
+        legacyAway["schemaTag"] = Json(SESSION_SNAPSHOT_SCHEMA);
+        legacyAway["isAway"] = Json(true);
+        legacyAway["awayMessage"] = Json("brb");
+        check("a pre-contract snapshot restores away as manual",
+            fromJSON(legacyAway).awaySource == "manual");
+        auto legacyPresent = Json.emptyObject;
+        legacyPresent["schemaTag"] = Json(SESSION_SNAPSHOT_SCHEMA);
+        legacyPresent["isAway"] = Json(false);
+        check("a pre-contract present snapshot restores as none",
+            fromJSON(legacyPresent).awaySource == "none");
+    }
+    // self_away payload shape (the gateway forwards it verbatim).
+    {
+        const on = parseJsonString(buildSelfAwayPayload("nid-1", true, "Lunch"));
+        const off = parseJsonString(buildSelfAwayPayload("nid-1", false, "Lunch"));
+        check("self_away payload carries the contract keys",
+            on["type"].get!string == "self_away" && on["nid"].get!string == "nid-1"
+            && on["isAway"].get!bool == true && on["awayMessage"].get!string == "Lunch"
+            && off["isAway"].get!bool == false && off["awayMessage"].get!string == "");
+    }
+    foreach (capture; peers.byValue) wire ~= capture.lines;
     return results;
 }
 

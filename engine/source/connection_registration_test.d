@@ -14,7 +14,7 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
     ircv3ProtocolChecks, silentTransportRouteChecks, slowdownWireChecks, membershipRecoveryWireChecks,
-    holderCertificateRegistrationChecks;
+    holderCertificateRegistrationChecks, selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
 import ircfiber.engine.session_snapshot : historySnapshotRegressionChecks;
 import ircfiber.engine.processor : historyCheckpointRegressionChecks, channelIntentRegressionChecks;
 import ircfiber.irc.bnc_ownership : runBncOwnershipProtocolChecks;
@@ -89,6 +89,73 @@ private void checkRegistrationUnderSaturation() {
     ok("registration never consumes or expires unresolved writer evidence", preserved);
 }
 
+
+/// Live test of the away-lease sample script behind
+/// `ircfiber.engine.state.sampleAwayLease`: lease fixtures in disposable
+/// loopback Redis, verdicts out. Like the saturation check above, an absent
+/// fixture URL skips (the helper prints why); an explicitly supplied but
+/// unavailable fixture fails.
+void checkAwayLeaseScript() {
+    import ircfiber.testing.isolated_db : isolatedTestRedis;
+    import ircfiber.engine.bootstrap : EngineContext;
+    import ircfiber.engine.state : sampleAwayLease;
+    import ircfiber.redis.protocol : RedisKeys;
+    import std.datetime : Clock;
+    stderr.writeln("\n[connection.away-lease] sample script verdicts");
+    auto redis = isolatedTestRedis("away lease sample script");
+    if (redis is null) return;
+    auto db = redis.getDb();
+    EngineContext ctx;
+    ctx.redis = redis;
+    const owner = "11111111-2222-3333-4444-555555555555";
+    const key = RedisKeys.awayClients(owner);
+    // The gateway persists the whole browser profile before the final tab
+    // closes. Dropping even an unrelated recognized key makes loadStrict
+    // reject that account's closed-state policy.
+    {
+        import ircfiber.db.preferences : PreferencesRepository, UserPreferences;
+        import std.uuid : randomUUID;
+        import vibe.data.json : parseJsonString;
+        auto uid = randomUUID();
+        const prefKey = RedisKeys.userPreferences(uid.toString());
+        scope (exit) db.del(prefKey);
+        auto profile = UserPreferences.init.toJson();
+        profile["markAwayWhenClosed"] = false;
+        profile["clientPrefs"] = parseJsonString(`{"peopleSort":"recent","liquidGlass":true,"liquidGlassControls":false,"messengerMessageSound":true,"messengerPresenceSound":false}`);
+        db.set(prefKey, profile.toString());
+        auto saved = (new PreferencesRepository(redis)).loadStrict(uid);
+        ok("gateway device fields preserve strict closed-state opt-out", !saved.markAwayWhenClosed);
+    }
+    scope (exit) db.del(key);
+    db.del(key);
+    const nowMs = Clock.currTime.toUnixTime!long * 1000;
+    const live = nowMs + 120_000;
+    const dead = nowMs - 120_000;
+    ok("a missing lease key samples unknown, never empty", sampleAwayLease(ctx, owner) == AwayLeaseState.unknown);
+    db.zadd(key, 0, "seen");
+    ok("a lone sentinel samples empty", sampleAwayLease(ctx, owner) == AwayLeaseState.empty);
+    db.zadd(key, live, "w:conn-active");
+    ok("a live web client samples active", sampleAwayLease(ctx, owner) == AwayLeaseState.active);
+    db.zadd(key, dead, "w:conn-active");
+    db.zadd(key, live, "b:session-attached");
+    ok("a live bouncer client samples active", sampleAwayLease(ctx, owner) == AwayLeaseState.active);
+    db.zadd(key, dead, "b:session-attached");
+    db.zadd(key, live, "i:conn-idle");
+    ok("only idle tabs sample idle", sampleAwayLease(ctx, owner) == AwayLeaseState.idle);
+    db.zadd(key, live, "w:conn-stale");
+    db.zadd(key, dead, "w:conn-stale");
+    const staleVerdict = sampleAwayLease(ctx, owner);
+    auto staleScore = db.zscore(key, "w:conn-stale");
+    ok("expired leases prune inline and never outvote a live idle tab",
+        staleVerdict == AwayLeaseState.idle
+        && (staleScore.empty || staleScore.frontIsNull));
+    db.zadd(key, dead, "i:conn-idle");
+    ok("all leases expired samples empty", sampleAwayLease(ctx, owner) == AwayLeaseState.empty);
+    db.del(key);
+    db.zadd(key, live, "w:conn-untracked");
+    ok("live leases without the sentinel sample unknown",
+        sampleAwayLease(ctx, owner) == AwayLeaseState.unknown);
+}
 
 void main() {
     stderr.writeln("\n[connection.registration] admin surface contract");
@@ -323,6 +390,12 @@ void main() {
     foreach (check; silentTransportRouteChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.tls] holder capability and registration gate");
     foreach (check; holderCertificateRegistrationChecks()) ok(check.name, check.passed);
+    stderr.writeln("\n[connection.self-away] last-client away policy and wire behavior");
+    foreach (check; selfAwayPolicyChecks()) ok(check.name, check.passed);
+    string[] selfAwayWire;
+    foreach (check; selfAwayWireChecks(selfAwayWire)) ok(check.name, check.passed);
+    import std.array : replace;
+    foreach (line; selfAwayWire) stderr.writeln("    wire> ", line.replace("\x01", "^A"));
     stderr.writeln("\n[connection.slowdown] shared admission, channel suppression and confirmed JOINs");
     string[] slowdownWire;
     foreach (check; slowdownWireChecks(slowdownWire)) ok(check.name, check.passed);
@@ -331,6 +404,7 @@ void main() {
     string[] capacityWire;
     foreach (check; membershipRecoveryWireChecks(capacityWire)) ok(check.name, check.passed);
     foreach (line; capacityWire) stderr.writeln("    capacity wire> ", line);
+    checkAwayLeaseScript();
     checkRegistrationUnderSaturation();
     historySnapshotRegressionChecks();
     historyCheckpointRegressionChecks();
