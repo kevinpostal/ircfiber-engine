@@ -12833,6 +12833,7 @@ private void processEvents() {
                     awaySource = AwaySource.none;
                     markMetaDirty();
                 }
+                if (sessionNick.length) removeIdentityKey(away, sessionNick);
                 break;
 
             case "306": // RPL_NOWAWAY — marked as away
@@ -12842,6 +12843,8 @@ private void processEvents() {
                 // the real one with its source intact.
                 if (!isAway) {
                     isAway = true;
+                    if (sessionNick.length)
+                        recordOwnedIdentity(away, sessionNick, awayMessage);
                     markMetaDirty();
                     publishSelfAway();
                 }
@@ -16272,6 +16275,15 @@ private void processEvents() {
                 awayMessage = args.startsWith(":") ? args[1 .. $] : args;
                 isAway = awayMessage.length != 0;
                 awaySource = isAway ? source : AwaySource.none;
+                // The membership away cache is fed by away-notify/WHO only,
+                // and the server never echoes those for our own AWAY, so
+                // sync self here: otherwise the snapshot's `away` map (and
+                // every member list built from it) keeps the last WHO state
+                // — stuck italic "away" long after we came back.
+                if (sessionNick.length) {
+                    if (isAway) recordOwnedIdentity(away, sessionNick, awayMessage);
+                    else removeIdentityKey(away, sessionNick);
+                }
                 break;
             case "NICK":
                 if (args.length) {
@@ -22809,6 +22821,25 @@ unittest {
         t[0].noteRawWrite("AWAY :brb");
         t[0].processLine(":s 306 me :You have been marked as being away");
         assert(t[0].isAway && t[0].awayMessage == "brb");
+        drain(t);
+    }
+
+    // Own AWAY writes sync the membership cache the snapshot ships: the
+    // server never echoes away-notify for self, so without this the member
+    // list keeps the last WHO state after coming back (stuck self-away).
+    {
+        auto t = make();
+        t[0].noteRawWrite("AWAY :brb");
+        assert(t[0].getAway().get("me", "") == "brb", "own AWAY write enters the away cache");
+        t[0].noteRawWrite("AWAY");
+        assert(("me" in t[0].getAway()) is null, "own bare AWAY clears the away cache");
+        // A stale entry (e.g. restored from a WHO-era snapshot) dies on 305
+        // even when our own state already reads present.
+        t[0].noteRawWrite("AWAY :brb");
+        t[0].isAway = false;
+        t[0].awayMessage = "";
+        t[0].processLine(":s 305 me :You are no longer marked as being away");
+        assert(("me" in t[0].getAway()) is null, "305 clears a stale self away-cache entry");
         drain(t);
     }
 
