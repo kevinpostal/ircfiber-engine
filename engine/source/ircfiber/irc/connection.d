@@ -12,7 +12,7 @@ import std.base64 : Base64;
 import std.conv : to;
 import std.datetime : Clock, SysTime;
 import std.uni : toLower;
-import std.algorithm : canFind, countUntil, remove, sort;
+import std.algorithm : canFind, countUntil, remove, sort, SwapStrategy;
 import std.socket : getAddress, AddressFamily;
 import std.uuid : UUID, randomUUID, parseUUID;
 import std.typecons : Nullable;
@@ -1735,9 +1735,12 @@ enum DIRECT_EGRESS_LABEL = "direct";
 /// the gate refuses just the same, and the picker only retargets when no
 /// exit is healthy, so counting the slot would fail over through gated
 /// exits forever.
+///
+/// `mayRetarget` is false when the route is only avoided by one network: it
+/// stays healthy for the host, so the picker does not retarget a free slot.
 private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, bool unauthenticated = false,
                                          RoutingPreferences routing = RoutingPreferences.init,
-                                         string nativeSource = "") {
+                                         string nativeSource = "", bool mayRetarget = true) {
     auto order = configuredRoutingOrder(hostLower, routing);
     if (order.length == 0) return false;
     loadMullvadPool();
@@ -1766,7 +1769,7 @@ private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, boo
         }
         // A free controllable slot is an alternative in itself: it can be
         // retargeted to any city in the catalog that is not host-banned.
-        if (order.canFind(RouteKind.mullvad) && !skipGated && gExitRelays.length > 0) {
+        if (mayRetarget && order.canFind(RouteKind.mullvad) && !skipGated && gExitRelays.length > 0) {
             foreach (ref pr; mullvadPool)
                 if (pr.provider == RouteKind.mullvad && pr.controlSocket.length > 0 && pr.activeConns == 0
                     && now >= pr.heldUntilMs && pr.state != "retargeting" && admissible(pr.label))
@@ -2812,7 +2815,8 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
                                            string ipv6BindAddr, ConnectProgress progress,
                                            string avoidLabel, out EgressUsed used, out DialResult dr,
                                            scope bool delegate() mayDial = null,
-                                           scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null) {
+                                           scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null,
+                                           const(long[string]) refused = null) {
     TCPConnection dialOne(RouteCandidate candidate, out DialResult r) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped before dial");
         return happyEyeballsConnectWithProxy(holder, tag, host, port, tlsMode, candidate, routing, progress, r, ownedDial);
@@ -2820,7 +2824,7 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
     const nativeSource = ipv6BindAddr.length && requireRoutingOrder(host, routing).canFind(RouteKind.ipv6)
         && nativeIpv6Prefix(holder).length ? ipv6BindAddr : "";
     return connectThroughEgressPlan(&dialOne, tag.networkId, host, port, tlsMode, routing,
-        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial);
+        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused);
 }
 
 /// Concrete identity of one candidate route, as the route memory keys it.
@@ -2848,11 +2852,13 @@ private void noteRouteOutcome(string endpointKey, string hostLower, MullvadProxy
 
 /// The egress policy loop behind `happyEyeballsConnect`. `dial` performs one
 /// holder dial; it is the seam unit tests replace the holder transport with.
+/// `refused` is this network's own `refusedRoutes`.
 private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string networkId, string host, ushort port,
                                                string tlsMode, RoutingPreferences routing, bool unauthenticated,
                                                string ipv6BindAddr, ConnectProgress progress,
                                                string avoidLabel, out EgressUsed used, out DialResult dr,
-                                               scope bool delegate() mayDial = null) {
+                                               scope bool delegate() mayDial = null,
+                                               const(long[string]) refused = null) {
     import std.string : toLower;
     auto hostLower = host.toLower();
     auto order = requireRoutingOrder(hostLower, routing);
@@ -2996,6 +3002,10 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             appendTier(gated, false, false);
         }
     }
+    // Last, longest ago first, but still ahead of routes that demand SASL:
+    // a server refusing every exit is retried through each of them in turn.
+    if (refused.length)
+        toTry.sort!((a, b) => refused.get(a.hostBanKey, 0) < refused.get(b.hostBanKey, 0), SwapStrategy.stable);
     toTry ~= gatedLast;
     if (toTry.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", admissionSummary
@@ -3282,6 +3292,9 @@ version (EgressPlanRegressionHarness) {
             return TCPConnection.init;
         }
 
+        /// The connecting network's own refusals, as its client keeps them.
+        long[string] refused;
+
         /// One connect; returns the routes dialed, in order. The Mullvad
         /// rotation restarts at its first slot every call.
         string[] connect(string host, RoutingPreferences routing = RoutingPreferences.init, ushort port = 6697, string tls = "implicit",
@@ -3291,7 +3304,7 @@ version (EgressPlanRegressionHarness) {
             candidates = null;
             DialResult dr;
             try connectThroughEgressPlan(&fakeDial, "network-a", host, port, tls, routing, unauthenticated,
-                ipv6, null, avoid, used, dr, mayDial);
+                ipv6, null, avoid, used, dr, mayDial, refused);
             catch (Exception e) failed = e;
             return dialed;
         }
@@ -3441,23 +3454,44 @@ Ircv3Check[] serverHangupRouteChecks() {
     catch (Exception e) reason = e.msg;
     const claimDropped = c.holderConnId.length == 0;
     c.avoidFailedRegistrationRoute(reason, false);
+    // Another network first: its success makes "de" the remembered route,
+    // which must not outweigh this network's own refusal.
+    const others = h.connect(cfg.host, cfg.routing);
+    h.refused = c.refusedRoutes;
     const next = h.connect(cfg.host, cfg.routing);
+    h.refused = ["de-ber": 200, "ch-zrh": 100];
+    const allRefused = h.connect(cfg.host, cfg.routing);
+    gateEgressForHost(cfg.host, "ch-zrh");
+    h.refused = ["de-ber": 200];
+    const beforeSaslOnly = h.connect(cfg.host, cfg.routing, 6697, "implicit", true);
     bool told;
     IRCRawEvent event;
     while (events.tryConsumeOne(event, Duration.zero))
         if (event.text.canFind("did not let us in via Mullvad exit de")) told = true;
 
-    hostEgressBanUntil = null;
+    auto sameHost = cfg;
+    sameHost.nick = "me2";
+    c.updateConfig(sameHost);
+    const keptForHost = c.refusedRoutes.length == 1;
+    auto otherHost = cfg;
+    otherHost.host = "elsewhere.example.org";
+    c.updateConfig(otherHost);
+    const clearedForNewHost = c.refusedRoutes.length == 0;
     c.routeDialed = false;
     c.avoidFailedRegistrationRoute("Connection closed while dialing", false);
     return [
         Ircv3Check("a server that hangs up on our registration is named as the cause, not the relay",
             reason == "Server closed the connection without replying"),
         Ircv3Check("the exit it hung up on is avoided although the holder already dropped the claim",
-            claimDropped && next.length > 0 && !next.canFind("de")),
+            claimDropped && next == ["ch"]),
         Ircv3Check("and the user is told which exit was refused", told),
-        Ircv3Check("an attempt whose dial never went through blames no exit",
-            !isRouteBannedForHost(cfg.host, "de-ber"))
+        Ircv3Check("other networks on the host keep using that exit",
+            others == ["de"] && !isRouteBannedForHost(cfg.host, "de-ber")),
+        Ircv3Check("a server that refuses every exit is retried through the one refused longest ago",
+            allRefused == ["ch"]),
+        Ircv3Check("a refused exit still goes before one that demands SASL", beforeSaslOnly == ["de"]),
+        Ircv3Check("refusals last while the server address stays the same", keptForHost && clearedForNewHost),
+        Ircv3Check("an attempt whose dial never went through blames no exit", c.refusedRoutes.length == 0)
     ];
 }
 
@@ -6313,6 +6347,11 @@ final class PersistentIRCClient {
         /// This client's temporary preference after one established exit loss.
         string              avoidEgressLabel;
         long                avoidUntilMs;
+        /// When this network's server last hung up on a registration, by
+        /// egress key. Not in hostEgressBanUntil, which every network on the
+        /// host shares: a hang-up can be about this network's own settings
+        /// (plain text on a TLS port, a wrong password).
+        long[string]        refusedRoutes;
         /// Full proxy host that won (e.g. "tailscale-mullvad-de:1055").
         string              activeEgressHost;
         /// Resolved Tailnet IP of the active proxy (e.g. "100.117.47.8").
@@ -9331,6 +9370,7 @@ final class PersistentIRCClient {
         const oldServices = effectiveServices();
         const previouslyDisabled = config.disabledChannels;
         syncUserFlood(unixMsNow());
+        if (cfg.host != config.host) refusedRoutes = null;
         config = cfg;
         syncUserFlood(unixMsNow());
         markMetaDirty();
@@ -9383,22 +9423,27 @@ final class PersistentIRCClient {
         return ipv6ForConnection(prefix, config.ipv6Iid);
     }
 
-    private bool hasAllowedAlternative(string banKey, bool unauthenticated = false) {
+    private bool hasAllowedAlternative(string banKey, bool unauthenticated = false, bool mayRetarget = true) {
         const source = nativeIpv6Prefix(holder).length ? resolveIpv6Bind() : "";
-        return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source);
+        return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source,
+            mayRetarget);
     }
 
-    /// Avoid a selected but silently filtered transport only for the existing
-    /// inferred-ban window and only when another permitted route can serve it.
+    /// Avoid a route that dialed but did not register, for the inferred-ban
+    /// window and only when another permitted route can serve it. A route
+    /// that went silent is avoided for every network on the host; one the
+    /// server hung up on only for this network (see refusedRoutes).
     private void avoidFailedRegistrationRoute(string failure, bool hadServerError) {
         if (isShutdownRequested || detachedForHotSwap || hadServerError || !routeDialed) return;
         const lower = failure.toLower();
-        if (!(lower.canFind("registration timeout") || lower.canFind("closed")
+        const hungUp = lower.canFind("closed");
+        if (!(hungUp || lower.canFind("registration timeout")
                 || lower.canFind("connection reset") || lower.canFind("broken pipe")
                 || lower.canFind("transport dead") || lower.canFind("transport not alive"))) return;
         const key = activeEgressKey();
-        if (!hasAllowedAlternative(key, config.sasl == SASLMechanism.none)) return;
-        banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
+        if (!hasAllowedAlternative(key, config.sasl == SASLMechanism.none, !hungUp)) return;
+        if (hungUp) refusedRoutes[key] = unixMsNow();
+        else banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
         routingFallbackReason = key ~ " [pre-registration transport]: " ~ failure;
         throttledUntil = 0;
         emitLog("info", config.host ~ " did not let us in via " ~ egressVia()
@@ -10425,13 +10470,15 @@ final class PersistentIRCClient {
             auto tag = DialTag(config.id.toString(), ownerId.toString(), config.name, "");
             const now = unixMsNow();
             if (now >= avoidUntilMs) { avoidEgressLabel = ""; avoidUntilMs = 0; }
+            foreach (key; refusedRoutes.keys)
+                if (now - refusedRoutes[key] >= TLS_CLOSED_ROTATE_BAN_MS) refusedRoutes.remove(key);
             if (maintenanceActive()) {
                 connection = dialFrozenRoute(holder, tag, tlsMode, &onDialEvent, used, dr, &ownedDial);
             } else {
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
                     config.routing, config.sasl == SASLMechanism.none,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
-                    &mayDial, &ownedDial);
+                    &mayDial, &ownedDial, refusedRoutes);
             }
             holderConnId = dr.id;
             routeDialed = true;
