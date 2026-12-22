@@ -19,6 +19,9 @@ import holder.bounded;
 
 private enum STREAM_BUFFER_SIZE = 16_384;
 private enum UPSTREAM_WAIT = 30.seconds;
+/// How long a finished upstream stays open for the engine to take what the
+/// server said last.
+private enum LAST_WORDS_MS = 2_000;
 private enum size_t META_TOTAL_LIMIT = 128 * 1024 * 1024;
 final class HeldAdmissionException : Exception {
     this() { super(ERR_BUSY); }
@@ -143,10 +146,11 @@ final class Held {
     private bool tlsFinalized;
     private bool upstreamPhysicallyClosed;
     private long upstreamWriteStartedAtMs;
+    private string upstreamWriteError;
     private ulong attachmentWriterCompletions;
     private bool commandBoundary = true;
     private uint readers, writers, relayWriters, pumps, timers;
-    private LocalManualEvent upstreamChanged, relayChanged, writerCompleted;
+    private LocalManualEvent upstreamChanged, relayChanged, relayFlushed, writerCompleted;
     private void delegate() retireCallback;
     private bool retiredNotified;
 
@@ -185,6 +189,7 @@ final class Held {
         }
         upstreamChanged = createManualEvent();
         relayChanged = createManualEvent();
+        relayFlushed = createManualEvent();
         writerCompleted = createManualEvent();
         if (!commandSpace) commandSpace = createManualEvent();
         ++counts.liveEntries;
@@ -405,7 +410,20 @@ final class Held {
                     boundary = false;
                 }
             }
-        } catch (Throwable e) { markClosed("write_error: " ~ e.msg); }
+        } catch (Throwable e) {
+            // A server that hung up may have said why first, and that can
+            // still be unread: the reader ends the connection when it is.
+            upstreamWriteError = "write_error: " ~ e.msg;
+            const deadline = unixMsNow() + LAST_WORDS_MS;
+            while (true) {
+                const ec = upstreamChanged.emitCount;
+                const left = deadline - unixMsNow();
+                if (!isOpen || left <= 0) break;
+                try upstreamChanged.wait(left.msecs, ec);
+                catch (Throwable) break;
+            }
+            markClosed(upstreamWriteError);
+        }
     }
     private size_t readUpstream(ubyte[] buf) {
         if (tls !is null) {
@@ -485,8 +503,34 @@ final class Held {
             enum wrappedPeer = "TLS connection closed by peer (v";
             const peer = e.msg == "closed by peer" || e.msg == "TLS connection closed by peer" ||
                 (e.msg.length >= wrappedPeer.length && e.msg[0 .. wrappedPeer.length] == wrappedPeer);
-            markClosed(closing && closeReason.length ? closeReason :
-                (peer ? CLOSE_PEER_CLOSED : (tls !is null ? "tls_read_error: " : "read_error: ") ~ e.msg));
+            const why = closing && closeReason.length ? closeReason :
+                upstreamWriteError.length ? upstreamWriteError :
+                (peer ? CLOSE_PEER_CLOSED : (tls !is null ? "tls_read_error: " : "read_error: ") ~ e.msg);
+            deliverLastWords();
+            markClosed(why);
+        }
+    }
+    /// The engine is still owed its DIAL/ATTACH reply or server text. DIAL
+    /// attaches right after opening the socket, so a first attachment is
+    /// always on its way.
+    private bool owesEngine() const {
+        if (!attachGen) return true;
+        if (!attached) return false;
+        return relay.queuedBytes > 0 || (writerAttachment !is null &&
+            (writerAttachment.responseLine.length > 0 || writerAttachment.flight.length > 0));
+    }
+    /// A server says why it hangs up (465, ERROR :Closing Link) in the same
+    /// breath as hanging up. markClosed() drops whatever is still queued, so
+    /// let the attachment writer pass it on first. Bounded: an engine that
+    /// stopped reading must not keep a dead upstream open.
+    private void deliverLastWords() {
+        const deadline = unixMsNow() + LAST_WORDS_MS;
+        while (isOpen && !closing) {
+            const ec = relayFlushed.emitCount;
+            const left = deadline - unixMsNow();
+            if (!owesEngine() || left <= 0) return;
+            try relayFlushed.wait(left.msecs, ec);
+            catch (Throwable) return;
         }
     }
     private void detachTimer() {
@@ -553,6 +597,7 @@ final class Held {
             if (!owns(current)) return;
             writeAttachment(current, cast(const(ubyte)[]) current.responseLine);
             current.responseLine = null;
+            relayFlushed.emit();
             while (owns(current)) {
                 const ec = relayChanged.emitCount;
                 current.flight = relay.take();
@@ -565,6 +610,7 @@ final class Held {
                 relay.writeCompleted(current.flight.length, unixMsNow());
                 relay.release(current.flight);
                 current.uncertain = false;
+                relayFlushed.emit();
             }
         } catch (Throwable) {
             if (current.flight.length && !current.uncertain) {
@@ -659,6 +705,7 @@ final class Held {
         commands.discardIncompleteCommands();
         commandBoundary = true;
         relayChanged.emit();
+        relayFlushed.emit();
         commandSpace.emit();
         try current.stream.close(); catch (Throwable) {}
         try logJsonMap("info", "holder", "Engine detached",
