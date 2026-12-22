@@ -3383,6 +3383,84 @@ Ircv3Check[] silentTransportRouteChecks() {
     ];
 }
 
+/// The IRC server takes our registration and hangs up without a word. The
+/// holder then reports the socket closed, which drops the claim, and only
+/// after that does the connection loop ask which exit to avoid.
+version (FiberMlsWireHarness)
+Ircv3Check[] serverHangupRouteChecks() {
+    import vibe.core.net : listenTCP;
+    import vibe.stream.operations : readLine;
+    enum instance = "00000000-0000-4000-8000-000000000001";
+    auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
+    scope(exit) h.close();
+    auto control = listenTCP(0, (TCPConnection peer) {
+        try while (!peer.empty) {
+            const line = (cast(const(char)[]) peer.readLine(65536, "\n")).idup;
+            peer.write(line.startsWith("INFO ")
+                ? `OK {"id":"held","instance":"` ~ instance
+                    ~ `","state":"closed","closeReason":"peer_closed","connectedAtMs":100}` ~ "\n"
+                : `OK {"proto":1,"instance":"` ~ instance ~ `","pid":1,"open":0}` ~ "\n");
+            peer.flush();
+        }
+        catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) control.stopListening();
+    auto relay = listenTCP(0, (TCPConnection peer) {
+        try {
+            while (!(cast(const(char)[]) peer.readLine(65536, "\n")).startsWith("USER ")) {}
+            peer.close();
+        } catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) relay.stopListening();
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    NetworkConfig cfg;
+    cfg.id = parseUUID("550e8400-e29b-41d4-a716-446655440002");
+    cfg.name = "Hang-up fixture";
+    cfg.host = "hangup.example.org";
+    cfg.port = 6697;
+    cfg.tls = TLSMode.enabled;
+    cfg.nick = "me";
+    cfg.routing = testRouting([RouteKind.mullvad]);
+    auto c = new PersistentIRCClient(cfg, events);
+    c.holder = new HolderClient("fixture", "tcp://127.0.0.1:" ~ control.bindAddress.port.to!string);
+    c.holder.connectControl();
+    // As dialViaHolder() leaves things after a dial through the first exit.
+    c.connection = connectTCP("127.0.0.1", relay.bindAddress.port);
+    c.holderConnId = "held";
+    c.holderInstance = instance;
+    c.holderConnectedAtMs = 100;
+    c.routeDialed = true;
+    c.activeRoute = "mullvad";
+    c.activeEgressLabel = "de";
+    c.activeEgressLocationId = "de-ber";
+    c.state = ConnectionState.connecting;
+
+    string reason;
+    try c.performRegistration();
+    catch (Exception e) reason = e.msg;
+    const claimDropped = c.holderConnId.length == 0;
+    c.avoidFailedRegistrationRoute(reason, false);
+    const next = h.connect(cfg.host, cfg.routing);
+    bool told;
+    IRCRawEvent event;
+    while (events.tryConsumeOne(event, Duration.zero))
+        if (event.text.canFind("did not let us in via Mullvad exit de")) told = true;
+
+    hostEgressBanUntil = null;
+    c.routeDialed = false;
+    c.avoidFailedRegistrationRoute("Connection closed while dialing", false);
+    return [
+        Ircv3Check("a server that hangs up on our registration is named as the cause, not the relay",
+            reason == "Server closed the connection without replying"),
+        Ircv3Check("the exit it hung up on is avoided although the holder already dropped the claim",
+            claimDropped && next.length > 0 && !next.canFind("de")),
+        Ircv3Check("and the user is told which exit was refused", told),
+        Ircv3Check("an attempt whose dial never went through blames no exit",
+            !isRouteBannedForHost(cfg.host, "de-ber"))
+    ];
+}
+
 @("native routes: configured tier beats remembered VPN, fallback never carries the reservation")
 unittest {
     auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
@@ -3473,7 +3551,7 @@ unittest {
     auto channel = EngineEventChannel.create();
     scope(exit) channel.close();
     auto c = new PersistentIRCClient(cfg, channel);
-    c.holderConnId = "fixture";
+    c.routeDialed = true;
     c.activeRoute = "ipv6";
     c.activeLocalIp = "2001:db8:1234:5678:a516:4466:5544:123";
     c.activeEgressLocationId = "ipv6:" ~ c.activeLocalIp;
@@ -5755,6 +5833,10 @@ final class PersistentIRCClient {
         bool               gapReplayUncertain;
         string             lastHolderCloseReason;
         long               lastHolderClosedAtMs;
+        /// This attempt's dial went through, so activeEgress* name the route
+        /// it took. holderConnId cannot tell once the attempt has failed: the
+        /// claim is dropped as soon as the holder reports the socket closed.
+        bool               routeDialed;
 
         /// unix-ms when the current registration handshake began (≈ TCP
         /// connect). The JOIN-throttle window is measured from there, and
@@ -9309,7 +9391,7 @@ final class PersistentIRCClient {
     /// Avoid a selected but silently filtered transport only for the existing
     /// inferred-ban window and only when another permitted route can serve it.
     private void avoidFailedRegistrationRoute(string failure, bool hadServerError) {
-        if (isShutdownRequested || detachedForHotSwap || hadServerError || holderConnId.length == 0) return;
+        if (isShutdownRequested || detachedForHotSwap || hadServerError || !routeDialed) return;
         const lower = failure.toLower();
         if (!(lower.canFind("registration timeout") || lower.canFind("closed")
                 || lower.canFind("connection reset") || lower.canFind("broken pipe")
@@ -9319,6 +9401,11 @@ final class PersistentIRCClient {
         banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
         routingFallbackReason = key ~ " [pre-registration transport]: " ~ failure;
         throttledUntil = 0;
+        emitLog("info", config.host ~ " did not let us in via " ~ egressVia()
+            ~ " and gave no reason; that address may be banned there — retrying through a different exit.");
+        logJsonMap("warn", "connection", "Registration failed without a reason — failing over to another egress",
+            ["network": config.name, "host": config.host, "egress": key, "message": failure,
+             "event": "silent_refusal_failover"]);
     }
 
     // ── Connection loop ───────────────────────────────────────────────────────
@@ -9378,6 +9465,7 @@ final class PersistentIRCClient {
             const attemptedEndpoint = config.selectedBncServer();
             lastHolderCloseReason = "";
             lastHolderClosedAtMs = 0;
+            routeDialed = false;
             // How long the session that just ended stayed registered; -1
             // until measured. Only a stable session resets the backoff.
             long sessionUptimeMs = -1;
@@ -10346,6 +10434,7 @@ final class PersistentIRCClient {
                     &mayDial, &ownedDial);
             }
             holderConnId = dr.id;
+            routeDialed = true;
             holderInstance = dr.instance;
             holderConnectedAtMs = dr.connectedAtMs;
             observed001AtMs = 0;
@@ -16635,7 +16724,13 @@ private void processEvents() {
         } catch (Exception e) {
             // Resume the registration stack (CAP/SASL locals included)
             // after relay-only failure, never resend NICK/USER.
-            if (state == ConnectionState.connecting && recoverHolderRelay(true)) return 0;
+            if (state == ConnectionState.connecting) {
+                if (recoverHolderRelay(true)) return 0;
+                // No claim left: it was the IRC server that hung up. Say that
+                // instead of naming the relay.
+                if (!holderConnId.length && !holderGenerationLost)
+                    throw new Exception(registrationClosedReason());
+            }
             throw e;
         }
     }
