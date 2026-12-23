@@ -173,13 +173,22 @@ private Keyring loadKeyring() @trusted {
             throw new CertIdentityException("keyring_unavailable");
         if (getSize(path) > MAX_KEYRING_FILE)
             throw new CertIdentityException("keyring_unavailable");
-        const raw = cast(string) read(path);
-        auto j = parseJSON(raw);
+        auto raw = cast(ubyte[]) read(path);
+        scope (exit) burn(raw);
+        auto j = parseJSON(cast(const(char)[]) raw);
+        // The parser's own copies of the keys, which nothing else refers to.
+        scope (exit)
+            if (j.type == JSONType.object)
+                if (auto keys = "keys" in j.object)
+                    if (keys.type == JSONType.object)
+                        foreach (_, val; keys.object)
+                            if (val.type == JSONType.string) burn(cast(ubyte[]) val.str);
         if (j.type != JSONType.object || ("active" !in j.object) || ("keys" !in j.object))
             throw new CertIdentityException("keyring_unavailable");
         if (j["active"].type != JSONType.string || j["keys"].type != JSONType.object)
             throw new CertIdentityException("keyring_unavailable");
         Keyring kr;
+        scope (failure) burnKeyring(kr);
         kr.active = j["active"].str;
         if (!isVersionName(kr.active))
             throw new CertIdentityException("keyring_unavailable");
@@ -195,14 +204,12 @@ private Keyring loadKeyring() @trusted {
                 if (!isHexChar(c))
                     throw new CertIdentityException("keyring_unavailable");
             ubyte[] key = new ubyte[32];
+            kr.keys[name] = key;
             foreach (i; 0 .. 32)
                 key[i] = cast(ubyte)((hexVal(hex[2 * i]) << 4) | hexVal(hex[2 * i + 1]));
-            kr.keys[name] = key;
         }
-        if ((kr.active in kr.keys) is null) {
-            burnKeyring(kr);
+        if ((kr.active in kr.keys) is null)
             throw new CertIdentityException("keyring_unavailable");
-        }
         return kr;
     } catch (CertIdentityException e) {
         throw e;

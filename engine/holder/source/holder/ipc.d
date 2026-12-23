@@ -870,6 +870,10 @@ final class HolderServer {
             writeLine(c, "FAILED " ~ FailedLine("tcp", e.msg).toJson().toString());
             return;
         }
+        // The sealed identity did its job in the handshake; this frame lives
+        // as long as the engine stays attached.
+        req.certificateEnvelope = null;
+        payload.remove("certificateEnvelope");
         if (nextId == long.max) {
             // Exhaustion is unreachable in practice, but never reuse an ID.
             if (closeDialOutcome(outcome) && nordToken.length) markNordTerminal(nordToken, nordGeneration);
