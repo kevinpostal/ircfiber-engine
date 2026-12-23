@@ -132,7 +132,7 @@ void enforceLineBound(const(char)[] partial) @safe pure {
 
 /// Parses a raw IRC line into an `IRCRawEvent`.
 public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
-    import std.algorithm : filter;
+    import std.algorithm : filter, min;
     import std.array : array;
     import std.conv : to;
     import ircfiber.logging : logJsonMap;
@@ -142,8 +142,8 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
 
     // ── Defensive guards ─────────────────────────────────────────────
     // Goal: never throw on attacker-controlled input. Drop NUL bytes,
-    // cap length to 8 KiB (16× the RFC 1459 limit), bail to a safe
-    // empty event for empty/whitespace-only lines.
+    // cap length to 8 KiB (16× the RFC 1459 limit) plus the tags, bail to
+    // a safe empty event for empty/whitespace-only lines.
 
     // Strip NUL bytes — they confuse both downstream D code and any C
     // bridge that the frontend uses. `to!string` correctly encodes the
@@ -161,8 +161,15 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
     // bouncer listener (bnc/listener.d `frame`), which is the documented
     // over-limit policy on both layers. The 8 KiB headroom covers long
     // MOTDs and CAP LS bursts while bounding memory.
+    //
+    // Tags have a limit of their own and never use up the rest's: a server's
+    // LINELEN (8192 on IRC Fiber's) is the line without them, so counting
+    // them here would cut the end off every message that fills it.
     enum MAX_LINE_LEN = 8 * 1024;
-    if (line.length > MAX_LINE_LEN) {
+    enum MAX_TAGS_LEN = 8191; // the leading '@' and trailing space included
+    const tagsLen = line.startsWith("@") ? line.indexOf(' ') + 1 : 0;
+    const limit = MAX_LINE_LEN + min(tagsLen, MAX_TAGS_LEN);
+    if (line.length > limit) {
         logJsonMap("warn", "protocol",
             "IRC line exceeded defensive cap — truncating",
             [
@@ -171,7 +178,7 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
                 "length": line.length.to!string,
                 "event": "line_too_long"
             ]);
-        line = line[0 .. MAX_LINE_LEN];
+        line = line[0 .. limit];
     }
 
     if (line.length == 0) {

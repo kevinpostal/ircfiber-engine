@@ -23,6 +23,7 @@ import vibe.data.json : Json;
 
 import ircfiber.models.network : NetworkConfig, TLSMode;
 import ircfiber.irc.bnc_ownership : BncPendingWrite, BncCommandOwner;
+import ircfiber.irc.routing_policy : isProxyRoute;
 
 /// Schema tag every snapshot carries; `fromJSON` rejects anything else.
 enum SESSION_SNAPSHOT_SCHEMA = "IRCFv1";
@@ -144,6 +145,10 @@ struct SessionSnapshot {
     bool isAway;
     /// Away message, if away.
     string awayMessage;
+    /// Who owns the away state ("none", "manual", "idle" or "closed").
+    /// Absent in snapshots written before step 6.4: those restore as manual
+    /// when away, since only the engine ever tags idle/closed.
+    string awaySource;
     /// Cached server features snapshot.
     ServerFeaturesSnapshot serverFeatures;
     /// Full ISUPPORT map from the server's 005 replies (sent once per
@@ -323,6 +328,7 @@ Json toJSON(ref SessionSnapshot s) {
     j["sessionNick"] = s.sessionNick;
     j["isAway"] = s.isAway;
     j["awayMessage"] = s.awayMessage;
+    j["awaySource"] = s.awaySource;
     j["userId"] = s.userId;
     j["serverId"] = s.serverId;
     j["transportWasPlain"] = s.transportWasPlain;
@@ -366,6 +372,7 @@ Json toJSON(ref SessionSnapshot s) {
         auto v = Json.emptyObject;
         v["line"] = w.line; v["epoch"] = w.epoch;
         v["wireLabel"] = w.wireLabel;
+        if (w.awayResendSource.length) v["awayResendSource"] = w.awayResendSource;
         v["sid"] = w.owner.session; v["binding"] = w.owner.binding;
         v["request"] = w.owner.request; v["deadlineMs"] = w.owner.deadlineMs;
         ownedWrites ~= v;
@@ -794,6 +801,10 @@ SessionSnapshot fromJSON(Json j) {
     s.sessionNick = str(j["sessionNick"]);
     s.isAway = boolean(j["isAway"]);
     s.awayMessage = str(j["awayMessage"]);
+    s.awaySource = str(j["awaySource"]);
+    if (s.awaySource != "none" && s.awaySource != "manual"
+            && s.awaySource != "idle" && s.awaySource != "closed")
+        s.awaySource = s.isAway ? "manual" : "none";
     s.userId = str(j["userId"]);
     s.serverId = str(j["serverId"]);
     s.transportWasPlain = boolean(j["transportWasPlain"]);
@@ -888,6 +899,7 @@ SessionSnapshot fromJSON(Json j) {
             BncPendingWrite w;
             w.line = v["line"].get!string; w.epoch = v["epoch"].get!string;
             w.wireLabel = v["wireLabel"].get!string;
+            w.awayResendSource = str(v["awayResendSource"]);
             w.owner = BncCommandOwner(v["sid"].get!string, v["binding"].get!string,
                 v["request"].get!string, v["deadlineMs"].get!long);
             if (!w.line.length) throw new Exception("Invalid BNC queued line");
@@ -1023,8 +1035,7 @@ SessionSnapshot fromJSON(Json j) {
 
     s.egressLabel = str(j["egressLabel"]);
     s.activeRoute = str(j["activeRoute"]);
-    if (s.activeRoute != "ipv6" && s.activeRoute != "mullvad"
-            && s.activeRoute != "nordvpn" && s.activeRoute != "direct") s.activeRoute = "";
+    if (s.activeRoute != "ipv6" && s.activeRoute != "direct" && !isProxyRoute(s.activeRoute)) s.activeRoute = "";
     s.routingFallbackReason = str(j["routingFallbackReason"]);
     s.egressHost = str(j["egressHost"]);
     s.egressIp = str(j["egressIp"]);

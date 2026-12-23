@@ -71,7 +71,21 @@ mixin template BncConnectionMixin() {
             BncCommandOwner owner, string[string] clientTags = null) {
         const epoch = connectionEpoch;
         if (!preflightBncWrite(owner, wireLabel, epoch)) return;
-        sendUserMessage("PRIVMSG", target, text, "", clientTags, owner, wireLabel, epoch);
+        // Own-echo correlation: app sends carry a client label, so the
+        // server echo correlates (labeled_echo) and the row is filed and
+        // fanned out to every session. BNC clients send no label, and an
+        // unlabeled own echo never reaches buffers (2026-12-10: #testing
+        // invisible in webapp for Textual sends). Give the send a plain
+        // UUID label exactly like the app path — never a "bnc-" prefix,
+        // which the ownership tracker would swallow as a private command
+        // reply. Labeled-response is guaranteed by preflight above; without
+        // it sendUserMessage degrades to the old unlabeled behavior.
+        // The sending BNC session keeps its current view: its own
+        // recentOwn suppression is label-agnostic (target+text window).
+        string label;
+        if (hasCap("labeled-response"))
+            label = randomUUID().toString();
+        sendUserMessage("PRIVMSG", target, text, label, clientTags, owner, wireLabel, epoch);
     }
 
     private void publishBncPresence(ref IRCRawEvent event) {

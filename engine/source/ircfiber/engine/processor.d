@@ -12,6 +12,8 @@ import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.models.network : Network, NetworkConfig, normalizeChannelName,
     ircCaseMapping, ircCaseEquals;
 import ircfiber.engine.bootstrap : EngineContext;
+import ircfiber.engine.event_channel : PROCESSOR_SHARDS, SHARD_QUEUE_EVENTS,
+    shardIndexOf, noteShardDispatched, noteShardProcessed, shardDepth;
 import ircfiber.engine.state : writeStateSnapshotForNetwork;
 import ircfiber.redis.protocol : RedisKeys, StateTTL;
 import ircfiber.engine.session_snapshot : HistoryRecovery, historyRecoveryFromJSON,
@@ -865,31 +867,17 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
     }
 }
 
-private enum PROCESSOR_SHARDS = 16;
-/// Bounded: a full shard blocks the dispatcher (backpressure, no drops).
-private enum SHARD_QUEUE_EVENTS = 2048;
 private enum BACKLOG_LOG_MIN_PENDING = 1000;
 private enum BACKLOG_LOG_INTERVAL_MS = 10_000;
 
 private final class ProcessorShard {
     Channel!(IRCRawEvent, SHARD_QUEUE_EVENTS) queue;
-    size_t pending;
 }
 
 private final class ProcessorState {
     ProcessorShard[PROCESSOR_SHARDS] shards;
     bool[string] failedHistoryStorage;
     ulong processed;
-}
-
-/// FNV-1a 32-bit; stable shard for an owner key.
-size_t shardIndexOf(const(char)[] key) pure nothrow @safe @nogc {
-    uint h = 2166136261u;
-    foreach (c; key) {
-        h ^= c;
-        h *= 16777619u;
-    }
-    return h % PROCESSOR_SHARDS;
 }
 
 /// All events of one owner share a shard so their eids reach the owner's user
@@ -906,13 +894,13 @@ private string shardKeyOf(ref EngineContext ctx, ref const IRCRawEvent event) {
     return owner.length ? owner : event.networkId;
 }
 
-private bool anyPending(ProcessorState state) nothrow @safe @nogc {
-    foreach (shard; state.shards) if (shard.pending > 0) return true;
+private bool anyPending() nothrow @safe @nogc {
+    foreach (index; 0 .. PROCESSOR_SHARDS) if (shardDepth(index) > 0) return true;
     return false;
 }
 
 private void shardWorker(EngineContext* ctx, string serverId, ProcessorState state,
-        ProcessorShard shard) nothrow {
+        ProcessorShard shard, size_t index) nothrow {
     try {
         while (true) {
             IRCRawEvent event;
@@ -920,7 +908,7 @@ private void shardWorker(EngineContext* ctx, string serverId, ProcessorState sta
             if (!shard.queue.tryConsumeOne(event)) return;
             try processEvent(*ctx, event, serverId, state);
             catch (Exception e) logError("Engine event processor error: %s", e.msg);
-            --shard.pending;
+            noteShardProcessed(index);
             ++state.processed;
         }
     } catch (Exception e) {
@@ -949,10 +937,10 @@ void startEventProcessor(ref EngineContext ctx) {
     auto serverId = ctx.localServer.serverId;
     auto state = new ProcessorState;
     auto ctxp = &ctx;
-    foreach (ref shard; state.shards) {
+    foreach (index, ref shard; state.shards) {
         shard = new ProcessorShard;
         shard.queue = createChannel!(IRCRawEvent, SHARD_QUEUE_EVENTS)();
-        runTask(&shardWorker, ctxp, serverId, state, shard);
+        runTask(&shardWorker, ctxp, serverId, state, shard, index);
     }
     scope(exit) foreach (shard; state.shards) shard.queue.close();
 
@@ -966,24 +954,25 @@ void startEventProcessor(ref EngineContext ctx) {
         }
 
         if (event.command == "ARCHIVE_SHUTDOWN_BARRIER") {
-            while (anyPending(state)) sleep(1.msecs);
+            while (anyPending()) sleep(1.msecs);
             if (ctx.archiveControl !is null && ctx.archiveControl.consumeShutdownBarrier(event))
                 return;
             continue;
         }
 
-        auto shard = state.shards[shardIndexOf(shardKeyOf(ctx, event))];
-        ++shard.pending;
-        shard.queue.put(event.move);
+        const index = shardIndexOf(shardKeyOf(ctx, event));
+        noteShardDispatched(index);
+        state.shards[index].queue.put(event.move);
 
         // Same cadence as the former 50-event batch: keep a scheduler
         // checkpoint while ingress stays full.
         if (++dispatched % 50 == 0) {
             yield();
             size_t pending, deepest;
-            foreach (s; state.shards) {
-                pending += s.pending;
-                if (s.pending > deepest) deepest = s.pending;
+            foreach (s; 0 .. PROCESSOR_SHARDS) {
+                const depth = shardDepth(s);
+                pending += depth;
+                if (depth > deepest) deepest = depth;
             }
             if (pending >= BACKLOG_LOG_MIN_PENDING) {
                 const now = Clock.currTime.stdTime / 10_000 - 62_135_596_800_000L;

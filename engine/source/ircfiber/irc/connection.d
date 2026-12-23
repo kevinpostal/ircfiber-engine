@@ -12,7 +12,7 @@ import std.base64 : Base64;
 import std.conv : to;
 import std.datetime : Clock, SysTime;
 import std.uni : toLower;
-import std.algorithm : canFind, countUntil, remove, sort;
+import std.algorithm : canFind, countUntil, remove, sort, SwapStrategy;
 import std.socket : getAddress, AddressFamily;
 import std.uuid : UUID, randomUUID, parseUUID;
 import std.typecons : Nullable;
@@ -20,7 +20,8 @@ import core.sync.mutex : Mutex;
 import core.sys.posix.unistd : getpid;
 
 import vibe.core.core : runTask, sleep, yield;
-import ircfiber.engine.event_channel : EngineEventChannel;
+import ircfiber.engine.event_channel : EngineEventChannel, shardIndexOf, shardCongested;
+import ircfiber.irc.chatter_shed : ChatterShedder;
 import vibe.core.log;
 import vibe.core.net : connectTCP, TCPConnection;
 import vibe.core.task : Task;
@@ -32,7 +33,8 @@ import core.time : Duration, dur, msecs, seconds, minutes;
 import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey, saslMechanismName;
 import ircfiber.default_network : DEFAULT_FIBER_HOST;
-import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken;
+import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken,
+    isProxyRoute;
 import ircfiber.irc.routing_policy_store : loadEffectiveRoutingPolicy;
 import ircfiber.metadata : USER_METADATA_KEYS, CHANNEL_METADATA_KEYS, PROFILE_KEYS, isValidMetadataValue;
 import ircfiber.db.lastseen : LastSeenRepository, heartbeatEchoJson;
@@ -168,6 +170,49 @@ private immutable string[] DESIRED_CAPS_BASE = [
     // so promising it is safe; it rides the drafts REQ above.
     "UTF8ONLY",
 ];
+
+@("DESIRED_CAPS_BASE requests every ratified/non-deprecated registry capability")
+unittest {
+    // IRCv3 registry audit lock: one assert per name so a regression names
+    // the dropped capability. Deliberately absent: `tls` (deprecated
+    // STARTTLS cap; transport is direct TLS or holder-driven STARTTLS),
+    // `msgid` (never a capability; rides on `message-tags`), `sts` (not on
+    // the registry page), `sasl` (conditional DESIRED_CAPS_SASL, not base),
+    // `draft/event-playback` (conditional on chathistory+batch+server-time
+    // +message-tags in desiredCapList).
+    assert(DESIRED_CAPS_BASE.canFind("away-notify"), "missing cap: away-notify");
+    assert(DESIRED_CAPS_BASE.canFind("account-notify"), "missing cap: account-notify");
+    assert(DESIRED_CAPS_BASE.canFind("account-tag"), "missing cap: account-tag");
+    assert(DESIRED_CAPS_BASE.canFind("extended-join"), "missing cap: extended-join");
+    assert(DESIRED_CAPS_BASE.canFind("multi-prefix"), "missing cap: multi-prefix");
+    assert(DESIRED_CAPS_BASE.canFind("userhost-in-names"), "missing cap: userhost-in-names");
+    assert(DESIRED_CAPS_BASE.canFind("cap-notify"), "missing cap: cap-notify");
+    assert(DESIRED_CAPS_BASE.canFind("server-time"), "missing cap: server-time");
+    assert(DESIRED_CAPS_BASE.canFind("message-tags"), "missing cap: message-tags");
+    assert(DESIRED_CAPS_BASE.canFind("batch"), "missing cap: batch");
+    assert(DESIRED_CAPS_BASE.canFind("echo-message"), "missing cap: echo-message");
+    assert(DESIRED_CAPS_BASE.canFind("chghost"), "missing cap: chghost");
+    assert(DESIRED_CAPS_BASE.canFind("invite-notify"), "missing cap: invite-notify");
+    assert(DESIRED_CAPS_BASE.canFind("draft/chathistory"), "missing cap: draft/chathistory");
+    assert(DESIRED_CAPS_BASE.canFind("chathistory"), "missing cap: chathistory (bare tolerance alias)");
+    assert(DESIRED_CAPS_BASE.canFind("labeled-response"), "missing cap: labeled-response");
+    assert(DESIRED_CAPS_BASE.canFind("standard-replies"), "missing cap: standard-replies");
+    assert(DESIRED_CAPS_BASE.canFind("setname"), "missing cap: setname");
+    assert(DESIRED_CAPS_BASE.canFind("draft/edit-message"), "missing cap: draft/edit-message");
+    assert(DESIRED_CAPS_BASE.canFind("draft/message-redaction"), "missing cap: draft/message-redaction");
+    assert(DESIRED_CAPS_BASE.canFind("draft/multiline"), "missing cap: draft/multiline");
+    assert(DESIRED_CAPS_BASE.canFind("draft/metadata-2"), "missing cap: draft/metadata-2");
+    assert(DESIRED_CAPS_BASE.canFind("extended-monitor"), "missing cap: extended-monitor");
+    assert(DESIRED_CAPS_BASE.canFind("no-implicit-names"), "missing cap: no-implicit-names");
+    assert(DESIRED_CAPS_BASE.canFind("draft/pre-away"), "missing cap: draft/pre-away");
+    assert(DESIRED_CAPS_BASE.canFind("draft/read-marker"), "missing cap: draft/read-marker");
+    assert(DESIRED_CAPS_BASE.canFind("draft/channel-rename"), "missing cap: draft/channel-rename");
+    assert(DESIRED_CAPS_BASE.canFind("draft/extended-isupport"), "missing cap: draft/extended-isupport");
+    assert(DESIRED_CAPS_BASE.canFind("draft/oper-tag"), "missing cap: draft/oper-tag");
+    assert(DESIRED_CAPS_BASE.canFind("draft/account-registration"), "missing cap: draft/account-registration");
+    assert(DESIRED_CAPS_BASE.canFind("UTF8ONLY"), "missing cap: UTF8ONLY");
+    assert(DESIRED_CAPS_BASE.length == 31, "DESIRED_CAPS_BASE grew or shrank; update this lock");
+}
 
 private immutable string[] DESIRED_CAPS_SASL = ["sasl"];
 
@@ -406,7 +451,7 @@ import ircfiber.irc.webirc_suppress : suppressWebircSwapFor, webircSwapSuppresse
 /// classifies on — a forged 172.30.0.9 would land in the engine's own
 /// connect class, 127.0.0.1 in `localhost`. A private address is never a
 /// legitimate browser origin here, so the session keeps the engine's IP.
-import ircfiber.netaddr : isPublicUnicast;
+import ircfiber.netaddr : canonicalHost, isPublicUnicast;
 
 // Per-host circuit breaker: see ircfiber.irc.host_breaker.
 import ircfiber.irc.host_breaker : recordHostFailure, recordHostSuccess, canConnectToHost, hostCooldownRemaining;
@@ -593,6 +638,12 @@ private RouteKind[] requireRoutingOrder(string host, const RoutingPreferences ro
     if (effective.order.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked");
     return effective.order;
+}
+
+/// `order` for a user this host has banned during a live session
+/// (`bannedInSession`): the last resort, always listed last, is not for them.
+private RouteKind[] withoutLastResort(RouteKind[] order, bool bannedInSession) {
+    return bannedInSession && order.length && order[$ - 1] == RouteKind.digitalocean ? order[0 .. $ - 1] : order;
 }
 
 private void requirePermittedRoute(string host, const RoutingPreferences routing, RouteKind kind) {
@@ -782,8 +833,8 @@ private void flushPendingQuarantines() nothrow {
         try {
             q = store.quarantine(p.exit, p.reason, now);
         } catch (Exception e) {
-            try logWarn("VPN exit %s: correlated-loss quarantine still not persisted (new dials blocked): %s",
-                p.exit.label, e.msg);
+            try logWarn("%s: correlated-loss quarantine still not persisted (new dials blocked): %s",
+                exitName(p.exit.label), e.msg);
             catch (Exception) {}
             continue;
         }
@@ -908,6 +959,19 @@ private enum HOST_EGRESS_BAN_MS = 12 * 60 * 60 * 1000L; // 12 h
 // Shorter host-ban used when a ban is inferred from repeated TLS closes
 // rather than read from an ERROR line (see the reconnect loop).
 private enum TLS_CLOSED_ROTATE_BAN_MS = 15 * 60 * 1000L; // 15 min
+
+/// Forgets a network's own refusals once they are as old as a ban the server
+/// spelled out. They must outlast the retry delay, which grows to an hour:
+/// forgotten sooner, every attempt starts over at the first exit and the last
+/// resort is never reached.
+private void dropOldRefusals(ref long[string] refused, long nowMs) {
+    foreach (key; refused.keys)
+        if (nowMs - refused[key] >= HOST_EGRESS_BAN_MS) refused.remove(key);
+}
+
+/// How long a ban during a live session keeps the user off the last-resort
+/// exit on that host. IRC does not say when a ban ends, so this outlasts most.
+private enum SESSION_BAN_SECS = 30 * 24 * 60 * 60L;
 private enum EGRESS_LOSS_MAX_AGE_MS = 120_000L;
 private enum EGRESS_LOSS_WINDOW_MS = 90_000L;
 private enum EGRESS_QUARANTINE_MS = 300_000L;
@@ -1051,6 +1115,8 @@ string nativeIpv6Prefix(HolderClient holder) {
 }
 
 /// Pool metadata, not labels/controllability, defines provider capability.
+/// The last resort is left out: it never decides which engine can serve a
+/// network, and a reader from before it existed would discard the whole list.
 string[] supportedRoutingRoutes(HolderClient holder, out string ipv6Prefix) {
     ipv6Prefix = nativeIpv6Prefix(holder);
     string[] routes;
@@ -1059,7 +1125,7 @@ string[] supportedRoutingRoutes(HolderClient holder, out string ipv6Prefix) {
     withPoolLock({
         foreach (ref p; mullvadPool) {
             const token = routeToken(p.provider);
-            if (!routes.canFind(token)) routes ~= token;
+            if (p.provider != RouteKind.digitalocean && !routes.canFind(token)) routes ~= token;
         }
     });
     routes ~= "direct";
@@ -1084,8 +1150,7 @@ private string restoredHeldRoute(const ref HolderEntry entry, const ref SessionS
     });
     if (provider.length) return provider;
     // New META can preserve a removed pool entry's explicit provider.
-    return meta.egressLabel == label && (meta.activeRoute == "mullvad" || meta.activeRoute == "nordvpn")
-        ? meta.activeRoute : "";
+    return meta.egressLabel == label && isProxyRoute(meta.activeRoute) ? meta.activeRoute : "";
 }
 
 private string mullvadLabelFromHost(string h) {
@@ -1153,8 +1218,12 @@ private void loadMullvadPoolUnlocked() {
     import core.stdc.stdlib : getenv;
     import core.stdc.string : strlen;
     // Providers are independent: a static-only deployment must still
-    // load its NordVPN exits when no Mullvad sidecars are configured.
-    scope(exit) loadNordvpnPoolUnlocked();
+    // load its static exits when no Mullvad sidecars are configured.
+    scope(exit) {
+        loadNordvpnPoolUnlocked();
+        // Never the NordVPN login: it would reach a server that is not Nord's.
+        appendStaticPool(RouteKind.digitalocean, envRaw("IRCFIBER_DIGITALOCEAN_POOL"));
+    }
     auto envp = getenv(toStringz("IRCFIBER_MULLVAD_POOL"));
     if (envp is null) {
         logWarn("Mullvad pool: IRCFIBER_MULLVAD_POOL not set (getenv null)");
@@ -1197,27 +1266,12 @@ private void loadMullvadPoolUnlocked() {
     logInfo("Mullvad pool loaded: %d slots", cast(int) mullvadPool.length);
 }
 
-// Reads IRCFIBER_NORDVPN_POOL directly via getenv. Grammar:
-// socks5://<label>:<username>:<password>@<host>:<port>[#<countryCode>,<country>,<city>]
-// (per-entry credentials) or socks5://<label>@<host>:<port>[#...] (credential-less
-// — filled from the shared IRCFIBER_NORDVPN_USERNAME/_PASSWORD env pair, or the
-// admin-settable Redis override via gEgressRedis when either half of the
-// env pair is empty). label is mandatory (no safe way to derive one from a
-// shared public NordVPN hostname the way mullvadLabelFromHost() does for
-// Mullvad). The optional `#...` suffix is this static entry's fixed exit
-// location — unlike a Mullvad slot, a static entry is never retargeted
-// and has no live status to query, so without this its EgressSlotView
-// carries an empty city/country forever and NetworkForm/admin pages fall
-// back to printing the raw label instead of "Stockholm, Sweden" the way
-// Mullvad slots display. Must match the gateway's parser
-// (site/backend/source/ircfiber/egress.d::parseNordvpnPool).
+// Reads IRCFIBER_NORDVPN_POOL. Credential-less entries are filled from the
+// shared IRCFIBER_NORDVPN_USERNAME/_PASSWORD env pair, or the admin-settable
+// Redis override via gEgressRedis when either half of the env pair is empty.
 // Caller holds gMullvadLock (called only from loadMullvadPoolUnlocked).
 private void loadNordvpnPoolUnlocked() {
-    import core.stdc.stdlib : getenv;
-    import core.stdc.string : strlen;
-    auto envp = getenv(toStringz("IRCFIBER_NORDVPN_POOL"));
-    if (envp is null) return;
-    auto raw = envp[0 .. strlen(envp)].idup;
+    const raw = envRaw("IRCFIBER_NORDVPN_POOL");
     if (raw.length == 0) return;
     string sharedUser = envRaw("IRCFIBER_NORDVPN_USERNAME");
     string sharedPass = envRaw("IRCFIBER_NORDVPN_PASSWORD");
@@ -1232,6 +1286,24 @@ private void loadNordvpnPoolUnlocked() {
             }
         } catch (Exception e) { logWarn("NordVPN pool: shared credential read failed: %s", e.msg); }
     }
+    appendStaticPool(RouteKind.nordvpn, raw, sharedUser, sharedPass);
+}
+
+// Appends one provider's static exits. Grammar:
+// socks5://<label>:<username>:<password>@<host>:<port>[#<countryCode>|<country>|<city>]
+// (per-entry credentials) or socks5://<label>@<host>:<port>[#...] (the shared
+// pair, or no login when that is empty). label is mandatory (no safe way to
+// derive one from a shared public NordVPN hostname the way
+// mullvadLabelFromHost() does for Mullvad). The optional `#...` suffix is this
+// static entry's fixed exit location — unlike a Mullvad slot, a static entry
+// is never retargeted and has no live status to query, so without this its
+// EgressSlotView carries an empty city/country forever and NetworkForm/admin
+// pages fall back to printing the raw label instead of "Stockholm, Sweden"
+// the way Mullvad slots display. Must match the gateway's parser
+// (site/backend/source/ircfiber/egress.d::parseStaticPool).
+// Caller holds gMullvadLock.
+private void appendStaticPool(RouteKind provider, string raw, string sharedUser = "", string sharedPass = "") {
+    const pool = providerName(provider) ~ " pool";
     foreach (idx, entry; raw.split(",")) {
         auto e = entry.strip();
         if (e.length == 0) continue;
@@ -1252,7 +1324,7 @@ private void loadNordvpnPoolUnlocked() {
             e = e[0 .. hash];
         }
         auto at = e.indexOf("@");
-        if (at < 0) { logWarn("NordVPN pool: entry %d missing label@ — skipped", idx); continue; }
+        if (at < 0) { logWarn("%s: entry %d missing label@ — skipped", pool, idx); continue; }
         auto userinfo = e[0 .. at].split(":");
         e = e[at+1 .. $];
         string label, username, password;
@@ -1265,24 +1337,24 @@ private void loadNordvpnPoolUnlocked() {
             username = userinfo[1].strip();
             password = userinfo[2].strip();
             if (username.length == 0 || password.length == 0) {
-                logWarn("NordVPN pool: entry needs label:username:password — skipped (host=%s)", e); continue;
+                logWarn("%s: entry needs label:username:password — skipped (host=%s)", pool, e); continue;
             }
         } else {
-            logWarn("NordVPN pool: entry %d malformed userinfo — skipped", idx); continue;
+            logWarn("%s: entry %d malformed userinfo — skipped", pool, idx); continue;
         }
-        if (label.length == 0) { logWarn("NordVPN pool: empty label — skipped"); continue; }
+        if (label.length == 0) { logWarn("%s: empty label — skipped", pool); continue; }
         auto colon = e.lastIndexOf(":");
         string host; ushort port = 1080;
         if (colon >= 0) { host = e[0 .. colon].strip(); try { port = e[colon+1 .. $].strip().to!ushort; } catch (Exception) {} }
         else host = e;
-        if (host.length == 0) { logWarn("NordVPN pool: empty host for label=%s — skipped", label); continue; }
+        if (host.length == 0) { logWarn("%s: empty host for label=%s — skipped", pool, label); continue; }
         MullvadProxy np;
         np.host = host; np.port = port; np.label = label; np.state = "ready";
-        np.provider = RouteKind.nordvpn;
+        np.provider = provider;
         np.username = username; np.password = password;
         np.exitCountryCode = countryCode; np.exitCountry = country; np.exitCity = city;
         mullvadPool ~= np;
-        logInfo("NordVPN pool: %s:%d (label=%s, %s) — credentials redacted from logs", host, port, label,
+        logInfo("%s: %s:%d (label=%s, %s) — credentials redacted from logs", pool, host, port, label,
             city.length > 0 ? city ~ ", " ~ country : "no location configured");
     }
 }
@@ -1303,18 +1375,41 @@ private MullvadProxy*[] getHealthyProxiesLocked() {
     return healthy;
 }
 
+/// Display name of a proxied route's provider.
+private string providerName(RouteKind provider) pure nothrow @safe @nogc {
+    switch (provider) {
+        case RouteKind.mullvad: return "Mullvad";
+        case RouteKind.nordvpn: return "NordVPN";
+        case RouteKind.digitalocean: return "DigitalOcean";
+        default: return "VPN";
+    }
+}
+
 /// Provider display comes only from configured pool metadata. A removed or
 /// unknown slot remains unknown; retargetability does not identify a provider.
-private string egressProviderName(string label) {
+private string egressProviderName(string label) nothrow {
     string name = "VPN";
     withPoolLock({
         foreach (ref pr; mullvadPool) if (pr.label == label) {
-            if (pr.provider == RouteKind.mullvad) name = "Mullvad";
-            else if (pr.provider == RouteKind.nordvpn) name = "NordVPN";
+            name = providerName(pr.provider);
             break;
         }
     });
     return name;
+}
+
+/// "VPN exit nord-us-nyc", or "DigitalOcean exit do-us-sfo": the last resort
+/// is a server address, not a VPN.
+private string exitName(string label) nothrow {
+    return (egressProviderName(label) == "DigitalOcean" ? "DigitalOcean" : "VPN") ~ " exit " ~ label;
+}
+
+/// Provider name on the holder's DIAL. The holder gives `nordvpn` its shared
+/// seats, dials every other proxy plainly, and accepts no name but these two.
+/// Replacing it would reconnect every network, so the last resort travels as
+/// the plain kind; the dial's label still names the real exit.
+private string holderProvider(RouteKind provider) pure nothrow @safe @nogc {
+    return provider == RouteKind.nordvpn ? "nordvpn" : "mullvad";
 }
 
 @("egress provider identity is independent of labels and retargetability")
@@ -1374,7 +1469,7 @@ private void announceEgressQuarantine(string label, size_t distinct, long cooldo
         const minutes = cooldownMs <= 0 ? 0 : (cooldownMs + 59_999) / 60_000;
         auto event = Json([
             "type": Json("notice"), "ts": Json(nowMs), "actor": Json("engine"),
-            "text": Json("VPN exit " ~ label ~ " quarantined: excluded from new connections after established"
+            "text": Json(exitName(label) ~ " quarantined: excluded from new connections after established"
                 ~ " sessions on " ~ distinct.to!string ~ " distinct IRC hosts lost their sockets within 90 seconds"
                 ~ " (a correlation signal, not proof of an exit fault). " ~ minutes.to!string
                 ~ "-minute minimum cooldown, then one verified recovery session must stay registered for"
@@ -1396,7 +1491,7 @@ private void announceEgressRecovery(string label, long nowMs) nothrow {
         auto event = Json([
             "type": Json("notice"), "ts": Json(nowMs), "actor": Json("engine"),
             "kind": Json("egress_recovery"),
-            "text": Json("VPN exit " ~ label ~ " recovered: registered for at least "
+            "text": Json(exitName(label) ~ " recovered: registered for at least "
                 ~ (EGRESS_TRIAL_SUSTAIN_MS / 1000).to!string
                 ~ " seconds and answered a post-window keepalive; admission reopened."
                 ~ " Existing sessions were left running."),
@@ -1503,7 +1598,7 @@ private void recordMullvadFailure(string label) {
             pr.failCount++;
             if (pr.failCount >= 3) {
                 pr.deadUntilMs = Clock.currTime.toUnixTime!long * 1000 + 30_000;
-                logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", pr.controlSocket.length > 0 ? "Mullvad" : "NordVPN", label, pr.host, pr.port);
+                logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", providerName(pr.provider), label, pr.host, pr.port);
             }
             break;
         }
@@ -1513,7 +1608,7 @@ private void recordMullvadFailure(string label) {
         pr.failCount++;
         if (pr.failCount >= 3) {
             pr.deadUntilMs = Clock.currTime.toUnixTime!long * 1000 + 30_000;
-            logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", pr.controlSocket.length > 0 ? "Mullvad" : "NordVPN", label, pr.host, pr.port);
+            logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", providerName(pr.provider), label, pr.host, pr.port);
         }
         break;
     }
@@ -1691,16 +1786,21 @@ enum DIRECT_EGRESS_LABEL = "direct";
 /// the gate refuses just the same, and the picker only retargets when no
 /// exit is healthy, so counting the slot would fail over through gated
 /// exits forever.
+///
+/// `mayRetarget` is false when the route is only avoided by one network: it
+/// stays healthy for the host, so the picker does not retarget a free slot.
+/// `bannedInSession` rules out the last resort (see withoutLastResort).
 private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, bool unauthenticated = false,
                                          RoutingPreferences routing = RoutingPreferences.init,
-                                         string nativeSource = "") {
-    auto order = configuredRoutingOrder(hostLower, routing);
+                                         string nativeSource = "", bool mayRetarget = true,
+                                         bool bannedInSession = false) {
+    auto order = withoutLastResort(configuredRoutingOrder(hostLower, routing), bannedInSession);
     if (order.length == 0) return false;
     loadMullvadPool();
     // Read once outside the pool lock: an excluded exit is not an
     // alternative that can justify immediately retrying a ban/SASL gate.
     const admissions = poolAdmissions(order);
-    order = configuredRoutingOrder(hostLower, routing);
+    order = withoutLastResort(configuredRoutingOrder(hostLower, routing), bannedInSession);
     const now = nowMsSafe();
     bool admissible(string label) {
         auto a = label in admissions;
@@ -1722,7 +1822,7 @@ private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, boo
         }
         // A free controllable slot is an alternative in itself: it can be
         // retargeted to any city in the catalog that is not host-banned.
-        if (order.canFind(RouteKind.mullvad) && !skipGated && gExitRelays.length > 0) {
+        if (mayRetarget && order.canFind(RouteKind.mullvad) && !skipGated && gExitRelays.length > 0) {
             foreach (ref pr; mullvadPool)
                 if (pr.provider == RouteKind.mullvad && pr.controlSocket.length > 0 && pr.activeConns == 0
                     && now >= pr.heldUntilMs && pr.state != "retargeting" && admissible(pr.label))
@@ -2401,9 +2501,8 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     auto proxy = candidate.proxy;
     if (proxy !is null && proxy.provider != candidate.kind)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", "concrete proxy provider changed");
-    const providerName = proxy !is null && proxy.provider == RouteKind.mullvad ? "Mullvad" : "NordVPN";
-    if (proxy !is null) logInfo("%s egress %s (%s:%d) for %s:%d", providerName, proxy.label, proxy.host, proxy.port, host, port);
-    const egressLabel = proxy !is null ? providerName ~ " exit " ~ proxy.label : routeToken(candidate.kind);
+    if (proxy !is null) logInfo("%s egress %s (%s:%d) for %s:%d", providerName(proxy.provider), proxy.label, proxy.host, proxy.port, host, port);
+    const egressLabel = proxy !is null ? providerName(proxy.provider) ~ " exit " ~ proxy.label : routeToken(candidate.kind);
     if (holder is null) throw new HolderUnavailableException("no connection holder configured");
 
     DialRequest req;
@@ -2416,7 +2515,7 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     if (proxy !is null) {
         req.hasProxy = true;
         req.proxy = DialProxy(proxy.host, proxy.port, proxy.username, proxy.password);
-        req.proxy.provider = routeToken(proxy.provider);
+        req.proxy.provider = holderProvider(proxy.provider);
     }
     req.addressFamily = candidate.kind == RouteKind.ipv6 ? "ipv6" : "any";
     req.bindIp6 = candidate.sourceAddress;
@@ -2467,7 +2566,11 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
         // No holder DIAL occurred: no transport/exit failure accounting.
         throw e;
     } catch (Exception e) {
-        if (scoreFailures && countsAgainstExitHealth(e)) recordMullvadFailure(proxy.label);
+        // The last resort mostly dials hosts no other route could reach, so its
+        // failures are about the host. Marking it dead would lock out the
+        // networks that depend on it, with no other exit to use instead.
+        if (scoreFailures && candidate.kind != RouteKind.digitalocean && countsAgainstExitHealth(e))
+            recordMullvadFailure(proxy.label);
         const tookMs = Clock.currTime.toUnixTime!long * 1000 - startMs;
         report(wrapped, "attempt_fail", target ~ " via " ~ egressLabel ~ ": "
             ~ shortConnectError(e.msg) ~ " (" ~ (tookMs / 1000).to!string ~ "s).");
@@ -2475,16 +2578,27 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     }
 }
 
-/// Does this dial failure say the exit is unhealthy for every host (the
-/// 3-strike global circuit breaker)? A TLS/STARTTLS failure proves the exit
-/// carried TCP to the IRC host, so it is that host rejecting the exit —
-/// learned per endpoint by the route memory, never a global penalty. A
-/// holder-side failure never reached the exit at all.
+/// Match only the holder's typed RFC 1928 CONNECT replies, not arbitrary
+/// server text. A destination rule, unreachable network/host or refused port
+/// is evidence about this route, not the exit's ability to serve other hosts.
+private bool destinationRefused(DialFailedException failure) nothrow {
+    if (failure.phase != "socks5") return false;
+    switch (failure.msg) {
+        case "SOCKS5 CONNECT failed rep=2", "SOCKS5 CONNECT failed rep=3",
+             "SOCKS5 CONNECT failed rep=4", "SOCKS5 CONNECT failed rep=5": return true;
+        default: return false;
+    }
+}
+
+/// Apply the same evidence standard to the three-strike breaker and a
+/// recovery trial. TLS reached the destination; a holder refusal never
+/// exercised the exit. Neither justifies a pool-wide penalty.
 private bool countsAgainstExitHealth(Exception e) nothrow {
     if (cast(HolderUnavailableException) e) return false;
     if (cast(HolderErrorException) e) return false;
     if (auto d = cast(DialFailedException) e)
-        return d.phase != "tls" && d.phase != "starttls" && d.phase != "holder";
+        return d.phase != "tls" && d.phase != "starttls" && d.phase != "holder"
+            && d.phase != "blocked" && d.phase != "bad_request" && !destinationRefused(d);
     return true;
 }
 
@@ -2499,6 +2613,40 @@ unittest {
     assert(countsAgainstExitHealth(new DialFailedException("socks5", "general SOCKS server failure")));
     assert(countsAgainstExitHealth(new DialFailedException("tcp", "connection refused")));
     assert(countsAgainstExitHealth(new Exception("unexpected")));
+}
+
+/// Only an unavailable Nord ledger (no activated ledger, a holder without
+/// nord-capacity-v1, or a holder refusal) can last hours and earns the slow
+/// park. A full ledger waits for a freed seat instead (waitsForNordSeat).
+private bool parksForNordCapacity(Throwable e) nothrow {
+    auto refused = cast(NordCapacityException) e;
+    return refused !is null && refused.reason == "nord_capacity_unavailable";
+}
+
+/// A full ledger frees a seat as soon as any Nord session closes. Its refusal
+/// is the plan's last failure only when every other permitted route already
+/// failed, is banned, or is closed to new connections, so the loop waits for
+/// a seat (PersistentIRCClient.waitForNordSeat) instead of re-planning,
+/// logging and reporting "holder unavailable" every 5 s.
+private bool waitsForNordSeat(Throwable e) nothrow {
+    auto refused = cast(NordCapacityException) e;
+    return refused !is null && refused.reason == "nord_capacity_full";
+}
+
+/// Reservations the Nord ledger holds at most: its acquire refuses at eleven
+/// hash fields, `active` plus ten seats (ircfiber.irc.nord_capacity).
+private enum NORD_LEDGER_SEATS = 10;
+
+@("Nord capacity: an unavailable ledger parks, a full one waits for a seat")
+unittest {
+    assert(parksForNordCapacity(new NordCapacityException("nord_capacity_unavailable")));
+    assert(!parksForNordCapacity(new NordCapacityException("nord_capacity_full")));
+    assert(!parksForNordCapacity(new HolderUnavailableException("holder restarting")));
+    assert(!parksForNordCapacity(new Exception("unexpected")));
+    assert(waitsForNordSeat(new NordCapacityException("nord_capacity_full")));
+    assert(!waitsForNordSeat(new NordCapacityException("nord_capacity_unavailable")));
+    assert(!waitsForNordSeat(new HolderUnavailableException("holder restarting")));
+    assert(!waitsForNordSeat(new Exception("unexpected")));
 }
 
 /// Backup selection needs stronger evidence than route-health accounting.
@@ -2734,7 +2882,8 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
                                            string ipv6BindAddr, ConnectProgress progress,
                                            string avoidLabel, out EgressUsed used, out DialResult dr,
                                            scope bool delegate() mayDial = null,
-                                           scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null) {
+                                           scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null,
+                                           const(long[string]) refused = null, bool bannedInSession = false) {
     TCPConnection dialOne(RouteCandidate candidate, out DialResult r) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped before dial");
         return happyEyeballsConnectWithProxy(holder, tag, host, port, tlsMode, candidate, routing, progress, r, ownedDial);
@@ -2742,7 +2891,7 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
     const nativeSource = ipv6BindAddr.length && requireRoutingOrder(host, routing).canFind(RouteKind.ipv6)
         && nativeIpv6Prefix(holder).length ? ipv6BindAddr : "";
     return connectThroughEgressPlan(&dialOne, tag.networkId, host, port, tlsMode, routing,
-        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial);
+        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused, bannedInSession);
 }
 
 /// Concrete identity of one candidate route, as the route memory keys it.
@@ -2770,16 +2919,19 @@ private void noteRouteOutcome(string endpointKey, string hostLower, MullvadProxy
 
 /// The egress policy loop behind `happyEyeballsConnect`. `dial` performs one
 /// holder dial; it is the seam unit tests replace the holder transport with.
+/// `refused` is this network's own `refusedRoutes`; `bannedInSession` rules out
+/// the last resort (see withoutLastResort).
 private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string networkId, string host, ushort port,
                                                string tlsMode, RoutingPreferences routing, bool unauthenticated,
                                                string ipv6BindAddr, ConnectProgress progress,
                                                string avoidLabel, out EgressUsed used, out DialResult dr,
-                                               scope bool delegate() mayDial = null) {
+                                               scope bool delegate() mayDial = null,
+                                               const(long[string]) refused = null, bool bannedInSession = false) {
     import std.string : toLower;
     auto hostLower = host.toLower();
-    auto order = requireRoutingOrder(hostLower, routing);
+    auto order = withoutLastResort(requireRoutingOrder(hostLower, routing), bannedInSession);
     auto healthyForHost = getHealthyProxiesForHost(hostLower);
-    order = requireRoutingOrder(hostLower, routing);
+    order = withoutLastResort(requireRoutingOrder(hostLower, routing), bannedInSession);
     const orderNowMs = unixMsNow();
     const endpointKey = routeEndpointKey(hostLower, port, tlsMode.toLower());
     // Filter the complete permitted provider set before pin resolution,
@@ -2918,6 +3070,10 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             appendTier(gated, false, false);
         }
     }
+    // Last, longest ago first, but still ahead of routes that demand SASL:
+    // a server refusing every exit is retried through each of them in turn.
+    if (refused.length)
+        toTry.sort!((a, b) => refused.get(a.hostBanKey, 0) < refused.get(b.hostBanKey, 0), SwapStrategy.stable);
     toTry ~= gatedLast;
     if (toTry.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", admissionSummary
@@ -2926,11 +3082,15 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     string[] failures;
     bool terminalDnsTcpOnly = true;
     bool nordBlocked;
+    bool destinationFailed;
     foreach (candidate; toTry) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped during routing");
         auto proxy = candidate.proxy;
         const kind = candidate.kind;
         if (kind == RouteKind.nordvpn && nordBlocked) continue;
+        // Do not spend more recovery trials on a destination already refused
+        // in this pass. This never enables another route.
+        if (candidate.recovery && destinationFailed) continue;
         if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
         // Atomic re-check right before the dial: a drain or quarantine that
         // landed after planning still stops it, and only a recovery-tier
@@ -2942,7 +3102,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                 failures ~= proxy.label ~ " [admission]: " ~ adm.blockedState;
                 if (lastErr is null)
                     lastErr = new RoutingPolicyBlockedException("routing_policy_blocked",
-                        "VPN exit " ~ proxy.label ~ " is not admitting new connections ("
+                        exitName(proxy.label) ~ " is not admitting new connections ("
                         ~ adm.blockedState ~ ")" ~ (vpnOnly ? " — not falling back to direct" : ""));
                 logJsonMap("info", "connection", "Egress dial refused by admission",
                     ["host": hostLower, "label": proxy.label, "admission": adm.blockedState,
@@ -2953,7 +3113,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             if (trialToken.length) {
                 logJsonMap("info", "connection", "Egress recovery trial claimed",
                     ["host": hostLower, "label": proxy.label, "event": "egress_trial_claimed"]);
-                report(progress, "info", "VPN exit " ~ proxy.label ~ " finished its quarantine cooldown; this "
+                report(progress, "info", exitName(proxy.label) ~ " finished its quarantine cooldown; this "
                     ~ "connection is its single recovery trial and must stay registered for 60s before the "
                     ~ "exit takes new connections again.");
             }
@@ -3019,15 +3179,18 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             lastErr = e;
             logWarn("happyEyeballsConnect via %s failed for %s:%d: %s, trying next egress",
                 candidate.hostBanKey, host, port, e.msg);
-            // A trial dial that reached the exit and failed reopens the
-            // circuit with the next cooldown; a holder-side refusal never
-            // exercised the exit and only releases the claim.
-            if (trialToken.length) {
-                const holderSide = cast(HolderErrorException) e !is null || dialFailurePhase(e) == "holder";
-                settleTrial(exitRef(proxy), trialToken,
-                    holderSide ? EgressTrialOutcome.abort : EgressTrialOutcome.failure,
-                    "recovery trial dial failed [" ~ dialFailurePhase(e) ~ "]");
+            if (auto failed = cast(DialFailedException) e) {
+                // The provider's login may be shared across the entire tier.
+                // A refusal is not permission to try it against every label.
+                if (kind == RouteKind.nordvpn && failed.phase == "socks5"
+                        && failed.msg == "SOCKS5 proxy rejected username/password")
+                    nordBlocked = true;
+                if (destinationRefused(failed)) destinationFailed = true;
             }
+            if (trialToken.length)
+                settleTrial(exitRef(proxy), trialToken,
+                    countsAgainstExitHealth(e) ? EgressTrialOutcome.failure : EgressTrialOutcome.abort,
+                    "recovery trial dial failed [" ~ dialFailurePhase(e) ~ "]");
             // Recorded before the ban checks below: a ban forgets the
             // route's memos, so no stale cooling entry outlives it.
             if (isRouteDialFailure(e))
@@ -3204,6 +3367,11 @@ version (EgressPlanRegressionHarness) {
             return TCPConnection.init;
         }
 
+        /// The connecting network's own refusals, as its client keeps them.
+        long[string] refused;
+        /// The connecting network's host banned its user during a live session.
+        bool bannedInSession;
+
         /// One connect; returns the routes dialed, in order. The Mullvad
         /// rotation restarts at its first slot every call.
         string[] connect(string host, RoutingPreferences routing = RoutingPreferences.init, ushort port = 6697, string tls = "implicit",
@@ -3213,7 +3381,7 @@ version (EgressPlanRegressionHarness) {
             candidates = null;
             DialResult dr;
             try connectThroughEgressPlan(&fakeDial, "network-a", host, port, tls, routing, unauthenticated,
-                ipv6, null, avoid, used, dr, mayDial);
+                ipv6, null, avoid, used, dr, mayDial, refused, bannedInSession);
             catch (Exception e) failed = e;
             return dialed;
         }
@@ -3282,6 +3450,71 @@ unittest {
 }
 
 version (FiberMlsWireHarness)
+Ircv3Check[] recoveryRouteChecks() {
+    auto pool = EgressPlanHarness.standardPool();
+    auto second = pool[2];
+    second.label = "nord-us";
+    second.host = "10.64.0.4";
+    auto h = EgressPlanHarness.open([pool[2], second]);
+    scope(exit) h.close();
+    foreach (p; [pool[2], second]) {
+        h.admission.set(p.label, "recovering");
+        h.admission.admitReplies[p.label] = EgressDialAdmit(true, "trial:" ~ p.label, "");
+    }
+    enum host = "recovery.example.org";
+    const vpnOnly = [RouteKind.nordvpn];
+    Ircv3Check[] checks;
+    string reason;
+    h.onDial = (MullvadProxy* p) { throw new DialFailedException("socks5", reason); };
+    foreach (rep; ["2", "3", "4", "5"]) {
+        reason = "SOCKS5 CONNECT failed rep=" ~ rep;
+        h.admission.verdicts = null;
+        auto routes = h.connect(host, testRouting(vpnOnly.dup));
+        checks ~= Ircv3Check("SOCKS CONNECT " ~ rep ~ " cools only the route, not the pool",
+            routes.length == 1 && h.failed !is null && !countsAgainstExitHealth(h.failed)
+            && h.admission.verdicts == [routes[0] ~ ":abort"] && !h.admission.openTrials.length
+            && h.standing(host, routes[0]) == RouteStanding.cooling
+            && h.standing("other.example.org", routes[0]) == RouteStanding.neutral);
+    }
+    reason = "SOCKS5 proxy rejected username/password";
+    h.admission.verdicts = null;
+    auto routes = h.connect(host, testRouting(vpnOnly.dup));
+    checks ~= Ircv3Check("one refused login fails just its trial and stops the Nord tier without direct fallback",
+        routes.length == 1 && h.failed !is null && h.admission.verdicts == [routes[0] ~ ":failure"]
+        && !h.admission.openTrials.length);
+    h.admission.set("nord-us", "draining");
+    foreach (failure; [new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1"),
+                       new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=40"),
+                       new DialFailedException("tcp", "SOCKS5 CONNECT failed rep=4"),
+                       new DialFailedException("tls", "handshake failed"),
+                       new DialFailedException("starttls", "STARTTLS rejected")]) {
+        h.onDial = (MullvadProxy* p) { throw failure; };
+        h.admission.verdicts = null;
+        auto tried = h.connect(host, testRouting(vpnOnly.dup));
+        const afterTunnel = failure.phase == "tls" || failure.phase == "starttls";
+        checks ~= Ircv3Check("trial attribution: " ~ failure.phase ~ " " ~ failure.msg,
+            tried == ["nord-se"] && !h.admission.openTrials.length
+            && h.admission.verdicts == [afterTunnel ? "nord-se:abort" : "nord-se:failure"]);
+    }
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    auto client = new PersistentIRCClient(NetworkConfig.init, events);
+    foreach (refusal; [true, false]) {
+        client.egressTrialToken = "trial:nord-se";
+        client.egressTrialExit = exitRef(h.proxy("nord-se"));
+        h.admission.openTrials[client.egressTrialToken] = "nord-se";
+        h.admission.verdicts = null;
+        if (refusal) client.applyRegistrationRefusal("464");
+        client.settleEgressTrialOnEnd(0, false);
+        checks ~= Ircv3Check(refusal ? "an explicit server refusal is not a global exit failure"
+                                    : "a later silent drop still fails its own trial",
+            !h.admission.openTrials.length
+            && h.admission.verdicts == [refusal ? "nord-se:abort" : "nord-se:failure"]);
+    }
+    return checks;
+}
+
+version (FiberMlsWireHarness)
 Ircv3Check[] silentTransportRouteChecks() {
     auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
     scope(exit) h.close();
@@ -3303,6 +3536,249 @@ Ircv3Check[] silentTransportRouteChecks() {
         Ircv3Check("silent dynamic VPN loss still rotates away from the failed exit",
             routes.length > 0 && !routes.canFind("de") && h.failed is null)
     ];
+}
+
+/// The IRC server takes our registration and hangs up without a word. The
+/// holder then reports the socket closed, which drops the claim, and only
+/// after that does the connection loop ask which exit to avoid.
+version (FiberMlsWireHarness)
+Ircv3Check[] serverHangupRouteChecks() {
+    import vibe.core.net : listenTCP;
+    import vibe.stream.operations : readLine;
+    enum instance = "00000000-0000-4000-8000-000000000001";
+    auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
+    scope(exit) h.close();
+    auto control = listenTCP(0, (TCPConnection peer) {
+        try while (!peer.empty) {
+            const line = (cast(const(char)[]) peer.readLine(65536, "\n")).idup;
+            peer.write(line.startsWith("INFO ")
+                ? `OK {"id":"held","instance":"` ~ instance
+                    ~ `","state":"closed","closeReason":"peer_closed","connectedAtMs":100}` ~ "\n"
+                : `OK {"proto":1,"instance":"` ~ instance ~ `","pid":1,"open":0}` ~ "\n");
+            peer.flush();
+        }
+        catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) control.stopListening();
+    auto relay = listenTCP(0, (TCPConnection peer) {
+        try {
+            while (!(cast(const(char)[]) peer.readLine(65536, "\n")).startsWith("USER ")) {}
+            peer.close();
+        } catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) relay.stopListening();
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    NetworkConfig cfg;
+    cfg.id = parseUUID("550e8400-e29b-41d4-a716-446655440002");
+    cfg.name = "Hang-up fixture";
+    cfg.host = "hangup.example.org";
+    cfg.port = 6697;
+    cfg.tls = TLSMode.enabled;
+    cfg.nick = "me";
+    cfg.routing = testRouting([RouteKind.mullvad]);
+    auto c = new PersistentIRCClient(cfg, events);
+    c.holder = new HolderClient("fixture", "tcp://127.0.0.1:" ~ control.bindAddress.port.to!string);
+    c.holder.connectControl();
+    // As dialViaHolder() leaves things after a dial through the first exit.
+    c.connection = connectTCP("127.0.0.1", relay.bindAddress.port);
+    c.holderConnId = "held";
+    c.holderInstance = instance;
+    c.holderConnectedAtMs = 100;
+    c.routeDialed = true;
+    c.activeRoute = "mullvad";
+    c.activeEgressLabel = "de";
+    c.activeEgressLocationId = "de-ber";
+    c.state = ConnectionState.connecting;
+
+    string reason;
+    try c.performRegistration();
+    catch (Exception e) reason = e.msg;
+    const claimDropped = c.holderConnId.length == 0;
+    c.avoidFailedRegistrationRoute(reason, false);
+    // Another network first: its success makes "de" the remembered route,
+    // which must not outweigh this network's own refusal.
+    const others = h.connect(cfg.host, cfg.routing);
+    h.refused = c.refusedRoutes;
+    const next = h.connect(cfg.host, cfg.routing);
+    h.refused = ["de-ber": 200, "ch-zrh": 100];
+    const allRefused = h.connect(cfg.host, cfg.routing);
+    gateEgressForHost(cfg.host, "ch-zrh");
+    h.refused = ["de-ber": 200];
+    const beforeSaslOnly = h.connect(cfg.host, cfg.routing, 6697, "implicit", true);
+    bool told;
+    IRCRawEvent event;
+    while (events.tryConsumeOne(event, Duration.zero))
+        if (event.text.canFind("did not let us in via Mullvad exit de")) told = true;
+
+    auto sameHost = cfg;
+    sameHost.nick = "me2";
+    c.updateConfig(sameHost);
+    const keptForHost = c.refusedRoutes.length == 1;
+    auto otherHost = cfg;
+    otherHost.host = "elsewhere.example.org";
+    c.updateConfig(otherHost);
+    const clearedForNewHost = c.refusedRoutes.length == 0;
+    c.routeDialed = false;
+    c.avoidFailedRegistrationRoute("Connection closed while dialing", false);
+    return [
+        Ircv3Check("a server that hangs up on our registration is named as the cause, not the relay",
+            reason == "Server closed the connection without replying"),
+        Ircv3Check("the exit it hung up on is avoided although the holder already dropped the claim",
+            claimDropped && next == ["ch"]),
+        Ircv3Check("and the user is told which exit was refused", told),
+        Ircv3Check("other networks on the host keep using that exit",
+            others == ["de"] && !isRouteBannedForHost(cfg.host, "de-ber")),
+        Ircv3Check("a server that refuses every exit is retried through the one refused longest ago",
+            allRefused == ["ch"]),
+        Ircv3Check("a refused exit still goes before one that demands SASL", beforeSaslOnly == ["de"]),
+        Ircv3Check("refusals last while the server address stays the same", keptForHost && clearedForNewHost),
+        Ircv3Check("an attempt whose dial never went through blames no exit", c.refusedRoutes.length == 0)
+    ];
+}
+
+/// The DigitalOcean last resort: dialed after everything else, and never for a
+/// user the host banned during a live session. `redis` is a disposable store
+/// for the durable half of that rule; null skips only those checks.
+version (FiberMlsWireHarness)
+Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
+    import core.sys.posix.stdlib : setenv, unsetenv;
+    enum host = "refusing.example.org";
+    enum label = "do-us-sfo";
+    const everyRoute = [RouteKind.mullvad, RouteKind.nordvpn, RouteKind.direct, RouteKind.digitalocean];
+    auto routing = testRouting(everyRoute.dup);
+    auto h = EgressPlanHarness.open(null);
+    scope(exit) h.close();
+    Ircv3Check[] checks;
+
+    // The pool line the deploy roles render, next to a configured NordVPN login.
+    const env = [
+        "IRCFIBER_DIGITALOCEAN_POOL": "socks5://do-us-sfo@192.0.2.61:1055#us|United States|San Francisco",
+        "IRCFIBER_NORDVPN_POOL": "socks5://nord-se@10.64.0.3:1080", "IRCFIBER_MULLVAD_POOL": "",
+        "IRCFIBER_NORDVPN_USERNAME": "nord-user", "IRCFIBER_NORDVPN_PASSWORD": "nord-pass"];
+    foreach (name, value; env) setenv(name.toStringz, value.toStringz, 1);
+    mullvadPoolLoaded = false;
+    loadMullvadPool();
+    foreach (name, _; env) unsetenv(name.toStringz);
+    auto loaded = mullvadPool;
+    checks ~= Ircv3Check("the last resort loads with its place and never gets NordVPN's login",
+        loaded.length == 2 && loaded[0].username == "nord-user" && loaded[1].label == label
+        && loaded[1].provider == RouteKind.digitalocean && loaded[1].host == "192.0.2.61"
+        && loaded[1].port == 1055 && !loaded[1].username.length && !loaded[1].password.length
+        && loaded[1].exitCity == "San Francisco");
+    mullvadPool = EgressPlanHarness.standardPool() ~ loaded[$ - 1];
+
+    string prefix;
+    HolderEntry held;
+    SessionSnapshot meta;
+    held.tag.egressLabel = label;
+    checks ~= Ircv3Check("engines do not advertise it, and a held session keeps its name",
+        supportedRoutingRoutes(null, prefix) == ["mullvad", "nordvpn", "direct"]
+        && restoredHeldRoute(held, meta) == "digitalocean");
+
+    h.failWith = ["de": "tls", "ch": "tls", "nord-se": "tls", "direct": "tcp"];
+    const inOrder = h.connect(host, routing);
+    checks ~= Ircv3Check("it is dialed only after every other permitted route failed",
+        inOrder == ["de", "ch", "nord-se", "direct", label] && h.used.kind == RouteKind.digitalocean
+        && h.used.label == label);
+    h.failWith = null;
+    checks ~= Ircv3Check("a working route is never passed over for it", h.connect(host, routing) == ["de"]);
+
+    // The dial itself: what the holder is told, and what a failure costs.
+    DialRequest sent;
+    DialResult refuse(DialRequest req, DialProgress, RouteKind, string) {
+        sent = req;
+        throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1");
+    }
+    auto holder = new HolderClient("fixture", "tcp://127.0.0.1:1");
+    foreach (name; ["nord-se", label]) foreach (i; 0 .. 3) {
+        auto p = h.proxy(name);
+        DialResult dr;
+        try happyEyeballsConnectWithProxy(holder, DialTag.init, host, 6697, "implicit",
+            RouteCandidate(p.provider, p, "", slotBanKey(p)), routing, null, dr, &refuse);
+        catch (DialFailedException) {}
+    }
+    checks ~= Ircv3Check("the holder gets a provider name it accepts, the real label and no login",
+        sent.hasProxy && sent.proxy.provider == "mullvad" && sent.tag.egressLabel == label
+        && sent.proxy.host == "192.0.2.61" && !sent.proxy.username.length && !sent.proxy.password.length);
+    checks ~= Ircv3Check("unreachable hosts take other exits out of service, never the last one",
+        h.proxy("nord-se").deadUntilMs > 0 && h.proxy(label).deadUntilMs == 0);
+    h.proxy("nord-se").deadUntilMs = h.proxy("nord-se").failCount = 0;
+
+    foreach (key; ["de-ber", "ch-zrh", "slot:nord-se"]) banEgressForHost(host, key);
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    PersistentIRCClient client(string owner, string at = host) {
+        NetworkConfig cfg;
+        cfg.id = randomUUID();
+        cfg.name = "Last resort fixture";
+        cfg.host = at;
+        cfg.routing = routing;
+        return new PersistentIRCClient(cfg, events, redis, "", parseUUID(owner));
+    }
+    enum mine = "550e8400-e29b-41d4-a716-446655440010", theirs = "550e8400-e29b-41d4-a716-446655440011";
+    auto me = client(mine);
+    me.activeRoute = "direct";
+    me.applyRegistrationRefusal("You are banned from this server");
+    h.bannedInSession = me.bannedInSession();
+    checks ~= Ircv3Check("addresses refused at sign-on lead to it right away",
+        me.throttledUntil == 0 && h.connect(host, routing) == [label]);
+
+    me.observed001AtMs = unixMsNow();
+    me.handleServerError("Closing Link: me[192.0.2.1] (K-Lined: spam)");
+    h.bannedInSession = me.bannedInSession();
+    checks ~= Ircv3Check("a ban during a live session closes it to that user, who waits instead",
+        h.bannedInSession && h.connect(host, routing).length == 0 && h.failed !is null
+        && me.throttledUntil > unixMsNow());
+    hostEgressBanUntil = null;
+    h.failWith = ["de": "tls", "ch": "tls", "nord-se": "tls", "direct": "tcp"];
+    checks ~= Ircv3Check("that user still moves between every other route",
+        h.connect(host, routing) == ["de", "ch", "nord-se", "direct"]);
+
+    // A server that hangs up on or ignores every sign-on without a reason, at
+    // the pace retries slow to: one address per attempt, an hour apart.
+    h.failWith = null;
+    h.bannedInSession = false;
+    gRouteMemory = RouteMemory.init;
+    auto stuck = client(theirs);
+    string[] walked;
+    foreach (attempt; 0 .. 5) {
+        walked ~= h.connect(host, routing);
+        stuck.routeDialed = true;
+        stuck.activeEgressLocationId = h.used.locationId;
+        stuck.avoidFailedRegistrationRoute(attempt == 2 ? "Registration timeout: 001 not received"
+            : "Server closed the connection during registration", false);
+        foreach (ref at; stuck.refusedRoutes) at -= 60 * 60 * 1000L;
+        hostEgressBanUntil = null; // host-wide bans for silence last 15 minutes
+        dropOldRefusals(stuck.refusedRoutes, unixMsNow());
+        h.refused = stuck.refusedRoutes;
+    }
+    checks ~= Ircv3Check("hourly retries work through every address and end at it",
+        walked == ["de", "ch", "nord-se", "direct", label]);
+    foreach (ref at; stuck.refusedRoutes) at -= HOST_EGRESS_BAN_MS;
+    dropOldRefusals(stuck.refusedRoutes, unixMsNow());
+    h.refused = stuck.refusedRoutes;
+    checks ~= Ircv3Check("half a day later the other addresses get their turn again first",
+        h.refused.length == 0 && h.connect(host, routing) != [label]);
+
+    if (redis !is null) {
+        const ttl = redis.getDb().ttl(me.sessionBanKey());
+        checks ~= Ircv3Check("Reconnect, an engine swap and a re-added network find the ban",
+            client(mine).bannedInSession() && client(mine, "REFUSING.example.org.").bannedInSession()
+            && ttl > SESSION_BAN_SECS - 60 && ttl <= SESSION_BAN_SECS);
+        checks ~= Ircv3Check("it is held against that user on that host only",
+            !client(theirs).bannedInSession() && !client(mine, "elsewhere.example.org").bannedInSession());
+        redis.getDb().del(me.sessionBanKey());
+        auto cutOff = client(theirs);
+        cutOff.redis = new RedisStorage("127.0.0.1", 1);
+        cutOff.redis.connect();
+        checks ~= Ircv3Check("an unreadable record counts as a ban", cutOff.bannedInSession());
+    }
+    auto moved = me.config;
+    moved.host = "elsewhere.example.org";
+    me.updateConfig(moved);
+    checks ~= Ircv3Check("a different server starts clean", !me.sessionBan);
+    return checks;
 }
 
 @("native routes: configured tier beats remembered VPN, fallback never carries the reservation")
@@ -3395,7 +3871,7 @@ unittest {
     auto channel = EngineEventChannel.create();
     scope(exit) channel.close();
     auto c = new PersistentIRCClient(cfg, channel);
-    c.holderConnId = "fixture";
+    c.routeDialed = true;
     c.activeRoute = "ipv6";
     c.activeLocalIp = "2001:db8:1234:5678:a516:4466:5544:123";
     c.activeEgressLocationId = "ipv6:" ~ c.activeLocalIp;
@@ -4587,6 +5063,9 @@ private final class ConnectionServicesHost : ServicesHost {
     bool ownChannelStatus(string channel, out string prefixes) {
         return c.ownChannelStatus(channel, prefixes);
     }
+
+    /// The Fiber-managed network (services accounts are provisioned by the gateway).
+    bool managedNetwork() { return c.config.host == DEFAULT_FIBER_HOST; }
 }
 
 /// Whether the user renaming away from a tracked DM nick is the person that
@@ -5459,6 +5938,176 @@ struct ClientMemoryCounters {
     ulong ordinaryMetaPublishers;
 }
 
+// ── Last-client away (step 6.4, Messenger) ───────────────────────────────────
+// The engine is the one writer per IRC connection of automatic AWAY state.
+// The gateway counts live web/bouncer clients into per-account leases
+// (`irc:away:clients:<userId>`); the 10 s snapshot pass samples each owner's
+// lease once and drives every connected network through decideAwayAction.
+// Manual AWAY always wins: while awaySource is manual the engine emits
+// zero automatic writes, even when the manual text is literally "Away".
+
+/// Who owns our current IRC away state. Tracked, never guessed from text.
+enum AwaySource : byte {
+    none,   // present (or no away set by anyone)
+    manual, // a person typed AWAY, or a pre-contract snapshot restored away
+    idle,   // engine set `AWAY :Away` while only idle clients remain
+    closed, // engine set the closed-state text after the last client left
+}
+
+/// Presence of live clients for one account, sampled from the lease set by
+/// `ircfiber.redis.away_leases` (or the contract-identical fallback in
+/// `ircfiber.engine.state` until that module lands): unknown (no `seen`
+/// sentinel — tracking never observed a departure, never means "everyone
+/// left"), active (any web-active or bouncer client), idle (only idle web
+/// tabs), empty (no live lease).
+enum AwayLeaseState : byte {
+    unknown,
+    active,
+    idle,
+    empty,
+}
+
+/// Two `empty` samples confirm a departure only when this far apart. Absorbs
+/// gateway/engine reloads and the grace window after the final client leaves.
+enum long AWAY_EMPTY_CONFIRM_MS = 10_000;
+
+/// Text the engine sets while only idle clients remain.
+enum string AWAY_IDLE_TEXT = "Away";
+
+/// Closed-state policy for one account: the account opt-out plus the
+/// resolved closed text (saved bncAwayMessage, falling back to "Away").
+struct AwayPolicy {
+    bool markAwayWhenClosed = true;
+    string closedText = AWAY_IDLE_TEXT;
+}
+
+/// What one lease sample means for one connection. `write` emits `line` on
+/// the wire now and adopts `source`; `adoptOnly` changes ownership without a
+/// wire line (idle → closed with identical text); `stampStreak` records the
+/// first empty sample; `clearStreak` drops a pending absence. publish and META
+/// updates are the caller's job: only `write` and server numerics change
+/// effective state.
+struct AwayAction {
+    bool write;
+    string line;
+    AwaySource source;
+    bool adoptOnly;
+    bool stampStreak;
+    bool clearStreak;
+}
+
+/// Pure policy: what should this connection's away state do given one lease
+/// sample. `emptyFirstSeenMs` is the client's pending-absence timestamp (0 =
+/// none); `nowMs` is injected so tests drive the two-sample rule with a
+/// controlled clock. Never touches the wire, the clock or preferences.
+AwayAction decideAwayAction(AwayLeaseState lease, AwaySource source, bool isAway,
+        string awayMessage, long emptyFirstSeenMs, long nowMs, AwayPolicy policy) {
+    AwayAction noop;
+    final switch (lease) {
+        case AwayLeaseState.unknown:
+            // Tracking never observed a departure: change nothing, drop any
+            // pending absence, retry next pass.
+            noop.clearStreak = true;
+            return noop;
+        case AwayLeaseState.active:
+            // Someone is back (or was here all along): automatic state goes
+            // with a bare AWAY; manual state is never touched.
+            noop.clearStreak = true;
+            if (source != AwaySource.idle && source != AwaySource.closed)
+                return noop;
+            if (!isAway) {
+                noop.adoptOnly = true;
+                noop.source = AwaySource.none;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY";
+            noop.source = AwaySource.none;
+            return noop;
+        case AwayLeaseState.idle:
+            // Only idle tabs remain: `AWAY :Away`, unless a person owns it.
+            noop.clearStreak = true;
+            if (source == AwaySource.manual)
+                return noop;
+            if (isAway && awayMessage == AWAY_IDLE_TEXT) {
+                if (source == AwaySource.idle)
+                    return noop;
+                // Closed text that reads exactly "Away": ownership changes,
+                // the wire line would be identical, so adopt silently.
+                noop.adoptOnly = true;
+                noop.source = AwaySource.idle;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY :" ~ AWAY_IDLE_TEXT;
+            noop.source = AwaySource.idle;
+            return noop;
+        case AwayLeaseState.empty:
+            // No live lease. A single sample proves nothing (reloads,
+            // races): stamp the first, act only on a second at least
+            // AWAY_EMPTY_CONFIRM_MS later.
+            if (emptyFirstSeenMs == 0) {
+                noop.stampStreak = true;
+                return noop;
+            }
+            if (nowMs - emptyFirstSeenMs < AWAY_EMPTY_CONFIRM_MS)
+                return noop;
+            if (source == AwaySource.manual)
+                return noop;
+            if (!policy.markAwayWhenClosed) {
+                // Opt-out: the closed state never applies; an automatic
+                // state still clears like an active lease would.
+                noop.clearStreak = true;
+                if (source != AwaySource.idle && source != AwaySource.closed)
+                    return noop;
+                if (!isAway) {
+                    noop.adoptOnly = true;
+                    noop.source = AwaySource.none;
+                    return noop;
+                }
+                noop.write = true;
+                noop.line = "AWAY";
+                noop.source = AwaySource.none;
+                return noop;
+            }
+            const closed = policy.closedText.length ? policy.closedText : AWAY_IDLE_TEXT;
+            if (isAway && awayMessage == closed) {
+                if (source == AwaySource.closed)
+                    return noop;
+                // Identical text, new ownership: no wire line.
+                noop.adoptOnly = true;
+                noop.source = AwaySource.closed;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY :" ~ closed;
+            noop.source = AwaySource.closed;
+            return noop;
+    }
+}
+
+/// Restores away ownership from a held-session snapshot. Old snapshots
+/// predate the field ("" here): those count as manual when away, matching
+/// the rule that only the engine ever tags idle/closed.
+AwaySource restoreAwaySource(string stored, bool away) pure nothrow {
+    switch (stored) {
+        case "none": return AwaySource.none;
+        case "manual": return AwaySource.manual;
+        case "idle": return AwaySource.idle;
+        case "closed": return AwaySource.closed;
+        default: return away ? AwaySource.manual : AwaySource.none;
+    }
+}
+
+private string awaySourceName(AwaySource s) pure nothrow {
+    final switch (s) {
+        case AwaySource.none: return "none";
+        case AwaySource.manual: return "manual";
+        case AwaySource.idle: return "idle";
+        case AwaySource.closed: return "closed";
+    }
+}
+
 /// Persistent IRC client with auto-reconnect and IRCv3 support.
 final class PersistentIRCClient {
     private {
@@ -5495,9 +6144,19 @@ final class PersistentIRCClient {
         HolderEntry        pendingHolderGap;
         bool[string]       gapNamesPending;
         bool               gapRefreshPending;
+        // Re-arms of a handled generation whose membership stays unknown:
+        // bounded and spaced so unjoinable wanted channels cannot turn the
+        // per-iteration recovery check into a NAMES/WHO/history flood.
+        long               gapRearmGeneration;
+        int                gapRearmCount;
+        long               gapRearmAtMs;
         bool               gapReplayUncertain;
         string             lastHolderCloseReason;
         long               lastHolderClosedAtMs;
+        /// This attempt's dial went through, so activeEgress* name the route
+        /// it took. holderConnId cannot tell once the attempt has failed: the
+        /// claim is dropped as soon as the holder reports the socket closed.
+        bool               routeDialed;
 
         /// unix-ms when the current registration handshake began (≈ TCP
         /// connect). The JOIN-throttle window is measured from there, and
@@ -5620,6 +6279,21 @@ final class PersistentIRCClient {
         string              forcedFromNick;
         bool                isAway = false;
         string              awayMessage;
+        /// Who owns the current away state (step 6.4, Messenger last-client
+        /// away). Ordinary raw AWAY writes (including manual bouncer input)
+        /// set manual/none; engine automatic writes tag idle/closed at the
+        /// actual write; 305 resets to none. Manual wins even when its text
+        /// is literally "Away": ownership is tracked, never guessed from text.
+        AwaySource          awaySource = AwaySource.none;
+        /// First unix-ms an `empty` lease sample was seen for this network's
+        /// owner; 0 = no pending absence. A second consecutive sample at
+        /// least AWAY_EMPTY_CONFIRM_MS later confirms the departure (this
+        /// absorbs gateway/engine reloads). Reset on any non-empty sample,
+        /// failed read, unknown tracking or unavailable ownership.
+        long                awayEmptyFirstSeenMs;
+        /// A completed empty transition needs no more preferences reads until
+        /// the account becomes active, idle or untracked again.
+        bool                awayEmptySettled;
         string[string]      channelState;
         string[string]      channelTopics;
         string[][string]    channelUsers;
@@ -5933,6 +6607,10 @@ final class PersistentIRCClient {
         // Ownership metadata is independent of the saved connection's IID.
         import std.uuid : UUID;
         UUID                ownerId;
+        /// Processor shard this owner's events queue on (shardKeyOf in processor.d).
+        size_t              processorShard;
+        /// Drops a flooding channel's chatter while that shard is near full.
+        ChatterShedder      chatterShedder;
         /// Browser IP forwarded via WEBIRC on the fiber network ("" = none).
         string              clientIp;
         // Smart routing: Redis access for failure reporting + reassignment detection.
@@ -5955,6 +6633,14 @@ final class PersistentIRCClient {
         /// This client's temporary preference after one established exit loss.
         string              avoidEgressLabel;
         long                avoidUntilMs;
+        /// When this network's server last hung up on or ignored a
+        /// registration, by egress key. Not in hostEgressBanUntil, which every
+        /// network on the host shares: a hang-up can be about this network's
+        /// own settings (plain text on a TLS port, a wrong password).
+        long[string]        refusedRoutes;
+        /// This host banned the user during a live session of this client; the
+        /// durable record is RedisKeys.egressSessionBan.
+        bool                sessionBan;
         /// Full proxy host that won (e.g. "tailscale-mullvad-de:1055").
         string              activeEgressHost;
         /// Resolved Tailnet IP of the active proxy (e.g. "100.117.47.8").
@@ -5978,7 +6664,7 @@ final class PersistentIRCClient {
         /// Renewed at registration; succeeds only through
         /// `completeEgressTrialOnPong` (a PING sent after the sustain window,
         /// answered); any other end is `settleEgressTrialOnEnd` (failure, or
-        /// abort on an engine stop). Survives a hot swap via the session
+        /// abort on a stop or registration refusal). Survives a hot swap via the session
         /// snapshot. The admission store fences every outcome.
         string              egressTrialToken;
         EgressEndpointRef   egressTrialExit;
@@ -5986,6 +6672,7 @@ final class PersistentIRCClient {
         /// window while this engine owns the trial; 0 = none yet. Only its
         /// matching PONG proves the session is alive end to end.
         long                egressTrialProbeSentMs;
+        bool                egressTrialRefused;
         /// Remote IP the Happy Eyeballs race actually connected to (e.g.
         /// "2001:6b0:e:2a18::120" for an AAAA winner). The family of this
         /// address is the only reliable "did we use IPv6" signal — the
@@ -6089,6 +6776,7 @@ final class PersistentIRCClient {
         this.redis        = redisStore;
         this.serverId     = sid;
         this.ownerId      = owner;
+        this.processorShard = shardIndexOf(owner == UUID.init ? cfg.id.toString() : owner.toString());
         this.nativeSocketId = randomUUID().toString();
         // Never park: Duration.zero = retry forever at the 6 h tier (tiers/caps/jitter unchanged). The reconnect_gave_up path below is retained but unreachable unless a future cap returns.
         this.backoff      = new ExponentialBackoff(3.seconds, RECONNECT_MAX_DELAY_SECS.seconds, 0, Duration.zero);
@@ -6378,6 +7066,7 @@ final class PersistentIRCClient {
         s.sessionNick = sessionNick;
         s.isAway = isAway;
         s.awayMessage = awayMessage;
+        s.awaySource = awaySourceName(awaySource);
         s.ackedCaps = getAckedCaps();
         s.capValues = getCapValues();
         s.queryBuffers = queryBuffers.dup;
@@ -6625,6 +7314,11 @@ final class PersistentIRCClient {
         if (s.sessionNick.length) sessionNick = s.sessionNick;
         isAway = s.isAway;
         awayMessage = s.awayMessage;
+        // Old snapshots predate the field (""): those count as manual when
+        // away, since only this engine ever tags idle/closed.
+        awaySource = restoreAwaySource(s.awaySource, s.isAway);
+        awayEmptyFirstSeenMs = 0;
+        awayEmptySettled = false;
         foreach (cap; s.ackedCaps) ackedCaps[cap] = true;
         queryBuffers = s.queryBuffers.dup;
         queryAccounts = s.queryAccounts.dup;
@@ -7003,6 +7697,7 @@ final class PersistentIRCClient {
             case "ipv6": kind = RouteKind.ipv6; break;
             case "mullvad": kind = RouteKind.mullvad; break;
             case "nordvpn": kind = RouteKind.nordvpn; break;
+            case "digitalocean": kind = RouteKind.digitalocean; break;
             default: blocked("invalid frozen maintenance provider"); return;
         }
         if (kind == RouteKind.ipv6 && (nativeIpv6.length == 0
@@ -7142,6 +7837,7 @@ final class PersistentIRCClient {
             case "ipv6": candidate.kind = RouteKind.ipv6; candidate.sourceAddress = frozenNativeIpv6; break;
             case "mullvad": candidate.kind = RouteKind.mullvad; break;
             case "nordvpn": candidate.kind = RouteKind.nordvpn; break;
+            case "digitalocean": candidate.kind = RouteKind.digitalocean; break;
             default: throw new RoutingPolicyBlockedException("maintenance_affinity_blocked", "unknown frozen provider");
         }
         if (frozenSlot.length) withPoolLock({
@@ -7180,7 +7876,7 @@ final class PersistentIRCClient {
             foreach (ref proxy; mullvadPool) if (proxy.label == req.tag.egressLabel) {
                 ready = proxy.state == "ready" && proxy.host == req.proxy.host
                     && proxy.port == req.proxy.port
-                    && routeToken(proxy.provider) == req.proxy.provider;
+                    && holderProvider(proxy.provider) == req.proxy.provider;
                 endpoint = exitRef(&proxy);
                 break;
             }
@@ -7395,21 +8091,70 @@ final class PersistentIRCClient {
         pendingHolderGap.meta = Json.undefined;
         if (partialLost || generation > lastGapHandled || generation == 0) {
             invalidateHolderGapState();
+            if (!gapNamesPending.length) {
+                // Membership is unknown and no refresh is queued: the
+                // invalidating pass found channelState already empty, or a
+                // rebind re-invalidated before any 353/366 rebuilt it.
+                // Re-probe what the config wants instead of ACKing a loss
+                // we never repaired. An acknowledged generation with zero
+                // refresh elicits no 353/366, channelState stays empty, and
+                // every later gap ACKs the same empty set forever
+                // (production gap_rebind: 3 GAP_ACKs, 0 NAMES while history
+                // recovery on the same session worked).
+                foreach (chan; unrecordedWantedChannels()) gapNamesPending[chan] = true;
+            }
             logJsonMap("error", "connection", "Holder delivery gap: NAMES cannot restore missing messages",
                 ["event": "holder_delivery_gap", "networkId": config.id.toString(),
                  "holderId": entry.id, "gapGeneration": generation.to!string,
                  "droppedBytes": entry.droppedBytes.to!string, "droppedLines": entry.droppedLines.to!string,
                  "deliveryAmbiguous": entry.deliveryAmbiguous.to!string,
                  "servicesAccountState": "unknown", "rosterEntries": "0",
+                 "namesPending": gapNamesPending.length.to!string,
                  "replayBatches": openBatches.length.to!string]);
             emitLog("error", "Holder delivery gap: messages may be missing; membership and authentication are unverified. Requesting NAMES and supported server history.");
             lastGapHandled = generation;
+        }
+        // The last refresh may have died with a replaced relay stream (or on
+        // a dead one): its generation is handled and ACKed, so nothing above
+        // re-arms it. If membership is still unknown, re-arm the refresh so
+        // a later pass re-emits NAMES + history on the live stream instead of
+        // considering the loss repaired. This runs on every event-loop pass,
+        // and membership never arrives for unjoinable channels, so each
+        // generation gets at most GAP_REARM_LIMIT re-arms, the first
+        // GAP_REARM_FIRST_MS after its refresh and each later one twice as far.
+        enum GAP_REARM_LIMIT = 3;
+        enum long GAP_REARM_FIRST_MS = 10_000;
+        if (!channelState.length && !confirmedMembership.length && lastGapHandled > 0
+                && !gapRefreshPending) {
+            const now = unixMsNow();
+            if (gapRearmGeneration != lastGapHandled) {
+                gapRearmGeneration = lastGapHandled;
+                gapRearmCount = 0;
+                gapRearmAtMs = now + GAP_REARM_FIRST_MS;
+            } else if (gapRearmCount < GAP_REARM_LIMIT && now >= gapRearmAtMs) {
+                if (!gapNamesPending.length)
+                    foreach (chan; unrecordedWantedChannels()) gapNamesPending[chan] = true;
+                if (gapNamesPending.length) {
+                    gapRefreshPending = true;
+                    ++gapRearmCount;
+                    gapRearmAtMs = now + (GAP_REARM_FIRST_MS << gapRearmCount);
+                }
+            }
         }
         if (state != ConnectionState.connected || unixMsNow() < nextGapAckAtMs) return;
         if (!gapRefreshPending && generation > 0 && generation <= lastGapAcknowledged) return;
         nextGapAckAtMs = unixMsNow() + 1000;
         if (gapRefreshPending) {
-            foreach (channel; gapNamesPending.byKey) sendRaw("NAMES " ~ channel);
+            foreach (channel; gapNamesPending.byKey) {
+                // A previous probe's unanswered 366 must not coalesce this
+                // generation's re-baseline away: each recovery emits its own
+                // NAMES. (Production gap_rebind: the first recovery's NAMES
+                // went nowhere on a dead relay yet stayed outstanding, so
+                // every later generation's identical re-probe was suppressed
+                // while GAP_ACKs kept flowing.)
+                forgetOptionalRead("NAMES " ~ channel);
+                sendRaw("NAMES " ~ channel);
+            }
             requestSelfWho();
             startHistoryRecovery();
             gapRefreshPending = false;
@@ -8628,6 +9373,7 @@ final class PersistentIRCClient {
         egressTrialToken = "";
         egressTrialExit = EgressEndpointRef.init;
         egressTrialProbeSentMs = 0;
+        egressTrialRefused = false;
     }
 
     /// The trial session registered: start the store's sustain clock (first
@@ -8638,11 +9384,11 @@ final class PersistentIRCClient {
         if (egressTrialToken.length == 0) return;
         const r = renewTrial(egressTrialExit, egressTrialToken);
         if (r == "ok") {
-            emitLog("info", "Registered via VPN exit " ~ egressTrialExit.label ~ " during its recovery trial; "
+            emitLog("info", "Registered via " ~ exitName(egressTrialExit.label) ~ " during its recovery trial; "
                 ~ "the exit takes new connections again only if this session stays registered for "
                 ~ (EGRESS_TRIAL_SUSTAIN_MS / 1000).to!string ~ "s and then answers a keepalive PING.");
         } else if (r == "stale") {
-            emitLog("info", "The recovery trial of VPN exit " ~ egressTrialExit.label
+            emitLog("info", "The recovery trial of " ~ exitName(egressTrialExit.label)
                 ~ " was cancelled or expired; this session continues but does not count as a trial.");
             clearEgressTrial();
         }
@@ -8668,7 +9414,7 @@ final class PersistentIRCClient {
         const label = egressTrialExit.label;
         const r = settleTrial(egressTrialExit, egressTrialToken, EgressTrialOutcome.success, "");
         if (r == "ok") {
-            emitLog("info", "VPN exit " ~ label ~ " passed its recovery trial (registered "
+            emitLog("info", exitName(label) ~ " passed its recovery trial (registered "
                 ~ (EGRESS_TRIAL_SUSTAIN_MS / 1000).to!string ~ "s, keepalive answered) and takes new connections again.");
             announceEgressRecovery(label, nowMsSafe());
             clearEgressTrial();
@@ -8685,14 +9431,15 @@ final class PersistentIRCClient {
     /// Settles a trial that did not complete while its session lived: the
     /// session ended (or was superseded) without an answered post-window
     /// probe, so the exit is not proven — uptime alone never heals it. An
-    /// engine stop releases the claim without penalty; anything else is a
-    /// failed trial (next cooldown). Never called for a hot-swap detach.
+    /// engine stop or explicit registration refusal releases the claim
+    /// without penalty. A silent loss still fails the trial.
     private void settleEgressTrialOnEnd(long uptimeMs, bool stopping) nothrow {
         if (egressTrialToken.length == 0) return;
         const token = egressTrialToken;
         const exit = egressTrialExit;
+        const refused = egressTrialRefused;
         clearEgressTrial();
-        if (stopping) {
+        if (stopping || refused) {
             settleTrial(exit, token, EgressTrialOutcome.abort, "");
             return;
         }
@@ -8917,6 +9664,7 @@ final class PersistentIRCClient {
         const oldServices = effectiveServices();
         const previouslyDisabled = config.disabledChannels;
         syncUserFlood(unixMsNow());
+        if (cfg.host != config.host) { refusedRoutes = null; sessionBan = false; }
         config = cfg;
         syncUserFlood(unixMsNow());
         markMetaDirty();
@@ -8947,7 +9695,13 @@ final class PersistentIRCClient {
 
     /// Owner UUID exposed for the manager / session snapshot, not allocation.
     @property UUID getOwnerId() const { return ownerId; }
-    void setOwnerId(UUID uid) { ownerId = uid; }
+    void setOwnerId(UUID uid) {
+        if (uid != ownerId) {
+            awayEmptyFirstSeenMs = 0;
+            awayEmptySettled = false;
+        }
+        ownerId = uid;
+    }
 
     /// Reserved address for this saved connection on this engine's pool.
     /// Missing/malformed IID or prefix means no native candidate, never a
@@ -8963,24 +9717,56 @@ final class PersistentIRCClient {
         return ipv6ForConnection(prefix, config.ipv6Iid);
     }
 
-    private bool hasAllowedAlternative(string banKey, bool unauthenticated = false) {
+    private bool hasAllowedAlternative(string banKey, bool unauthenticated = false, bool mayRetarget = true) {
         const source = nativeIpv6Prefix(holder).length ? resolveIpv6Bind() : "";
-        return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source);
+        return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source,
+            mayRetarget, bannedInSession());
     }
 
-    /// Avoid a selected but silently filtered transport only for the existing
-    /// inferred-ban window and only when another permitted route can serve it.
+    private string sessionBanKey() const {
+        return RedisKeys.egressSessionBan(ownerId.toString(), canonicalHost(config.host));
+    }
+
+    /// Has this host banned the user during a live session? Then the last
+    /// resort is not theirs to use, however they got here: Reconnect, an engine
+    /// swap and a re-added network all find the record. Unreadable means yes.
+    private bool bannedInSession() {
+        if (sessionBan || redis is null) return sessionBan;
+        try return redis.getDb().exists(sessionBanKey());
+        catch (Exception) return true;
+    }
+
+    private void rememberSessionBan(string text) {
+        sessionBan = true;
+        logJsonMap("warn", "connection", "Banned during a live session — last-resort exit withheld",
+            ["network": config.name, "host": config.host, "message": text, "event": "egress_session_ban"]);
+        if (redis is null) return;
+        try redis.getDb().setEX(sessionBanKey(), SESSION_BAN_SECS, text);
+        catch (Exception e) logWarn("Session ban for %s not persisted: %s", config.name, e.msg);
+    }
+
+    /// Avoid a route that dialed but did not register, when another permitted
+    /// route can serve this network (see dropOldRefusals). A route that went
+    /// silent is also avoided by every network on the host, for the shorter
+    /// inferred-ban window.
     private void avoidFailedRegistrationRoute(string failure, bool hadServerError) {
-        if (isShutdownRequested || detachedForHotSwap || hadServerError || holderConnId.length == 0) return;
+        if (isShutdownRequested || detachedForHotSwap || hadServerError || !routeDialed) return;
         const lower = failure.toLower();
-        if (!(lower.canFind("registration timeout") || lower.canFind("closed")
+        const hungUp = lower.canFind("closed");
+        if (!(hungUp || lower.canFind("registration timeout")
                 || lower.canFind("connection reset") || lower.canFind("broken pipe")
                 || lower.canFind("transport dead") || lower.canFind("transport not alive"))) return;
         const key = activeEgressKey();
-        if (!hasAllowedAlternative(key, config.sasl == SASLMechanism.none)) return;
-        banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
+        if (!hasAllowedAlternative(key, config.sasl == SASLMechanism.none, !hungUp)) return;
+        refusedRoutes[key] = unixMsNow();
+        if (!hungUp) banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
         routingFallbackReason = key ~ " [pre-registration transport]: " ~ failure;
         throttledUntil = 0;
+        emitLog("info", config.host ~ " did not let us in via " ~ egressVia()
+            ~ " and gave no reason; that address may be banned there — retrying through a different exit.");
+        logJsonMap("warn", "connection", "Registration failed without a reason — failing over to another egress",
+            ["network": config.name, "host": config.host, "egress": key, "message": failure,
+             "event": "silent_refusal_failover"]);
     }
 
     // ── Connection loop ───────────────────────────────────────────────────────
@@ -8999,6 +9785,9 @@ final class PersistentIRCClient {
         // repeating errors are deduped via failureReasons + buildFailureSummary
         // on the next successful connect.
         string lastEmittedReason;
+        // Set while this network waits for a free NordVPN seat: the user is
+        // told once per wait, not on every re-check.
+        bool awaitingNordSeat;
 
         // Bug 3 fix (Jul 8 2026): the engine previously ignored
         // `config.disabled` once the network was already loaded. An admin
@@ -9037,6 +9826,7 @@ final class PersistentIRCClient {
             const attemptedEndpoint = config.selectedBncServer();
             lastHolderCloseReason = "";
             lastHolderClosedAtMs = 0;
+            routeDialed = false;
             // How long the session that just ended stayed registered; -1
             // until measured. Only a stable session resets the backoff.
             long sessionUptimeMs = -1;
@@ -9055,6 +9845,7 @@ final class PersistentIRCClient {
                     wasEverConnected = true;
                     lastEmittedReason = "";
                     lastDisconnectReason = "";
+                    awaitingNordSeat = false;
 
                     if (failureReasons.length > 0) {
                         auto summaryEvt          = IRCRawEvent(config.name, "CONNECT");
@@ -9085,6 +9876,7 @@ final class PersistentIRCClient {
                 try { errMsg = e.msg; } catch (Throwable) { errMsg = "unknown throwable"; }
                 if (holderConnId.length && !hadServerError && !isShutdownRequested
                         && recoverHolderRelay()) continue;
+                if (!waitsForNordSeat(e)) awaitingNordSeat = false;
                 if (holderGenerationLost && maintenanceActive()) {
                     // Planned process loss is not an egress health signal.
                     lastDisconnectReason = hadServerError ? lastErrorText : errMsg;
@@ -9096,6 +9888,44 @@ final class PersistentIRCClient {
                         if (isShutdownRequested) break;
                         sleep(100.msecs);
                     }
+                    continue;
+                }
+                // An unavailable Nord ledger stays refused account-wide until
+                // a fenced maintenance step (re)activates it, which can take
+                // hours. Park on a slow fixed cadence instead of the 5 s
+                // holder-outage loop; still no backoff growth, ban or report.
+                if (parksForNordCapacity(e)) {
+                    logJsonMap("warn", "connection", "Nord capacity unavailable — retrying in 60s",
+                        ["network": config.name, "host": config.host, "err": errMsg,
+                         "event": "nord_capacity_retry"]);
+                    emitLog("error", "Nord capacity unavailable — retrying in 60s");
+                    state = ConnectionState.waiting_to_retry;
+                    backoff.reset();
+                    emitZeroRetryStatus();
+                    foreach (_; 0 .. 600) {
+                        if (isShutdownRequested) break;
+                        sleep(100.msecs);
+                    }
+                    continue;
+                }
+                // A full ledger: every other permitted route already failed or
+                // is closed here, so a free Nord seat is the way in. Say so
+                // once per wait, then wait for the seat instead of re-dialing
+                // on the 5 s holder-outage cadence. No backoff growth or ban.
+                if (waitsForNordSeat(e)) {
+                    if (!awaitingNordSeat) {
+                        awaitingNordSeat = true;
+                        logJsonMap("warn", "connection", "Nord seats full — waiting for one to free",
+                            ["network": config.name, "host": config.host, "err": errMsg,
+                             "event": "nord_capacity_wait"]);
+                        emitLog("error", "Can't reach " ~ config.host ~ " right now: the other routes "
+                            ~ "allowed for this network are banned or unavailable there, and all NordVPN "
+                            ~ "sessions are in use. Reconnecting as soon as one frees up.");
+                    }
+                    state = ConnectionState.waiting_to_retry;
+                    backoff.reset();
+                    emitZeroRetryStatus();
+                    waitForNordSeat();
                     continue;
                 }
                 // Holder outage: not a network failure and not this network's
@@ -9534,6 +10364,29 @@ final class PersistentIRCClient {
         }
     }
 
+    /// Waits for a free seat on the Nord ledger: re-reads it every 5 s and
+    /// returns once it holds fewer than NORD_LEDGER_SEATS reservations, or
+    /// after 60 s so bans and policy are planned again with fresh state. An
+    /// unreadable ledger just waits the 60 s out.
+    private void waitForNordSeat() {
+        foreach (tick; 1 .. 601) {
+            if (isShutdownRequested) return;
+            sleep(100.msecs);
+            if (tick % 50 == 0) {
+                const occupied = nordSeatsOccupied();
+                if (occupied >= 0 && occupied < NORD_LEDGER_SEATS) return;
+            }
+        }
+    }
+
+    /// Reservations on the Nord ledger, or -1 when it cannot be read.
+    private long nordSeatsOccupied() nothrow {
+        import ircfiber.irc.nord_capacity : nordReservations;
+        if (redis is null) return -1;
+        try return cast(long) nordReservations(redis.getDb()).length;
+        catch (Exception) return -1;
+    }
+
     /// W1-T01: build a structured FailInfo from a disconnect reason
     /// string + the engine's `lastErrorText` and publish a
     /// `CONNECTION_FAIL` event. Called from `handleDisconnection()`
@@ -9933,15 +10786,17 @@ final class PersistentIRCClient {
             auto tag = DialTag(config.id.toString(), ownerId.toString(), config.name, "");
             const now = unixMsNow();
             if (now >= avoidUntilMs) { avoidEgressLabel = ""; avoidUntilMs = 0; }
+            dropOldRefusals(refusedRoutes, now);
             if (maintenanceActive()) {
                 connection = dialFrozenRoute(holder, tag, tlsMode, &onDialEvent, used, dr, &ownedDial);
             } else {
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
                     config.routing, config.sasl == SASLMechanism.none,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
-                    &mayDial, &ownedDial);
+                    &mayDial, &ownedDial, refusedRoutes, bannedInSession());
             }
             holderConnId = dr.id;
+            routeDialed = true;
             holderInstance = dr.instance;
             holderConnectedAtMs = dr.connectedAtMs;
             observed001AtMs = 0;
@@ -9950,6 +10805,8 @@ final class PersistentIRCClient {
             pendingHolderGap = HolderEntry.init;
             gapNamesPending = null;
             gapRefreshPending = false;
+            gapRearmGeneration = gapRearmAtMs = 0;
+            gapRearmCount = 0;
             gapReplayUncertain = false;
             activeEgressLabel = used.label;
             activeEgressHost = used.host;
@@ -10254,6 +11111,7 @@ final class PersistentIRCClient {
             || (event.command == "FAIL" && params.length >= 2
                 && params[0] == "*" && params[1] == "ACCOUNT_REQUIRED");
         if (!required || !isServerPrefix(event)) return;
+        if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
         if (maintenanceActive()) {
             const detail = event.text.length ? event.text : event.command ~ " ACCOUNT_REQUIRED";
             applyRegistrationRefusal(detail);
@@ -10869,6 +11727,7 @@ final class PersistentIRCClient {
                         case "902": // ERR_NICKLOCKED — the account is locked/suspended
                         case "904": // ERR_SASLFAIL
                         case "905": // ERR_SASLTOOLONG
+                            if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
                             externalRefusalAtMs = unixMsNow();
                             externalRefusalReason = !evt.text.length ? evt.command
                                 : evt.text.length > 2048 ? evt.text[0 .. 2048].idup : evt.text;
@@ -10995,9 +11854,11 @@ final class PersistentIRCClient {
             sendRaw("OPER " ~ config.operUsername ~ " " ~ config.operPassword);
         }
         // Our away state outlives the socket; the server forgot it. With
-        // draft/pre-away it already went out before CAP END.
+        // draft/pre-away it already went out before CAP END. The resend
+        // re-asserts the current state, so it preserves ownership rather
+        // than deriving manual from its own text.
         if (isAway && awayMessage.length && !hasCap("draft/pre-away"))
-            sendRaw("AWAY :" ~ awayMessage);
+            enqueuePaced("AWAY :" ~ awayMessage, BncCommandOwner.init, "", "", awaySourceName(awaySource));
         // draft/metadata-2: subscribe before the JOINs below so the
         // server's join-sync batches already carry members' keys, then
         // publish our own (avatar default/override plus profile keys).
@@ -11335,6 +12196,7 @@ private void processEvents() {
     /// bans connections that do not log in — then bans, then throttles. May
     /// throw SaslParkedException (applySaslGatePolicy, applyBanPolicy).
     private void applyRegistrationRefusal(string text) {
+        if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
         lastErrorText = text;
         externalRefusalAtMs = unixMsNow();
         externalRefusalReason = text.length > 2048 ? text[0 .. 2048].idup : text;
@@ -11412,8 +12274,11 @@ private void processEvents() {
     ///   - nothing else to try (empty pool, everything banned, or the user
     ///     pinned the banned route) → keep the 30-minute window as before.
     /// Every branch tells the user what happened in the _server buffer.
+    /// A ban after the welcome is about the user, not only the address, so it
+    /// also closes the last resort to them.
     private void applyBanPolicy(string text, bool mayPark = false) {
         import std.string : toLower;
+        if (observed001AtMs > 0) rememberSessionBan(text);
         // The swap that painted us with a banned address must not be
         // repeated: a fiber session dying while asserting clientIp means
         // that address is unsafe to assert until the ban is long gone
@@ -12412,17 +13277,34 @@ private void processEvents() {
                             break;
 
             case "305": // RPL_UNAWAY — no longer away
-                isAway = false;
-                awayMessage = "";
-                markMetaDirty();
+                // The server removed our away: ownership returns to none
+                // with the state (a manual AWAY removed elsewhere is not
+                // ours to reclaim). Publish only on an effective change.
+                if (isAway) {
+                    isAway = false;
+                    awayMessage = "";
+                    awaySource = AwaySource.none;
+                    markMetaDirty();
+                    publishSelfAway();
+                } else if (awaySource != AwaySource.none) {
+                    awaySource = AwaySource.none;
+                    markMetaDirty();
+                }
+                if (sessionNick.length) removeIdentityKey(away, sessionNick);
                 break;
 
             case "306": // RPL_NOWAWAY — marked as away
-                // Keep our own text: the server's "You have been marked as
-                // being away" is not the message, and the reconnect re-send
-                // (pre-away / post-registration) needs the real one.
-                isAway = true;
-                markMetaDirty();
+                // Keep our own text and ownership: the server's "You have
+                // been marked as being away" is not the message, and the
+                // reconnect re-send (pre-away / post-registration) needs
+                // the real one with its source intact.
+                if (!isAway) {
+                    isAway = true;
+                    if (sessionNick.length)
+                        recordOwnedIdentity(away, sessionNick, awayMessage);
+                    markMetaDirty();
+                    publishSelfAway();
+                }
                 break;
 
             case "335": { // RPL_WHOISBOT — `335 <me> <nick> :is a bot`
@@ -13206,6 +14088,16 @@ private void processEvents() {
                     auto mp = event.getParams();
                     auto to      = mp.length > 0 ? mp[0] : "";
                     auto channel = mp.length > 1 ? mp[1] : "";
+                    // invite-notify relays third-party invites as
+                    // `INVITE <other-nick> <channel>`: publish into that
+                    // channel's buffer so the relay reads where it belongs
+                    // (a chat entry without highlight/notify — the frontend
+                    // only notifies on self-targeted invites). Self invites
+                    // (params[0] naming us) keep the generic path below.
+                    if (channel.length > 0 && !sameNick(to, sessionNick)
+                            && (channel[0] == '#' || channel[0] == '&'
+                                || channel[0] == '!' || channel[0] == '+'))
+                        event.channel = channel;
                     logJsonMap("info", "protocol",
                         "INVITE",
                         ["network": config.name,
@@ -13587,6 +14479,13 @@ private void processEvents() {
         if (event.command == "PRIVMSG" || event.command == "NOTICE")
             stampAuthorMode(event);
 
+        // Never block this reader behind a flood: a full shard stalls every
+        // owner and the holder then detaches relays (ircfiber.irc.chatter_shed).
+        const nowMs = unixMsNow();
+        if (chatterShedder.shed(event.channel, event.command, event.tagsJson, nowMs,
+                shardCongested(processorShard)))
+            return;
+        if (chatterShedder.reportsPending) reportShedChatter(nowMs);
         eventChannel.put(event);
 
         // Broadcast QUIT / NICK / CHGHOST events to each affected channel
@@ -13607,6 +14506,21 @@ private void processEvents() {
             dup.channel = chan;
             dup.id      = randomUUID().toString();
             eventChannel.put(dup);
+        }
+    }
+
+    /// Tells the user, in this network's server log, how much of a flood was
+    /// not delivered while the processor was saturated.
+    private void reportShedChatter(long nowMs) {
+        import std.format : format;
+        foreach (report; chatterShedder.takeReports(nowMs)) {
+            logJsonMap("warn", "engine", "Shed flooding channel chatter",
+                ["event": "chatter_shed", "network": config.name, "networkId": config.id.toString(),
+                 "channel": report.channel, "lines": report.lines.to!string]);
+            emitLog("warn", report.lines == 1
+                ? format("Flood protection: 1 message in %s was not delivered while the channel was flooding", report.channel)
+                : format("Flood protection: %d messages in %s were not delivered while the channel was flooding",
+                    report.lines, report.channel));
         }
     }
 
@@ -14867,7 +15781,7 @@ private void processEvents() {
     private void maybeEndCap(string acks) {
         if (capEndSent || !saslDone || capReqOutstanding > 0) return;
         if (hasCap("draft/pre-away") && isAway && awayMessage.length)
-            sendRaw("AWAY :" ~ awayMessage);
+            writeRaw("AWAY :" ~ awayMessage, awaySource);
         sendRaw("CAP END");
         capEndSent = true;
         logJsonMap("info", "connection",
@@ -15205,7 +16119,7 @@ private void processEvents() {
 
     /// Queues noncritical traffic, retaining each owned request separately.
     private bool enqueuePaced(string line, BncCommandOwner owner = BncCommandOwner.init,
-            string epoch = "", string wireLabel = "") {
+            string epoch = "", string wireLabel = "", string awayResendSource = "") {
         if (pacedQueue.length >= MAX_PACED_QUEUE) {
             logJsonMap("warn", "connection",
                 "Paced outbound queue full — dropping line",
@@ -15225,6 +16139,7 @@ private void processEvents() {
             return false;
         }
         auto entry = BncPendingWrite(line, owner, epoch, wireLabel);
+        entry.awayResendSource = awayResendSource;
         entry.acceptedAtMs = unixMsNow();
         // A foreground line passes only the trailing run of background lines,
         // never another foreground line; no lane state is stored, so this
@@ -15431,6 +16346,12 @@ private void processEvents() {
             if (noncriticalWriting || metaDetachPending || detachedForHotSwap) return;
             const now = unixMsNow();
             const entry = pacedQueue[0];
+            if (entry.awayResendSource.length && (entry.awayResendSource != awaySourceName(awaySource)
+                    || !isAway || entry.line != "AWAY :" ~ awayMessage)) {
+                // A newer manual change supersedes a queued registration resend.
+                pacedQueue = pacedQueue[1 .. $];
+                continue;
+            }
             const background = backgroundPacedLine(entry);
             string line = entry.line;
             if (!entry.owner.request.length) {
@@ -15544,7 +16465,7 @@ private void processEvents() {
                     sent = bncState().writeOwned(line, entry.owner, now, entry.epoch, entry.wireLabel).length != 0;
                 else {
                     const alive = transportAlive;
-                    writeRaw(line);
+                    writeRaw(line, restoreAwaySource(entry.awayResendSource, true));
                     sent = alive;
                 }
                 if (sent) {
@@ -15786,7 +16707,7 @@ private void processEvents() {
 
     /// Outgoing state changes start at admission to the actual transport,
     /// never when a command merely enters a queue.
-    private void noteRawWrite(string line) {
+    private void noteRawWrite(string line, AwaySource source = AwaySource.manual) {
         import std.algorithm : splitter;
         auto commandLine = line;
         bool privateLabel, labeled;
@@ -15808,8 +16729,18 @@ private void processEvents() {
         if (auto read = line in optionalReads) read.sentAtMs = unixMsNow();
         switch (command) {
             case "AWAY":
-                isAway = args.length != 0;
                 awayMessage = args.startsWith(":") ? args[1 .. $] : args;
+                isAway = awayMessage.length != 0;
+                awaySource = isAway ? source : AwaySource.none;
+                // The membership away cache is fed by away-notify/WHO only,
+                // and the server never echoes those for our own AWAY, so
+                // sync self here: otherwise the snapshot's `away` map (and
+                // every member list built from it) keeps the last WHO state
+                // — stuck italic "away" long after we came back.
+                if (sessionNick.length) {
+                    if (isAway) recordOwnedIdentity(away, sessionNick, awayMessage);
+                    else removeIdentityKey(away, sessionNick);
+                }
                 break;
             case "NICK":
                 if (args.length) {
@@ -15848,7 +16779,87 @@ private void processEvents() {
         }
     }
 
-    private void writeRaw(string line) {
+    // ── Last-client away writer (step 6.4) ───────────────────────────────────
+    // The engine is the one writer per IRC connection of automatic AWAY.
+    /// Never queue an automatic transition behind user work. Retry against
+    /// a fresh lease on the next snapshot pass instead.
+    private bool automaticAwayReadyNow(string line) {
+        return state == ConnectionState.connected && transportAlive && !isShutdownRequested
+            && !detachedForHotSwap && !metaDetachPending && !relayRecoveryPending
+            && !noncriticalWriting && noncriticalReadyNow(line);
+    }
+
+    /// Publishes changed effective away state to the owner's event stream
+    /// alongside state publication: `{type:'self_away', nid, isAway,
+    /// awayMessage}` (message "" when present). The gateway forwards it to
+    /// the web client verbatim. Ownership-only changes publish nothing.
+    private void publishSelfAway() {
+        if (redis is null || ownerId == UUID.init) return;
+        try {
+            auto j = Json.emptyObject;
+            j["type"] = Json("self_away");
+            j["nid"] = Json(config.id.toString());
+            j["isAway"] = Json(isAway);
+            j["awayMessage"] = Json(isAway ? awayMessage : "");
+            redis.publish(RedisKeys.events(ownerId.toString()), j.toString());
+        } catch (Exception e) {
+            logWarn("Failed to publish self_away for network %s: %s", config.name, e.msg);
+        }
+    }
+
+    /// Only confirmed departures read preferences. An unknown sample is not
+    /// an active client: neither a Redis outage nor a missing lease clears AWAY.
+    void applyAwayLeaseSample(string expectedOwner, AwayLeaseState lease,
+            long nowMs, scope AwayPolicy delegate() getPolicy) {
+        bool current() {
+            return state == ConnectionState.connected && ownerId != UUID.init
+                && ownerId.toString() == expectedOwner;
+        }
+        if (!current()) lease = AwayLeaseState.unknown;
+        AwayPolicy policy;
+        if (lease != AwayLeaseState.empty) awayEmptySettled = false;
+        else if (awayEmptySettled || awaySource == AwaySource.manual) return;
+        else if (awayEmptyFirstSeenMs && nowMs - awayEmptyFirstSeenMs >= AWAY_EMPTY_CONFIRM_MS) {
+            try policy = getPolicy();
+            catch (Exception) {
+                awayEmptyFirstSeenMs = 0;
+                return;
+            }
+            if (!current()) {
+                awayEmptyFirstSeenMs = 0;
+                return;
+            }
+        }
+        const action = decideAwayAction(lease, awaySource, isAway, awayMessage,
+            awayEmptyFirstSeenMs, nowMs, policy);
+        if (action.clearStreak) awayEmptyFirstSeenMs = 0;
+        if (action.stampStreak) awayEmptyFirstSeenMs = nowMs;
+        if (action.write) {
+            if (!automaticAwayReadyNow(action.line)) return;
+            noncriticalWriting = true;
+            scope (exit) noncriticalWriting = false;
+            const savedAway = isAway;
+            const savedMessage = awayMessage;
+            const savedSource = awaySource;
+            try writeRaw(action.line, action.source);
+            catch (Exception) {
+                isAway = savedAway;
+                awayMessage = savedMessage;
+                awaySource = savedSource;
+                return;
+            }
+            lastPacedWriteMs = unixMsNow();
+            chargeUserFlood(lastPacedWriteMs);
+        } else if (action.adoptOnly) {
+            awaySource = action.source;
+            markMetaDirty();
+        }
+        if (lease == AwayLeaseState.empty && !action.stampStreak &&
+                (action.clearStreak || nowMs - awayEmptyFirstSeenMs >= AWAY_EMPTY_CONFIRM_MS))
+            awayEmptySettled = true;
+    }
+
+    private void writeRaw(string line, AwaySource source = AwaySource.manual) {
         // A popped paced read can fail before noteRawWrite starts its response
         // deadline. Retire it at the transport boundary on every failed write.
         scope (failure) forgetOptionalRead(line);
@@ -15867,8 +16878,16 @@ private void processEvents() {
         // without de-opering us, and must restore both admission and charging.
         if (floodTrusted) cmdBucket.record(unixMsNow(), trustedRate, 1, pacer.isImmune());
         if (transportAlive) {
-            noteRawWrite(line);
-            try transportWrite(line);
+            const wasAway = isAway;
+            const oldMessage = awayMessage;
+            noteRawWrite(line, source);
+            try {
+                transportWrite(line);
+                if (isAway != wasAway || awayMessage != oldMessage) {
+                    markMetaDirty();
+                    publishSelfAway();
+                }
+            }
             catch (Exception e) {
                 logJsonMap("error", "connection",
                     "Transport write failed",
@@ -16073,7 +17092,13 @@ private void processEvents() {
         } catch (Exception e) {
             // Resume the registration stack (CAP/SASL locals included)
             // after relay-only failure, never resend NICK/USER.
-            if (state == ConnectionState.connecting && recoverHolderRelay(true)) return 0;
+            if (state == ConnectionState.connecting) {
+                if (recoverHolderRelay(true)) return 0;
+                // No claim left: it was the IRC server that hung up. Say that
+                // instead of naming the relay.
+                if (!holderConnId.length && !holderGenerationLost)
+                    throw new Exception(registrationClosedReason());
+            }
             throw e;
         }
     }
@@ -16977,6 +18002,111 @@ unittest {
     while (ch.tryConsumeOne(event, Duration.zero))
         if (event.command == "405") classified = event.joinFailedChannelLimit && !event.persistChannelIntent;
     assert(classified);
+}
+
+@("third-party INVITE lands in its channel buffer; non-channel INVITE stays unrouted")
+unittest {
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    auto c = new PersistentIRCClient(cfg, ch);
+    // invite-notify relay between third parties: params[1] is the channel.
+    c.processLine(":alice!u@h INVITE bob #chan");
+    // Non-channel form: no channel-like param anywhere.
+    c.processLine(":alice!u@h INVITE me :need you here");
+    ch.close();
+    IRCRawEvent event;
+    string relayChan = "<unset>";
+    string directChan = "<unset>";
+    while (ch.tryConsumeOne(event, Duration.zero)) {
+        if (event.command != "INVITE") continue;
+        auto p = event.getParams();
+        if (p.length >= 2 && p[1] == "#chan") relayChan = event.channel;
+        else directChan = event.channel;
+    }
+    assert(relayChan == "#chan",
+        "a third-party INVITE must publish into its channel buffer, not _server");
+    assert(directChan == "",
+        "an INVITE naming no channel keeps the generic (server-buffer) path");
+}
+
+@("standard-reply FAIL/WARN/NOTE and metadata numerics publish visible rows")
+unittest {
+    // Registry audit proof: the generic FAIL/WARN/NOTE path (plus the
+    // REDACT channel fixup) covers the full FAIL/WARN code table without
+    // per-code handlers; 760/761 publish via the generic numeric path.
+    // NOTE: FAIL REGISTER/VERIFY are deliberately NOT rows — services.d
+    // consumes them into the structured account-registration flow.
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    auto c = new PersistentIRCClient(cfg, ch);
+    c.processLine(":srv FAIL PRIVMSG CANNOT_SEND_TO_CHANNEL #c :Cannot send to channel");
+    c.processLine(":srv FAIL REDACT UNKNOWN_MSGID #c 1701 :No such message");
+    c.processLine(":srv WARN * INVALID_UTF8 :Message recoded to UTF-8");
+    c.processLine(":srv NOTE * DEBUG_INFO :Something happened");
+    c.processLine(":srv 760 me alice account :alice");
+    c.processLine(":srv 761 me #c display-name * :Lobby");
+    ch.close();
+    IRCRawEvent event;
+    IRCRawEvent[] fails, warns, notes, n760, n761;
+    while (ch.tryConsumeOne(event, Duration.zero)) {
+        switch (event.command) {
+            case "FAIL": fails ~= event; break;
+            case "WARN": warns ~= event; break;
+            case "NOTE": notes ~= event; break;
+            case "760": n760 ~= event; break;
+            case "761": n761 ~= event; break;
+            default: break;
+        }
+    }
+    // Channel events arrive FIFO on one fiber, so order matches feed order.
+    assert(fails.length == 2, "both FAIL lines must publish visible rows");
+    assert(fails[0].getParams()[0 .. 3] == ["PRIVMSG", "CANNOT_SEND_TO_CHANNEL", "#c"]
+        && fails[0].channel == "#c",
+        "FAIL PRIVMSG must carry command+code for the standardReply row");
+    assert(fails[1].getParams()[0 .. 3] == ["REDACT", "UNKNOWN_MSGID", "#c"]
+        && fails[1].channel == "#c",
+        "FAIL REDACT must publish into its target buffer via the REDACT fixup");
+    assert(warns.length == 1 && warns[0].getParams()[0 .. 2] == ["*", "INVALID_UTF8"],
+        "WARN must publish a visible row");
+    assert(notes.length == 1 && notes[0].getParams()[0 .. 2] == ["*", "DEBUG_INFO"],
+        "NOTE must publish a visible row");
+    assert(n760.length == 1 && n760[0].getParams()[0 .. 3] == ["me", "alice", "account"],
+        "760 RPL_WHOISKEYVALUE must publish via the generic numeric path");
+    assert(n761.length == 1 && n761[0].getParams()[0 .. 3] == ["me", "#c", "display-name"]
+        && n761[0].channel == "#c",
+        "channel-targeted 761 RPL_KEYVALUE must publish into its channel");
+}
+
+@("netsplit batches ride generic BATCH tracking; inner QUITs publish normally")
+unittest {
+    // No netsplit-specific code: any BATCH type opens/closes, and a
+    // non-historical member line takes the normal publish path.
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    auto c = new PersistentIRCClient(cfg, ch);
+    c.processLine(":me!u@h JOIN #c");
+    c.processLine(":alice!u@h JOIN #c");
+    c.processLine("BATCH +n1 netsplit");
+    c.processLine("@batch=n1 :alice!u@h QUIT :*.net *.split");
+    c.processLine("BATCH -n1");
+    ch.close();
+    IRCRawEvent event;
+    size_t quits;
+    size_t batches;
+    bool quitInChannel;
+    while (ch.tryConsumeOne(event, Duration.zero)) {
+        if (event.command == "QUIT") {
+            quits++;
+            if (event.channel == "#c") quitInChannel = true;
+        }
+        if (event.command == "BATCH") batches++;
+    }
+    assert(quits >= 1, "the QUIT inside a netsplit batch must publish normally");
+    assert(quitInChannel, "the QUIT must fan out into its channel buffer");
+    assert(batches == 0, "BATCH open/close lines are tracking, never rows");
 }
 
 @("scheduleJoinConfirmSweep arms once per auto-join burst and does not double-arm")
@@ -20988,6 +22118,419 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
     return results;
 }
 
+/// Last-client away policy transitions with an injected clock, no socket:
+/// the two-sample rule, manual immunity (even when the manual text is
+/// literally "Away"), opt-out, ownership-only adoption, and the exact wire
+/// lines each transition emits. The lease sample itself is covered by
+/// selfAwayWireChecks (loopback TCP) and the registration harness's live
+/// Redis script test.
+Ircv3Check[] selfAwayPolicyChecks() {
+    Ircv3Check[] results;
+    void check(string name, bool passed) { results ~= Ircv3Check(name, passed); }
+    const open = AwayPolicy(true, "Lunch");
+    const optout = AwayPolicy(false, "Lunch");
+    const emptyText = AwayPolicy(true, "");
+    const t0 = 1_700_000_000_000L;
+
+    // unknown: never means "everyone left" — change nothing, clear pending.
+    {
+        const a = decideAwayAction(AwayLeaseState.unknown,
+            AwaySource.closed, true, "Lunch", t0 - 5_000, t0, open);
+        check("unknown lease changes nothing and clears the pending absence",
+            !a.write && !a.adoptOnly && !a.stampStreak && a.clearStreak);
+    }
+    // active: automatic state clears with a bare AWAY; manual is untouched.
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.manual, true, "brb", 0, t0, open);
+        check("active lease never disturbs a manual away",
+            !a.write && !a.adoptOnly && a.clearStreak);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("active lease clears idle away with a bare AWAY",
+            a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.closed, true, "Lunch", 0, t0, open);
+        check("active lease clears closed away with a bare AWAY",
+            a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.closed, false, "", 0, t0, open);
+        check("active lease with no effective away adopts presence silently",
+            !a.write && a.adoptOnly && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.active,
+            AwaySource.none, false, "", 0, t0, open);
+        check("active lease on a present user is a steady-state no-op",
+            !a.write && !a.adoptOnly && a.clearStreak);
+    }
+    // idle: `AWAY :Away`, unless a person owns it.
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.none, false, "", 0, t0, open);
+        check("idle lease sets AWAY :Away on a present user",
+            a.write && a.line == "AWAY :Away" && a.source == AwaySource.idle);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.manual, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("manual away with literally the idle text still blocks automation",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.manual, true, "brb", 0, t0, open);
+        check("idle lease never disturbs a manual away",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("steady idle away emits nothing",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.closed, true, AWAY_IDLE_TEXT, 0, t0, open);
+        check("closed text reading exactly Away adopts idle ownership without a wire line",
+            !a.write && a.adoptOnly && a.source == AwaySource.idle);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.idle,
+            AwaySource.closed, true, "Lunch", 0, t0, open);
+        check("idle lease overwrites a differing closed text with AWAY :Away",
+            a.write && a.line == "AWAY :Away" && a.source == AwaySource.idle);
+    }
+    // empty: one sample proves nothing; the second (>=10 s later) decides.
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", 0, t0, open);
+        check("first empty sample only stamps the pending absence",
+            !a.write && !a.adoptOnly && a.stampStreak && !a.clearStreak);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 5_000, t0, open);
+        check("a second empty sample inside the grace window still waits",
+            !a.write && !a.adoptOnly && !a.stampStreak && !a.clearStreak);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.manual, true, "brb", t0 - 60_000, t0, open);
+        check("confirmed empty never disturbs a manual away",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, t0 - 60_000, t0, optout);
+        check("confirmed empty with opt-out clears automatic state like active",
+            a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 60_000, t0, optout);
+        check("confirmed empty with opt-out and no automatic state is a no-op",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.closed, true, "Lunch", t0 - 60_000, t0, open);
+        check("steady closed away emits nothing",
+            !a.write && !a.adoptOnly);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.idle, true, AWAY_IDLE_TEXT, t0 - 60_000, t0, open);
+        check("confirmed empty sets the closed text over idle away",
+            a.write && a.line == "AWAY :Lunch" && a.source == AwaySource.closed);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.idle, true, "Lunch", t0 - 60_000, t0, open);
+        check("confirmed empty with identical text adopts closed ownership without a wire line",
+            !a.write && a.adoptOnly && a.source == AwaySource.closed);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 60_000, t0, open);
+        check("confirmed empty sets the closed text on a present user",
+            a.write && a.line == "AWAY :Lunch" && a.source == AwaySource.closed);
+    }
+    {
+        const a = decideAwayAction(AwayLeaseState.empty,
+            AwaySource.none, false, "", t0 - 60_000, t0, emptyText);
+        check("an empty closed text falls back to Away, never a bare AWAY set",
+            a.write && a.line == "AWAY :Away" && a.source == AwaySource.closed);
+    }
+    // Ownership restore vocabulary.
+    check("restore keeps idle", restoreAwaySource("idle", true) == AwaySource.idle);
+    check("restore keeps closed", restoreAwaySource("closed", true) == AwaySource.closed);
+    check("restore keeps manual", restoreAwaySource("manual", true) == AwaySource.manual);
+    check("restore keeps none", restoreAwaySource("none", false) == AwaySource.none);
+    check("a pre-contract snapshot away counts as manual",
+        restoreAwaySource("", true) == AwaySource.manual);
+    check("a pre-contract present snapshot counts as none",
+        restoreAwaySource("", false) == AwaySource.none);
+    check("garbage restores as manual when away, never trusted as automatic",
+        restoreAwaySource("idle ", true) == AwaySource.manual
+        && restoreAwaySource("CLOSED", false) == AwaySource.none);
+    return results;
+}
+
+/// Builds the exact `self_away` event payload published to the owner's
+/// stream on every effective away change. Pure so the contract shape is
+/// pinned without a Redis round trip; the gateway forwards it verbatim.
+string buildSelfAwayPayload(string networkId, bool isAway, string awayMessage) {
+    auto j = Json.emptyObject;
+    j["type"] = Json("self_away");
+    j["nid"] = Json(networkId);
+    j["isAway"] = Json(isAway);
+    j["awayMessage"] = Json(isAway ? awayMessage : "");
+    return j.toString();
+}
+
+/// Last-client away over a real loopback ircd: exact outgoing AWAY lines,
+/// manual immunity on the wire, busy-writer deferral, owner scoping, 305/306
+/// ownership, resend preservation and snapshot round trips. A failing policy
+/// load (Redis down) changes nothing and resets the pending absence.
+Ircv3Check[] selfAwayWireChecks(out string[] wire) {
+    import vibe.core.net : listenTCP;
+    import vibe.stream.operations : readLine;
+    import vibe.data.json : parseJsonString;
+    import ircfiber.engine.session_snapshot : fromJSON;
+
+    Ircv3Check[] results;
+    void check(string name, bool passed) { results ~= Ircv3Check(name, passed); }
+    auto ch = EngineEventChannel.create();
+    scope (exit) ch.close();
+    const owner = parseUUID("11111111-2222-3333-4444-555555555555");
+    const ownerStr = owner.toString();
+    AwayPolicy openPolicy() { return AwayPolicy(true, "Lunch"); }
+    AwayPolicy throwingPolicy() { throw new Exception("policy store unavailable"); }
+
+    class Capture {
+        TCPConnection socket;
+        string[] lines;
+    }
+    Capture[PersistentIRCClient] peers;
+    Capture accepting;
+    auto listener = listenTCP(0, (TCPConnection peer) {
+        auto capture = accepting;
+        try {
+            while (!peer.empty) capture.lines ~= (cast(const(char)[]) peer.readLine()).idup;
+        } catch (Exception) {}
+        try peer.close(); catch (Exception) {}
+    }, "127.0.0.1");
+    void closeAwayPeers() {
+        foreach (capture; peers.byValue) {
+            try capture.socket.close(); catch (Exception) {}
+        }
+        try listener.stopListening(); catch (Exception) {}
+    }
+    scope (exit) closeAwayPeers();
+    PersistentIRCClient dial() {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        auto client = new PersistentIRCClient(cfg, ch);
+        client.ownerId = owner;
+        accepting = new Capture;
+        accepting.socket = connectTCP("127.0.0.1", listener.bindAddress.port);
+        client.connection = accepting.socket;
+        client.state = ConnectionState.connected;
+        peers[client] = accepting;
+        sleep(10.msecs);
+        return client;
+    }
+    string[] writes(PersistentIRCClient client) {
+        client.processOutboundQueue();
+        sleep(10.msecs);
+        return peers[client].lines;
+    }
+    size_t count(PersistentIRCClient client) { return writes(client).length; }
+
+    // Manual tracking through noteRawWrite, including the literal-"Away" win.
+    {
+        auto c = dial();
+        c.noteRawWrite("AWAY :brb");
+        check("manual AWAY text is stored with manual ownership",
+            c.isAway && c.awayMessage == "brb" && c.awaySource == AwaySource.manual);
+        c.noteRawWrite("AWAY");
+        check("bare AWAY clears with none ownership",
+            !c.isAway && c.awayMessage == "" && c.awaySource == AwaySource.none);
+        c.noteRawWrite("AWAY :Away");
+        check("manual AWAY with literally Away still counts as manual",
+            c.isAway && c.awayMessage == "Away" && c.awaySource == AwaySource.manual);
+    }
+    // Engine tagging at the actual write (the path registration resends use).
+    {
+        auto c = dial();
+        const before = count(c);
+        c.writeRaw("AWAY :Away", AwaySource.closed);
+        check("an engine AWAY write tags its source instead of deriving manual",
+            count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY :Away"
+            && c.awaySource == AwaySource.closed && c.isAway && c.awayMessage == "Away");
+        c.noncriticalWriting = true;
+        c.enqueuePaced("AWAY :Away", BncCommandOwner.init, "", "", "closed");
+        auto queuedSnapshot = c.snapshotSession(true);
+        auto restored = fromJSON(parseJsonString(toJSON(queuedSnapshot).toString()));
+        c.pacedQueue = restored.bncPendingWrites;
+        c.noncriticalWriting = false;
+        check("a queued resend retains its ownership through handoff and drain",
+            count(c) == before + 2 && peers[c].lines[$ - 1] == "AWAY :Away"
+            && c.awaySource == AwaySource.closed);
+        c.noncriticalWriting = true;
+        c.enqueuePaced("AWAY :Away", BncCommandOwner.init, "", "", "closed");
+        c.noteRawWrite("AWAY :Away");
+        c.noncriticalWriting = false;
+        check("a manual AWAY with identical text supersedes a queued resend",
+            count(c) == before + 2 && c.awaySource == AwaySource.manual && c.awayMessage == "Away");
+    }
+    // Idle lease end to end: exact lines, steady silence, manual immunity.
+    {
+        auto c = dial();
+        AwayPolicy boom() { throw new Exception("policy must stay unloaded off the empty path"); }
+        const before = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.idle, unixMsNow(), &boom);
+        check("idle lease writes exactly one AWAY :Away and tags idle",
+            count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY :Away"
+            && c.awaySource == AwaySource.idle && c.isAway);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.idle, unixMsNow(), &boom);
+        check("steady idle away emits nothing more",
+            count(c) == before + 1);
+        c.noteRawWrite("AWAY :Away");
+        const manualAt = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.idle, unixMsNow(), &boom);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, unixMsNow(), &boom);
+        check("zero automatic writes while manual away is set, even for idle text",
+            count(c) == manualAt && c.awaySource == AwaySource.manual);
+    }
+    // Empty lease: stamp, grace, confirm; busy defers; owner scopes; failure resets.
+    {
+        auto c = dial();
+        const now = unixMsNow();
+        const before = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &openPolicy);
+        check("first empty sample stamps without writing",
+            count(c) == before && c.awayEmptyFirstSeenMs == now);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now + 5_000, &openPolicy);
+        check("grace-window sample still waits",
+            count(c) == before && c.awayEmptyFirstSeenMs == now);
+        // A reload between samples (unknown tracking) drops the absence.
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.unknown, now + 6_000, &openPolicy);
+        check("unknown tracking between samples resets the pending absence",
+            count(c) == before && c.awayEmptyFirstSeenMs == 0);
+        // A failed policy load changes nothing and resets the absence.
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &throwingPolicy);
+        check("policy failure changes nothing and resets the pending absence",
+            count(c) == before && c.awayEmptyFirstSeenMs == 0 && !c.isAway);
+        // A foreign owner changes nothing and resets the absence.
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        c.applyAwayLeaseSample("00000000-0000-0000-0000-000000000000",
+            AwayLeaseState.empty, now, &openPolicy);
+        check("an owner change changes nothing and resets the pending absence",
+            count(c) == before && c.awayEmptyFirstSeenMs == 0 && !c.isAway);
+        // Busy writer defers without losing the confirmed absence.
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        c.noncriticalWriting = true;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &openPolicy);
+        const busyKept = c.awayEmptyFirstSeenMs == now - 60_000;
+        c.noncriticalWriting = false;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &openPolicy);
+        check("a busy writer defers the confirmed write but keeps the absence",
+            busyKept && count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY :Lunch"
+            && c.awaySource == AwaySource.closed);
+        // Identical text adopts ownership without another wire line.
+        const closedAt = count(c);
+        int reads;
+        AwayPolicy countReads() { ++reads; return openPolicy(); }
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now + 10_000, &countReads);
+        check("settled absence does not reload preferences", reads == 0);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.unknown, now + 10_000, &countReads);
+        check("unknown tracking never clears automatic away",
+            count(c) == closedAt && c.isAway && c.awaySource == AwaySource.closed);
+        c.awayEmptyFirstSeenMs = now;
+        c.awaySource = AwaySource.idle;
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now + 11_000, &openPolicy);
+        check("idle to closed with identical text changes ownership silently",
+            count(c) == closedAt && c.awaySource == AwaySource.closed && c.isAway);
+        // Active clears only the automatic state.
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.active, now + 11_000, &openPolicy);
+        check("active clears closed away with exactly one bare AWAY",
+            count(c) == closedAt + 1 && peers[c].lines[$ - 1] == "AWAY"
+            && c.awaySource == AwaySource.none && !c.isAway);
+    }
+    // Opt-out: confirmed empty behaves like active.
+    {
+        auto c = dial();
+        AwayPolicy optout() { return AwayPolicy(false, "Lunch"); }
+        c.noteRawWrite("AWAY :Away");
+        c.awaySource = AwaySource.idle;
+        const now = unixMsNow();
+        c.awayEmptyFirstSeenMs = now - 60_000;
+        const before = count(c);
+        c.applyAwayLeaseSample(ownerStr, AwayLeaseState.empty, now, &optout);
+        check("opt-out confirmed empty clears automatic away without setting closed",
+            count(c) == before + 1 && peers[c].lines[$ - 1] == "AWAY"
+            && c.awaySource == AwaySource.none);
+    }
+    // 305 clears, 306 keeps the sent text and source.
+    {
+        auto c = dial();
+        c.noteRawWrite("AWAY :brb");
+        c.processLine(":s 305 me :You are no longer marked as being away");
+        check("305 clears state and ownership",
+            !c.isAway && c.awayMessage == "" && c.awaySource == AwaySource.none);
+        c.processLine(":s 306 me :You have been marked as being away");
+        check("306 marks away without inventing a text or source",
+            c.isAway && c.awayMessage == "" && c.awaySource == AwaySource.none);
+        c.noteRawWrite("AWAY :brb");
+        c.processLine(":s 306 me :You have been marked as being away");
+        check("306 keeps the sent text and source",
+            c.isAway && c.awayMessage == "brb" && c.awaySource == AwaySource.manual);
+    }
+    // Snapshot capture, legacy restore and JSON round trip.
+    {
+        auto c = dial();
+        c.noteRawWrite("AWAY :brb");
+        auto snap = c.snapshotSession(true);
+        check("snapshotSession captures manual ownership",
+            snap.isAway && snap.awayMessage == "brb" && snap.awaySource == "manual");
+        const back = fromJSON(parseJsonString(toJSON(snap).toString()));
+        check("snapshot JSON round-trips the ownership",
+            back.isAway && back.awayMessage == "brb" && back.awaySource == "manual");
+        // A pre-contract snapshot has no awaySource key at all.
+        auto legacyAway = Json.emptyObject;
+        legacyAway["schemaTag"] = Json(SESSION_SNAPSHOT_SCHEMA);
+        legacyAway["isAway"] = Json(true);
+        legacyAway["awayMessage"] = Json("brb");
+        check("a pre-contract snapshot restores away as manual",
+            fromJSON(legacyAway).awaySource == "manual");
+        auto legacyPresent = Json.emptyObject;
+        legacyPresent["schemaTag"] = Json(SESSION_SNAPSHOT_SCHEMA);
+        legacyPresent["isAway"] = Json(false);
+        check("a pre-contract present snapshot restores as none",
+            fromJSON(legacyPresent).awaySource == "none");
+    }
+    // self_away payload shape (the gateway forwards it verbatim).
+    {
+        const on = parseJsonString(buildSelfAwayPayload("nid-1", true, "Lunch"));
+        const off = parseJsonString(buildSelfAwayPayload("nid-1", false, "Lunch"));
+        check("self_away payload carries the contract keys",
+            on["type"].get!string == "self_away" && on["nid"].get!string == "nid-1"
+            && on["isAway"].get!bool == true && on["awayMessage"].get!string == "Lunch"
+            && off["isAway"].get!bool == false && off["awayMessage"].get!string == "");
+    }
+    foreach (capture; peers.byValue) wire ~= capture.lines;
+    return results;
+}
+
 
 /// One named outbound-discovery check. Shared by the module unittest and
 /// the `connection-registration-test` harness (built with the
@@ -21741,6 +23284,25 @@ unittest {
         t[0].noteRawWrite("AWAY :brb");
         t[0].processLine(":s 306 me :You have been marked as being away");
         assert(t[0].isAway && t[0].awayMessage == "brb");
+        drain(t);
+    }
+
+    // Own AWAY writes sync the membership cache the snapshot ships: the
+    // server never echoes away-notify for self, so without this the member
+    // list keeps the last WHO state after coming back (stuck self-away).
+    {
+        auto t = make();
+        t[0].noteRawWrite("AWAY :brb");
+        assert(t[0].getAway().get("me", "") == "brb", "own AWAY write enters the away cache");
+        t[0].noteRawWrite("AWAY");
+        assert(("me" in t[0].getAway()) is null, "own bare AWAY clears the away cache");
+        // A stale entry (e.g. restored from a WHO-era snapshot) dies on 305
+        // even when our own state already reads present.
+        t[0].noteRawWrite("AWAY :brb");
+        t[0].isAway = false;
+        t[0].awayMessage = "";
+        t[0].processLine(":s 305 me :You are no longer marked as being away");
+        assert(("me" in t[0].getAway()) is null, "305 clears a stale self away-cache entry");
         drain(t);
     }
 
@@ -22842,6 +24404,107 @@ Ircv3Check[] holderRecoveryRegressionChecks() {
     } while (unixMsNow() < commandDeadline);
     checks ~= Ircv3Check("gap initiates NAMES and negotiated history before acknowledging exactly the new generation",
         names && history && acknowledgments == [1L, 2L] && client.lastGapAcknowledged == 2);
+    // Production gap_rebind: the first recovery's NAMES never reached the
+    // server (dead relay), so no 353/366 rebuilt membership, and a later
+    // generation re-invalidated with channelState already null. The engine
+    // ACKed the generation three times with zero NAMES while history on
+    // the same session worked. Finish the previous recovery's NAMES first
+    // so the re-probe below is a fresh read, not a coalesced duplicate.
+    client.processLine(":s 366 me #room :End of names");
+    client.config.autoJoinChannels = ["#room"];
+    client.channelState = null;
+    client.confirmedMembership = null;
+    client.gapNamesPending = null;
+    client.nextGapAckAtMs = 0;
+    // The previous recovery's sends charged the fake-lag model; a later gap
+    // starts from zero accrual, like a fresh registration does.
+    client.pacer.resetAccrual();
+    gap = 3;
+    const size_t unknownMark = upstream.length;
+    auto unknownGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(unknownGap);
+    bool unknownNames, unknownHistory;
+    const unknownDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[unknownMark .. $]) {
+            if (line == "NAMES #room") unknownNames = true;
+            if (line.startsWith("CHATHISTORY ")) unknownHistory = true;
+        }
+        if (unknownNames && unknownHistory) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < unknownDeadline);
+    checks ~= Ircv3Check("gap recovery with unknown membership still re-probes wanted channels before ACKing",
+        unknownNames && unknownHistory && acknowledgments == [1L, 2L, 3L] && client.lastGapAcknowledged == 3);
+    // The re-probe above got no 366 (dead relay again): its read stays
+    // outstanding. A later generation must still emit its own NAMES rather
+    // than coalesce against the unanswered probe.
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    gap = 4;
+    const size_t relossMark = upstream.length;
+    auto relossGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(relossGap, true); // rebind with partial backlog
+    bool relossNames;
+    const relossDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[relossMark .. $]) {
+            if (line == "NAMES #room") { relossNames = true; break; }
+        }
+        if (relossNames) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < relossDeadline);
+    checks ~= Ircv3Check("gap recovery re-emits NAMES even when the previous probe never answered",
+        relossNames && acknowledgments == [1L, 2L, 3L, 4L] && client.lastGapAcknowledged == 4);
+    // The holder still reports the same loss (INFO lagging the ACKs) after a
+    // rebind: handled and ACKed, refresh consumed, membership still unknown.
+    // The re-observation must re-emit the refresh on the live stream.
+    // Bounded re-arm: the first re-observation only schedules it; the
+    // refresh is not re-sent before its reply could arrive.
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    client.gapRearmGeneration = 0;
+    const size_t earlyMark = upstream.length;
+    auto earlyGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(earlyGap);
+    sleep(300.msecs);
+    bool earlyNames;
+    foreach (line; upstream[earlyMark .. $]) if (line == "NAMES #room") earlyNames = true;
+    checks ~= Ircv3Check("unknown-membership re-arm waits before re-sending NAMES",
+        !earlyNames && client.gapRearmGeneration == client.lastGapHandled
+        && client.gapRearmCount == 0 && client.gapRearmAtMs > unixMsNow());
+    // Its scheduled time reached:
+    client.gapRearmAtMs = 0;
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    const size_t repeatMark = upstream.length;
+    auto repeatGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(repeatGap);
+    bool repeatNames;
+    const repeatDeadline = unixMsNow() + 5000;
+    do {
+        foreach (line; upstream[repeatMark .. $]) {
+            if (line == "NAMES #room") { repeatNames = true; break; }
+        }
+        if (repeatNames) break;
+        sleep(1.msecs);
+    } while (unixMsNow() < repeatDeadline);
+    checks ~= Ircv3Check("handled-and-acked generation with unknown membership re-emits NAMES on re-observation",
+        repeatNames && acknowledgments == [1L, 2L, 3L, 4L, 4L] && client.lastGapAcknowledged == 4);
+    // The cap: an exhausted generation never re-sends again, however long
+    // membership stays unknown (e.g. channels the network refuses).
+    client.gapRearmCount = 3;
+    client.gapRearmAtMs = 0;
+    client.nextGapAckAtMs = 0;
+    client.pacer.resetAccrual();
+    const size_t cappedMark = upstream.length;
+    auto cappedGap = HolderEntry.fromJson(entry());
+    client.recoverHolderGap(cappedGap);
+    sleep(300.msecs);
+    bool cappedNames;
+    foreach (line; upstream[cappedMark .. $]) if (line == "NAMES #room") cappedNames = true;
+    checks ~= Ircv3Check("unknown-membership re-arm stops after its per-generation cap",
+        !cappedNames && !client.gapRefreshPending && acknowledgments == [1L, 2L, 3L, 4L, 4L]);
+    client.config.autoJoinChannels = null;
     client.processLine(":s 353 me = #room :alice");
     client.processLine(":s 366 me #room :End of names");
     checks ~= Ircv3Check("fresh NAMES without self never invents own channel membership",

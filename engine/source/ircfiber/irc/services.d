@@ -172,6 +172,8 @@ interface ServicesHost {
     /// (`"@"`, `"~@"`, `""` = member without status). False when we are
     /// not a member as far as NAMES/JOIN told us.
     bool ownChannelStatus(string channel, out string prefixes);
+    /// The Fiber-managed network, whose NickServ accounts the gateway provisions.
+    bool managedNetwork();
 }
 
 // ── Frames ─────────────────────────────────────────────────────────────────
@@ -426,6 +428,8 @@ final class ServicesTransaction {
     ulong capabilityGeneration() { return transport.generationFor(req); }
     /// Casemapped nick/account comparison.
     bool sameNick(string a, string b) { return transport.host.sameNick(a, b); }
+    /// The connection is the Fiber-managed network.
+    bool managed() { return transport.host.managedNetwork(); }
     /// Current own nick (personal HostServ/GLIST read-backs).
     string ownNick() { return transport.host.ownNick(); }
     /// Live own status prefixes on `channel` (roster, not configuration).
@@ -818,6 +822,15 @@ final class ServicesTransport {
         if (targetNick.length && !host.isOwnNick(targetNick)) return false;
         if (!account.length) return targetNick.length != 0;
         const actor = host.actor();
+        // An identified actor manages the account through NickServ INFO
+        // (its own view carries the account-hub capabilities). The native
+        // self view stays for registration/verification before login and
+        // for networks without a trusted NickServ.
+        if (actor.state == ServicesActorState.account) {
+            const cfg = host.servicesConfig();
+            if (cfg.provider != ServicesProvider.disabled && isServiceTrusted(cfg, ServiceId.nickServ))
+                return false;
+        }
         return host.sameNick(account,
             actor.state == ServicesActorState.account ? actor.account : host.ownNick());
     }
@@ -2804,8 +2817,14 @@ string sanitizeServiceDetail(string text, const string[] secrets) @safe {
 private string[] requestSecrets(ServicesRequest r) {
     string[] out_;
     if (r.params.type != Json.Type.object) return out_;
-    foreach (key; ["password", "code"]) {
+    foreach (key; ["password", "code", "key"]) {
         auto v = r.params[key];
+        if (v.type == Json.Type.string && v.get!string.length) out_ ~= v.get!string;
+    }
+    // A new email address is private until NickServ shows it back to the owner.
+    if (r.action == ServiceAction.accountSet && r.params["option"].type == Json.Type.string
+            && r.params["option"].get!string == "email") {
+        auto v = r.params["value"];
         if (v.type == Json.Type.string && v.get!string.length) out_ ~= v.get!string;
     }
     return out_;
@@ -2889,6 +2908,7 @@ private final class LedgerHost : ServicesHost {
     void markerChanged() {}
     void adoptOwnAccount(string) {}
     bool ownChannelStatus(string, out string p) { return false; }
+    bool managedNetwork() { return false; }
 }
 
 /// A deliberately naive adapter: "confirmed" whenever its frame completed

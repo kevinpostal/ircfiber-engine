@@ -1,4 +1,4 @@
-> Monorepo split 2026-08-23 — site: kevinpostal/ircfiber-site, engine: kevinpostal/ircfiber-engine, common: kevinpostal/ircfiber-common (Option B submodule). Archive: kevinpostal/IRC_FIBER pre-split tag pre-split-2026-08-23.
+> Monorepo split 2026-08-23 — site: ircfiber/site, engine: ircfiber/engine, common: ircfiber/common (Option B submodule). Archive: ircfiber/legacy pre-split tag pre-split-2026-08-23.
 
 # IRC Fiber — Server features UI overhaul
 

@@ -46,6 +46,8 @@ import ircfiber.irc.services_identity;
 import ircfiber.irc.services_channel;
 import ircfiber.engine.consumer;
 import ircfiber.engine.state;
+import ircfiber.gc_release;
+import ircfiber.irc.chatter_shed;
 
 private uint g_passed;
 private uint g_failed;
@@ -89,7 +91,9 @@ int main() {
         ircfiber.irc.services_identity,
         ircfiber.irc.services_channel,
         ircfiber.engine.consumer,
-        ircfiber.engine.state
+        ircfiber.engine.state,
+        ircfiber.gc_release,
+        ircfiber.irc.chatter_shed
     )();
     writefln("\n%d passed, %d failed", g_passed, g_failed);
     exit(g_failed == 0 ? 0 : 1);

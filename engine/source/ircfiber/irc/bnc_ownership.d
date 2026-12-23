@@ -23,6 +23,8 @@ struct BncPendingWrite {
     string epoch;
     string wireLabel;
     long acceptedAtMs;
+    /// Ownership of a queued registration AWAY resend only; never inferred from its text.
+    string awayResendSource;
 }
 
 struct MonitorStatus {

@@ -23,6 +23,7 @@ import std.process : environment, execute;
 import std.random : uniform;
 import std.socket : AddressFamily, Internet6Address, TcpSocket;
 import std.stdio : stderr, writeln;
+import std.array : replicate;
 import std.string : indexOf, replace, strip, toLower;
 import vibe.core.core : exitEventLoop, runEventLoop, runTask, setTimer, sleep;
 import vibe.core.net : TCPConnection, TCPListener, WaitForDataStatus, connectTCP, listenTCP;
@@ -939,6 +940,75 @@ private void caseResolverFailureNotProof() {
         "legacy unresolved-host fallback remains separate from proof");
 }
 
+/// An ircd bans with 465 + ERROR and closes in the same breath. The engine
+/// can only show that text, and pick another exit, if it receives it.
+private void caseLastWords(string dir) {
+    enum BAN = ":s NOTICE * :*** Looking up your hostname...\r\n"
+        ~ ":s 465 * :You are not welcome on this network. G-Lined: Proxy/Drone detected.\r\n"
+        ~ "ERROR :Closing Link: [192.0.2.7] (Banned (G-Lined): Proxy/Drone detected.)\r\n";
+    HolderConfig cfg;
+    cfg.serverId = "last-words";
+    cfg.addrText = "unix://" ~ buildPath(dir, "last-words.sock");
+    cfg.addr = parseHolderAddr(cfg.addrText);
+    cfg.closedRetainSecs = 60;
+    cfg.detachMaxSecs = 60;
+    cfg.detachBufferBytes = 4 * 1024 * 1024;
+    auto server = new HolderServer(cfg);
+    server.start();
+    scope (exit) { server.quitAll(); server.stop(); }
+    auto client = new HolderClient(cfg.serverId, cfg.addrText);
+    client.connectControl();
+    seedResolvedAddresses(HOST, [ResolvedAddr("127.0.0.1", AddressFamily.INET)]);
+
+    auto dialAndHangUp(bool tls, string text, bool afterRegistration) {
+        auto listener = listenTCP(0, (TCPConnection c) @trusted nothrow {
+            try {
+                TLSStream wire;
+                if (tls) wire = createTLSStream(c, gCertCtx);
+                if (afterRegistration) {
+                    if (tls) readLine(wire); else readLine(c);
+                }
+                if (tls) { wire.write(cast(const(ubyte)[]) text); wire.flush(); wire.finalize(); }
+                else send(c, text);
+                c.close();
+            } catch (Exception) {}
+        }, "127.0.0.1");
+        scope (exit) listener.stopListening();
+        ClientDialRequest req;
+        req.host = req.sni = HOST;
+        req.port = listener.bindAddress.port;
+        req.tls = tls ? "implicit" : "none";
+        auto result = client.dial(req, null);
+        // What the engine sends while registering must not cut the text short.
+        try send(result.stream, "CAP LS 302\r\nNICK me\r\nUSER me 0 * :me\r\n"); catch (Exception) {}
+        return result;
+    }
+
+    foreach (tls; [true, false]) foreach (afterRegistration; [false, true]) {
+        begin("last words: " ~ (tls ? "TLS" : "plain") ~ " ban text survives the hang-up"
+            ~ (afterRegistration ? " after the client spoke" : ""));
+        foreach (_; 0 .. 10) {
+            auto result = dialAndHangUp(tls, BAN, afterRegistration);
+            scope (exit) result.stream.close();
+            result.stream.readTimeout = 5.seconds;
+            string got;
+            try while (true) got ~= cast(string) readLine(result.stream).idup ~ "\r\n";
+            catch (Exception) {}
+            check(got == BAN, "engine received " ~ got.length.to!string ~ " of " ~ BAN.length.to!string ~ " bytes");
+        }
+    }
+
+    begin("last words: an engine that stopped reading cannot keep a dead upstream open");
+    string flood;
+    while (flood.length < 1024 * 1024) flood ~= ":s NOTICE * :" ~ "x".replicate(400) ~ "\r\n";
+    auto stuck = dialAndHangUp(false, flood, false);
+    scope (exit) stuck.stream.close();
+    const started = MonoTime.currTime;
+    while (client.info(stuck.id).state != "closed" && MonoTime.currTime - started < 10.seconds) sleep(50.msecs);
+    const took = MonoTime.currTime - started;
+    check(client.info(stuck.id).state == "closed" && took < 4.seconds, "closed after " ~ took.toString());
+}
+
 private void caseDnsCacheCapacity() {
     begin("DNS cache bounds retained host ownership");
     foreach (i; 0 .. DNS_CACHE_MAX_ENTRIES + 1)
@@ -1010,6 +1080,7 @@ int main() {
             caseNativeAOnly();
             caseSourcePoolBoundary(dir);
             caseOldHolderCapability();
+            caseLastWords(dir);
             begin("holder META: owned bounded wire storage and public-consumer round trips");
             runHolderMetaRegressions(dir, (bool passed, string name) { check(passed, name); });
         } catch (Throwable t) {

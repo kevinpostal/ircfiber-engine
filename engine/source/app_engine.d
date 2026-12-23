@@ -30,6 +30,7 @@ import ircfiber.irc.services_registry : initializeServicesOperations;
 import ircfiber.redis.protocol : RedisKeys;
 import ircfiber.logging : logJsonMap;
 import ircfiber.runtime_memory : RuntimeTelemetryCounters, sampleRuntimeMemory, logRuntimeMemorySample;
+import ircfiber.gc_release : releaseIdleGcPools;
 import ircfiber.term_signal : installTermSignalFlag, termSignal;
 import vibe.core.core : exitEventLoop;
 import core.sys.posix.signal : SIGTERM;
@@ -357,13 +358,20 @@ private void startRetiredClientMaintenance(ref EngineContext ctx) {
 private bool memorySamplerRunning;
 
 /// One local sampler, independent of Redis, collector health and OTLP enablement.
-/// No snapshot serialization, forced collection, disk writes or gateway pools.
+/// No snapshot serialization, disk writes or gateway pools; its only forced
+/// collection is the gated idle-pool release (ircfiber.gc_release).
 private void startRuntimeMemorySampler(ref EngineContext ctx) {
     if (memorySamplerRunning) return;
     memorySamplerRunning = true;
     try {
         runTask(() nothrow {
             scope(exit) memorySamplerRunning = false;
+            // A burst otherwise pins the GC pool at its high-water mark against
+            // the container ceiling for the rest of the process (2026-12-20:
+            // two spikes took RSS from 1.1 GiB to 2.4 GiB of 2.5 GiB while the
+            // live heap stayed under 1 GiB). Hand whole idle pools back when
+            // free heap clearly dominates, at most every five minutes.
+            long lastGcReleaseMs;
             while (true) {
                 try {
                     auto sample = sampleRuntimeMemory();
@@ -427,6 +435,7 @@ private void startRuntimeMemorySampler(ref EngineContext ctx) {
                     logRuntimeMemorySample(sample, "engine");
                     if (ctx.runtimeDiagnostics !is null)
                         ctx.runtimeDiagnostics.tryPublish(compactRuntimeMemorySample(sample));
+                    releaseIdleGcPools("engine", lastGcReleaseMs);
                 } catch (Throwable e) {
                     // A bad sample must not terminate future observation. Do not
                     // use logException: its immediate network export can stall

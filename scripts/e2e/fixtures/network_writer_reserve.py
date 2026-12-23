@@ -28,6 +28,8 @@ from fixture_http import LoopbackFixtureCookies
 from routed_fixture import IRC, TCP, lock, serve, state
 
 WRITERS = "irc:holder:maintenance:writers"
+HB_PREFIX = "irc:holder:maintenance:writers:hb:"
+HB_TTL = "3600"
 EXCLUSION = "irc:holder:maintenance:write-exclusion"
 ASSIGNMENTS = "irc:assignments"
 HISTORICAL_COUNT = 256
@@ -227,6 +229,10 @@ def run(args, case_dir, stack):
     def seed_writers(count):
         additional = {f"fixture-historical-writer-{number:03d}" for number in range(count)} - retained
         assert redis("SADD", WRITERS, *sorted(additional)) == str(len(additional))
+        # Seeded writers must look live: the saturated gate reaps members
+        # with no heartbeat key (orphaned by a past restart/crash).
+        for token in sorted(additional):
+            assert redis("SET", HB_PREFIX + token, "1", "EX", HB_TTL) == "OK"
         retained.update(additional)
         return additional
 
@@ -286,6 +292,7 @@ def run(args, case_dir, stack):
         assert writer_acknowledged()
         # Only undo this fixture's extra pressure, not the 256 incident records.
         assert redis("SREM", WRITERS, *sorted(extra)) == str(len(extra))
+        assert redis("DEL", *[HB_PREFIX + token for token in sorted(extra)]) == str(len(extra))
         retained.difference_update(extra)
         assert len(retained) == HISTORICAL_COUNT and writer_acknowledged()
         print(f"PASS: a fresh default POST at {args.capacity[0]} was refused before creating a row or IRC socket", flush=True)

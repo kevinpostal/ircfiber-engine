@@ -20,7 +20,7 @@ import tarfile
 import time
 import uuid
 
-OLD = 'sha256:8e7447fa51f9b2fa88fb4b88de8687af6483d8e078c147181469125bc0d82f09'
+OLD = 'sha256:f525801358f262f1b49a30028b834c0c01d7a76dea337c8c0752756c367d8959'
 OLD_REVISION = 'fea67fb48f891791a443367f9169ed32bc5a923e'
 # OLD declares plain OLD_REVISION in its OCI revision and runtime build metadata.
 # This digest is that Git revision's source, not a reproducible-binary claim.
@@ -28,8 +28,8 @@ OLD_REVISION = 'fea67fb48f891791a443367f9169ed32bc5a923e'
 # synchronously, with the accepted control FD retained through relay. Actual
 # image/executable identity and kernel accepted-FD/in-flight proof remain required.
 OLD_IPC_SHA = '264822932e60e3c8200a8844a6cc21433be3c2e19635efe2ec0fca3e396b774f'
-OLD_ENGINE = 'sha256:f9a5a59d2ba3ae99c002a1a6666007ecbe5bd36e032f8277622de7fbdbb06c89'
-OLD_ENGINE_EXE = '44bd1b4b292e12a8c9ff63e127a9ecc64f59734f754836ff67f2b0f642c41861'
+OLD_ENGINE = 'sha256:9b4d9698367abd64677e5fd937c72c4e8f6f457c6a3dc1aedbb245b01f094109'
+OLD_ENGINE_EXE = 'dfda7817ab07e4016f9ff521a786f55d768105d3e6db1242a6a41314e2e2cdbb'
 BASE = Path(os.environ['COORDINATED_ROOT_DIR'])
 TOOLS = BASE / 'tools'
 
@@ -77,10 +77,12 @@ def manifest():
                 'actual collector source differs from recorded source')
     docker = m.Docker()
     info = docker.request('GET', '/info')
-    require(re.fullmatch(r'colima(?:-[A-Za-z0-9_.-]+)?', info.get('Name', '')) and
+    # Owned non-production qualification daemons only: Colima VMs or the
+    # dedicated Ocean droplet. Never the production host.
+    require(re.fullmatch(r'colima(?:-[A-Za-z0-9_.-]+)?|ocean-small', info.get('Name', '')) and
             info.get('CgroupDriver') == 'systemd' and info.get('CgroupVersion') == '2' and
             not any('rootless' in option for option in info.get('SecurityOptions', [])),
-            'only native owned Colima systemd/cgroup-v2 Docker daemon permitted')
+            'only owned qualification systemd/cgroup-v2 Docker daemon permitted')
     require(set(spec['containers']) == {'holder', 'engine', 'gateway', 'sysagent', 'redis', 'mongo',
                                       'mock-irc', 'egress-a', 'egress-b'},
             'complete exact fixture container manifest required')
@@ -182,12 +184,12 @@ def initialize(case):
     engine = docker.inspect(spec['containers']['engine']['id'])
     require(holder['Image'] == OLD and engine['Image'] == spec['oldEngineImageId'] and
             holder['State']['Running'] and engine['State']['Running'], 'exact preserved old pair required')
-    require(engine['Image'] == OLD_ENGINE, 'exact physically retained f9 engine required')
+    require(engine['Image'] == OLD_ENGINE, 'exact physically retained old engine required')
     members = {int(pid) for file in (Path('/sys/fs/cgroup' + k.proc_cgroups(engine['State']['Pid']))).rglob('cgroup.procs')
                for pid in file.read_text().split()}
     binaries = [pid for pid in members if os.readlink('/proc/%d/exe' % pid) == '/app/irc-fiber-engine']
     require(len(binaries) == 1 and k.executable_sha256(binaries[0]) == OLD_ENGINE_EXE,
-            'actual old engine executable differs from retained f9 binary')
+            'actual old engine executable differs from retained old binary')
     pid, _, _ = k.holder_process(holder)
     image_sha = image_binary_digest(docker, spec)
     require(k.executable_sha256(pid) == image_sha, 'running old holder binary differs from immutable image')
@@ -242,7 +244,14 @@ def fault(kind):
     if kind.startswith('writer-'):
         token = 'f976b00b-3612-42f1-bb86-0699a4af1d94'
         m.REDIS = spec['containers']['redis']['name']
-        return {'result': docker.redis('SADD' if kind == 'writer-inflight' else 'SREM', c.WRITERS, token)}
+        # A real in-flight writer owns a heartbeat key (network_write_gate);
+        # without one the saturation-path orphan reaper removes the token.
+        heartbeat = c.WRITERS + ':hb:' + token
+        if kind == 'writer-inflight':
+            docker.redis('SET', heartbeat, '1', 'EX', '3600')
+            return {'result': docker.redis('SADD', c.WRITERS, token)}
+        docker.redis('DEL', heartbeat)
+        return {'result': docker.redis('SREM', c.WRITERS, token)}
     if kind.startswith('route-'):
         m.REDIS = spec['containers']['redis']['name']
         key = 'irc:egress:admission:north'
@@ -265,9 +274,15 @@ def fault(kind):
             client.request('META', {'id': saved['id'], 'meta': saved['meta']})
             backup.unlink()
             return {'restored': True}
-        rows = client.request('LIST', {})['connections']
-        row = next(row for row in rows if row.get('state') == 'open' and isinstance(row.get('meta'), dict))
-        m.durable(backup, {'id': row['id'], 'meta': row['meta']}, exclusive=True)
+        if backup.exists():
+            # Re-assert the same row's fault: the live engine refreshes META
+            # periodically, and a real persistently bad META would not heal.
+            saved = m.private_json(backup)
+            row = {'id': saved['id'], 'meta': saved['meta']}
+        else:
+            rows = client.request('LIST', {})['connections']
+            row = next(row for row in rows if row.get('state') == 'open' and isinstance(row.get('meta'), dict))
+            m.durable(backup, {'id': row['id'], 'meta': row['meta']}, exclusive=True)
         meta = dict(row['meta'])
         if kind == 'missing-meta':
             meta = None
@@ -284,55 +299,98 @@ def fault(kind):
 
 
 def route_attempt():
-    spec, docker = manifest()
-    engine = docker.inspect(spec['containers']['engine']['id'])
-    mount = next(mount for mount in engine['Mounts'] if mount['Destination'] == '/egress')
+    # The Docker daemon is heavily loaded during activation (the collector
+    # polls it every second); its 20 s API timeout can fire transiently.
+    # Retry resolution boundedly. Every step here is read-only and the
+    # 90 s disappearance window below still bounds the whole attempt.
+    detail = None
+    for _ in range(4):
+        try:
+            spec, docker = manifest()
+            engine = docker.inspect(spec['containers']['engine']['id'])
+            mount = next(mount for mount in engine['Mounts'] if mount['Destination'] == '/egress')
+            break
+        except m.Refused:
+            raise
+        except Exception as error:
+            detail = '%s errno=%s' % (type(error).__name__, getattr(error, 'errno', '-'))
+            time.sleep(5)
+    else:
+        raise m.Refused('dynamic control resolution unavailable: %s' % detail)
     path = c.host_path(mount['Source']) / 'dynamic/tailscaled.sock'
     deadline = time.monotonic() + 90
     while path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     require(not path.exists(), 'dynamic control exclusion was never physically held')
+    # The host socket path exceeds the 108-byte sun_path limit, so connect by
+    # basename from inside the directory; existence was checked above.
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous = os.getcwd()
     try:
+        os.chdir(str(path.parent))
         try:
-            client.connect(str(path))
+            client.connect(path.name)
         except FileNotFoundError:
             return {'externalRetargetConnectBlocked': True}
         raise m.Refused('external dynamic retarget producer could connect while excluded')
     finally:
+        os.chdir(previous)
         client.close()
 
 
 def hold_dial():
+    # A production in-flight DIAL persists on the engine's open holder stream;
+    # a single 40 s attempt would die before the collector's pre-stop census
+    # (and the holder aborts the pending DIAL with its requester), so the
+    # census would see nothing and wrongly proceed. Keep overlapping pending
+    # DIALs until one reaches CONNECTED (gates cleared) or the bound hits.
     spec, docker = manifest()
     holder = docker.inspect(spec['containers']['holder']['name'])
     pid, _, _ = k.holder_process(holder)
     env = m.env_map(holder['Config']['Env'])
     path = Path('/proc/%d/root' % pid) / env['IRCFIBER_HOLDER_ADDR'][7:].lstrip('/')
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(40)
     network = str(uuid.uuid4())
     request = {'tag': {'networkId': network, 'userId': str(uuid.uuid4()), 'name': 'owned-inflight-fixture'},
                'host': 'mock-irc', 'port': 16669, 'tls': 'implicit', 'sni': 'mock-irc',
                'token': env.get('IRCFIBER_HOLDER_TOKEN', '')}
+    pending = []
     held_id = None
+    stop = time.monotonic() + 900
     try:
-        with k.network_namespace(pid):
-            sock.connect(str(path))
-        sock.sendall(('DIAL ' + json.dumps(request) + '\n').encode())
-        stream = sock.makefile('rb')
-        for _ in range(64):
-            line = stream.readline(65536)
-            if not line or line.startswith(b'FAILED '):
-                break
-            if line.startswith(b'CONNECTED '):
-                held_id = json.loads(line[len(b'CONNECTED '):])['id']
-                break
+        while held_id is None and time.monotonic() < stop:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(40)
+            try:
+                with k.network_namespace(pid):
+                    sock.connect(str(path))
+                sock.sendall(('DIAL ' + json.dumps(request) + '\n').encode())
+                pending.append(sock)
+                if len(pending) > 3:
+                    pending.pop(0).close()
+                stream = sock.makefile('rb')
+                for _ in range(64):
+                    try:
+                        line = stream.readline(65536)
+                    except socket.timeout:
+                        break
+                    if not line or line.startswith(b'FAILED '):
+                        break
+                    if line.startswith(b'CONNECTED '):
+                        held_id = json.loads(line[len(b'CONNECTED '):])['id']
+                        break
+            except (OSError, ValueError):
+                sock.close()
+                if pending and pending[-1] is sock:
+                    pending.pop()
+                time.sleep(1)
         require(held_id is not None, 'in-flight DIAL never positively reached CONNECTED')
-        stream.close()
         return {'actualDialAdmitted': True, 'holderId': held_id}
     finally:
-        sock.close()
+        for sock in pending:
+            try:
+                sock.close()
+            except OSError:
+                pass
         if held_id:
             control = observer(spec, docker)
             try:
@@ -363,12 +421,15 @@ def audit(case):
     collector.check_restart_authorities()
     require(record['historicalNamespaceUnprovable'] is (record['generation'] is None) and
             (record['generation'] is None or record['members']), 'invented/missing source namespace proof')
-    events = subprocess.run(['docker', '--host', 'unix:///var/run/docker.sock', 'events',
-                             '--since', str(spec['startedAt']), '--until', str(int(time.time()) + 1),
-                             '--filter', 'type=container', '--format', '{{json .}}'],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-    require(events.returncode == 0 and len(events.stdout) <= 16 << 20, 'actual Docker lifecycle event inventory unavailable')
-    rows = [json.loads(line) for line in events.stdout.splitlines()]
+    # `docker events --since` replays only the daemon's in-memory ring of the
+    # last 256 events; the collector's polling execs overflow it within one
+    # activation. The fixture streams container events live from before the
+    # attempt into a root-private file; read that complete record instead.
+    stream = BASE / (case + '-events.jsonl')
+    require(stream.is_file() and stream.stat().st_size <= 64 << 20 and
+            stream.stat().st_mode & 0o077 == 0, 'actual Docker lifecycle event inventory unavailable')
+    rows = [json.loads(line) for line in stream.read_text().splitlines() if line.strip()]
+    require(rows, 'actual Docker lifecycle event inventory unavailable')
     m.durable(root / 'docker-events.json', rows, exclusive=True)
     sid, eid = spec['containers']['sysagent']['id'], fence['oldEngineId']
     fence_ns, proof_ns = (root / 'fence.json').stat().st_mtime_ns, (root / 'quiesced-restart-authorities.json').stat().st_mtime_ns
@@ -395,7 +456,7 @@ def authority_fault(kind):
     root = BASE / 'activation'
     require(root.is_dir() and not (root / 'fence.json').exists(), 'fault must start before sole activation fence')
     actor = docker.inspect(spec['containers']['sysagent']['id'])
-    require(actor['State']['Running'] and actor['Id'] == docker.inspect(actor['Name'])['Id'],
+    require(actor['State']['Running'] and actor['Id'] == docker.inspect(actor['Name'].lstrip('/'))['Id'],
             'fault target must be exact original running sysagent')
     m.durable(root / 'physical-fault-armed.json', {'kind': kind, 'atMs': m.now_ms()}, exclusive=True)
     if kind == 'continuous-restart':
@@ -743,6 +804,9 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        # Name the fault class without host paths: a StopIteration is a
+        # missing mount, an OSError carries errno, anything else is a bug.
         print(str(error) if isinstance(error, m.Refused) else
-              'owned Linux helper refused; private evidence retained', file=sys.stderr)
+              'owned Linux helper refused (%s errno=%s); private evidence retained' %
+              (type(error).__name__, getattr(error, 'errno', '-')), file=sys.stderr)
         sys.exit(1)

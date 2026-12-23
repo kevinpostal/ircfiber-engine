@@ -28,6 +28,7 @@ import holder.dial : dnsCacheStats, DNS_CACHE_TTL_MS, DNS_CACHE_MAX_ADDRESSES;
 import holder.protocol;
 import holder.held : HeldMemoryCounters, HeldQueueCounters, sampleHeldMemory;
 import ircfiber.runtime_memory : sampleRuntimeMemory, runtimeMemorySampleJson, compactRuntimeDiagnosticJson;
+import ircfiber.gc_release : releaseIdleGcPools;
 import ircfiber.runtime_diagnostic : RuntimeDiagnosticWriter, DiagnosticStatus, DiagnosticAdmission,
     runtimeDiagnosticDefaultPath;
 
@@ -98,6 +99,11 @@ private int runDaemon() {
         // Independent of IPC, Redis and exporters. The shared sampler reads
         // bounded procfs/GC diagnostics only; it never initializes large pools.
         safeFiberRun("holder_memory_sampler", "", {
+            // A relay backlog can grow the GC pool by hundreds of MiB that the
+            // runtime keeps as free heap after the burst. Return whole idle
+            // pools to the OS only when free clearly dominates live data, and
+            // at most every five minutes, so steady relaying pays no extra pause.
+            long lastMinimizeMs;
             while (termSignal() == 0) {
                 try {
                     import std.json : JSONValue;
@@ -152,6 +158,7 @@ private int runDaemon() {
                         logJsonMap("warn", "holder", "Runtime diagnostic not admitted",
                             ["event": "memory_diagnostic_unavailable", "reason": "mailbox_not_admitted"]);
                     logJsonMap("info", "holder", "Runtime memory sample", diagnostic, true);
+                    releaseIdleGcPools("holder", lastMinimizeMs);
                 } catch (Exception) {
                     logJsonMap("warn", "holder", "Runtime memory sample unavailable",
                         ["event": "memory_sample_unavailable", "reason": "sampling_error"]);

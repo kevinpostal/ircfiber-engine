@@ -1,28 +1,14 @@
-# ircfiber-engine — IRC Daemon
+# IRC Fiber · Connection engine
 
-**D daemon that holds IRC TCP/TLS for IRC Fiber.** Always-on, rejoins, replays via `CHATHISTORY`. Portfolio analog for **Celery workers + Python daemons** at scale.
+The engine holds IRC connections open while clients are offline. It handles network registration, rejoins channels after a disconnect, and requests missed messages with `CHATHISTORY` on networks that support it.
 
-<p align="center">
-  <a href="https://github.com/kevinpostal/irc-fiber">
-    <img src="https://github.com/kevinpostal/irc-fiber/releases/download/v0.3.0-demo/irc-fiber-final-minimal.gif" width="800" alt="IRC Fiber demo — #zod typing" />
-  </a>
-</p>
+[Build locally](#quick-start) · [Testing](#testing) · [Contributing](https://github.com/ircfiber/.github/blob/main/CONTRIBUTING.md) · [Security](https://github.com/ircfiber/.github/blob/main/SECURITY.md)
 
-![D LDC 1.41](https://img.shields.io/badge/D-LDC%201.41-8B0000)
-![vibe.d](https://img.shields.io/badge/vibe.d-0.10-8B0000)
-![Redis](https://img.shields.io/badge/Redis-7-DC382D)
-![Ansible](https://img.shields.io/badge/Ansible-decoupled-E00)
-[![Hits](https://hits.dwyl.com/kevinpostal/ircfiber-engine.svg)](https://hits.dwyl.com/kevinpostal/ircfiber-engine)
-
-<p align="center"><a href="https://skillicons.dev"><img src="https://skillicons.dev/icons?i=d,redis,py&perline=5" alt="Skills" /></a></p>
-
-## Why this matters for hiring
-
-At **Rabl** I ran `Celery` + `RabbitMQ` (10K+ jobs/day) and at **National Services Group** I fixed memory leaks via profiling/caching. This daemon is the same — but for IRC:
+## Overview
 
 * **Holds connections:** `engine/source/ircfiber/irc/{connection,manager,parser}.d` — per-network `ConnectionServer`, `SASL`/`CAP`/`CHATHISTORY`, exponential backoff, `TLS` soft-reconnect.
-* **Sharded + resilient:** `ServerRegistry` shards networks across `engine` hosts, `EngineJanitor` TTL (Redis `EXPIRE 600s`), `NetworkStateSnapshot` survives `docker restart` / host reboot — same patterns as `Celery` + `Redis` + `Mongo` I shipped.
-* **Ops:** `Containerfile.engine` (`base` → `builder-common` → `builder-engine` → `runtime-engine`) **never compiles `frontend/`/`backend/`** — `make ship-engine` (ircfiber-infra) builds on the prod host and hot-swaps `ircfiber-engine-*` only, gateway stays up.
+* **Sharded + resilient:** `ServerRegistry` shards networks across `engine` hosts, `EngineJanitor` TTL (Redis `EXPIRE 600s`), `NetworkStateSnapshot` survives `docker restart` / host reboot.
+* **Ops:** `Containerfile.engine` (`base` → `builder-common` → `builder-engine` → `runtime-engine`) **never compiles `frontend/`/`backend/`** — `make ship-engine` (from the infrastructure checkout) builds on the prod host and hot-swaps `ircfiber-engine-*` only, gateway stays up.
 
 Server ban/throttle classification ignores IRC colour/style codes and letter
 spacing, including Super Nets' decorated `ENTER THE VOID` refusal. A rejected
@@ -72,51 +58,47 @@ Crash adoption merges committed Redis cursors with unresolved holder-META intent
 a complete pre-gap seed must not erase a stalled failed-storage page's retry.
 Unresolvable timestamp-only boundaries remain explicitly stalled.
 
-Part of [kevinpostal/irc-fiber](https://github.com/kevinpostal/irc-fiber) superproject.
-
 ## Quick start
 
+Use Git, the LDC compiler, and DUB. Clone with submodules to include the pinned [shared library](https://github.com/ircfiber/common).
+
 ```bash
-git clone --recurse-submodules https://github.com/kevinpostal/ircfiber-engine.git
-cd ircfiber-engine
-./scripts/generate-version.sh
-dub --root=common build && dub --root=engine build
-./engine/irc-fiber-engine --config config/dev.conf
+git clone --recurse-submodules https://github.com/ircfiber/engine.git
+cd engine
+dub build --root=engine --config=engine --compiler=ldc2
+dub build --root=engine :holder --compiler=ldc2
 ```
+
+For component-specific build instructions and test requirements, see the [engine development guide](engine/README.md).
 
 ### Docker
 
+The Compose service is named `ircfiber-engine`. Inspect its resolved configuration and follow its logs from the repository root:
+
 ```bash
-docker compose up -d  # Containerfile.engine --target runtime-engine
-docker compose logs -f engine
+docker compose config --services
+docker compose logs -f ircfiber-engine
 ```
 
 ## Structure
 
 ```
-ircfiber-engine/
+engine/
  engine/source/app_engine.d
  engine/source/ircfiber/{irc/{connection,manager,parser,sasl},engine/{bootstrap,consumer,processor,state}}
- common/                                  # pinned ircfiber-common git submodule
+ common/                                  # pinned common git submodule
  backend/dub.sdl + dub.selections.json           # stub for dub validation
  Containerfile.engine + Makefile.engine + docker-compose.yml
- (deploys: `make ship-engine` from ircfiber-infra — site/deploy/playbooks/engine-deploy.yml)
 ```
 
 ## Configuration
 
-```bash
-cp ../site/deploy/inventories/production/group_vars/vault.example.yml ../site/deploy/inventories/production/group_vars/vault.yml
-op inject -i vault.example.yml -o vault.yml  # 1Password, or Codespaces secret
-ansible-vault edit ../site/deploy/inventories/production/group_vars/vault.yml
-```
-
-No hardcoded `ircfiber_admin_password` — via `vault_ircfiber_admin_password`.
+Start with [the development configuration](config/dev.conf) and the service definitions in [docker-compose.yml](docker-compose.yml). Keep credentials outside version control. Production deployment is separate from building or testing the engine locally.
 
 ## Deployment
 
 ```bash
-make -C .. ship-engine        # from ircfiber-infra: build on the prod host, deploy by image id
+make -C .. ship-engine        # from the infrastructure checkout: build on the prod host, deploy by image id
 # hot-swaps the engine container only (IRC sockets held by the holder; gateway untouched)
 ```
 
@@ -129,9 +111,9 @@ Durable archive ingress uses `/var/lib/ircfiber/archive` by default. Mount persi
 ## Testing
 
 ```bash
-dub --root=engine test && dub --root=common test
-# common/ is a submodule of kevinpostal/ircfiber-common; bump the gitlink to update it
-python3 -m pytest tests/irc_parity -v  # against mock ircd
+dub run --root=engine --config=architecture-test
+dub run --root=engine --config=startup-test
+dub test --root=common
 ```
 
 ### Scrollback retention and reaction history regression
@@ -156,6 +138,16 @@ only configured NordVPN SOCKS exits, without Mullvad or shared-direct fallback.
 network remains direct-only). An empty order or malformed stored preferences
 starts no dial. `preferredExit` biases an eligible exit within its provider
 tier and cannot enable an omitted provider.
+
+`digitalocean` is the last resort: the address of a server IRC Fiber runs,
+behind a private SOCKS5 proxy (`IRCFIBER_DIGITALOCEAN_POOL`). An order may
+list it only last, after another route, and hard-blocking every other route
+blocks the network instead of moving it there. It is dialed once the routes
+before it have failed or refused the sign-on. When a network bans a user
+during a live session, that user is kept off it on that host for 30 days
+(`irc:egress:session-ban:<user>:<host>`); their other routes work as before.
+Failed dials never mark it dead, and the daily reachability sweep skips it.
+
 After a registered session survives 60 seconds, an upstream socket loss makes
 that client prefer another exit for five minutes. Correlated losses on two
 distinct IRC hostnames within 90 seconds exclude their shared static exit
@@ -346,20 +338,24 @@ specific refusal and source/binary identity is retained before deleting only
 the exact temporary domain containers. These cases are not a coordinated cut
 or a full-load qualification receipt.
 
-The selected rollout is the atomic old `f9a5` engine + `8e7447` holder to the
-new engine + new holder. No interim or fallback new-engine/old-holder start is
-authorized. `legacy_holder_continuity` is therefore inapplicable to this order,
-not waived or passed. Exact old-source/kernel provenance, snapshot compatibility,
-positive producer absence and the physical paired cut remain mandatory.
+The selected rollout is the atomic old `07284629` engine (live 2026-12-10..12,
+source `3c6b704b`) + `f5258013` holder (live since 2026-11-16, source
+`fea67fb`) to the new engine + new holder (both source `e4cf2676`). No interim
+or fallback new-engine/old-holder start is authorized.
+`legacy_holder_continuity` is therefore inapplicable to this order, not waived
+or passed. The pinned old digests were re-pinned from the vanished `f9a5` /
+`8e7447` images to the live-provenance images above (operator-approved for
+WK-13); the receipt states the exact IDs. Exact old-source/kernel provenance,
+snapshot compatibility, positive producer absence and the physical paired cut
+remain mandatory.
 
 
 
 
 ## Links
 
-* Superproject: [kevinpostal/irc-fiber](https://github.com/kevinpostal/irc-fiber)
-* Site: [kevinpostal/ircfiber-site](https://github.com/kevinpostal/ircfiber-site)
-* Common: [kevinpostal/ircfiber-common](https://github.com/kevinpostal/ircfiber-common)
+* [Shared D library](https://github.com/ircfiber/common)
+* IRC Fiber: [downloads](https://ircfiber.com/downloads) · [support](https://ircfiber.com/support)
 
 ## License
 

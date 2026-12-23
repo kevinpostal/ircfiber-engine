@@ -13,7 +13,7 @@
 /// Run with: `dub run --config=services-test` (from engine/engine).
 module services_test;
 
-import std.algorithm : any, canFind, filter, startsWith;
+import std.algorithm : any, canFind, endsWith, filter, startsWith;
 import std.array : array;
 import std.conv : to;
 import std.stdio : stderr, writeln;
@@ -92,6 +92,8 @@ final class FakeHost : ServicesHost {
     void markerChanged() { ++markers; }
     void adoptOwnAccount(string a) { adopted = a; who = ServicesActor(ServicesActorState.account, a); }
     bool ownChannelStatus(string, out string p) { p = "@"; return true; }
+    bool managed;
+    bool managedNetwork() { return managed; }
 }
 
 /// Scriptable adapter: runs `specs` frames in order, then `finish`.
@@ -838,6 +840,23 @@ void nativeIdentityChecks() {
                 && r.last.capabilities["accountRegister"]["registration"]["protocol"].get!string == "native"
                 && !r.host.written.length);
         }
+    }
+    {
+        auto r = nativeRig();
+        r.run(r.request(ServiceAction.accountInfo, `{"account":"ACCT"}`));
+        ok("identified own INFO goes to the trusted NickServ, not the native self view",
+            !r.results.length && r.host.written == ["WHOIS NickServ"]);
+        r.verify("services.test", "services.test", "NickServ", ANOPE_21_VERSION ~ " services.test");
+        r.fenceReply(0);
+        ok("identified own INFO sends the real NickServ INFO for the account",
+            !r.results.length && r.host.written.canFind("PRIVMSG NickServ@services.test :INFO ACCT"));
+    }
+    {
+        auto r = nativeRig(false);
+        r.run(r.request(ServiceAction.accountInfo, `{"account":"ACCT"}`));
+        ok("identified own INFO keeps the native self view without a trusted NickServ",
+            r.last.status == ServiceStatus.confirmed && r.last.data["identified"].get!bool
+            && !r.host.written.length);
     }
     {
         auto r = nativeRig();
@@ -1837,6 +1856,187 @@ void recoveryTransitionChecks() {
     }
 }
 
+/// Account hub adapters end to end through the real transport: HELP gates,
+/// pre-reads, review revisions, writes and read-backs against scripted
+/// Anope 2.1 replies, plus the managed-network and 2.0 refusals.
+void accountHubChecks() {
+    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_grammar : ANOPE_21_VERSION;
+    stderr.writeln("\n[services.account.hub] NickServ account hub adapters");
+    registerIdentityServicesOperations();
+    scope (exit) {
+        clearServicesOperations();
+        setLegacyAuthTerminalClassifier(null);
+    }
+    // Consumes the Rig's wire in order: pin WHOIS/VERSION, fences, then the
+    // scripted service reply to every other NickServ body.
+    void drive(ref Rig r, ref size_t cursor, string[] delegate(string) reply,
+            string versionText = ANOPE_21_VERSION ~ " services.test") {
+        size_t guard;
+        while (cursor < r.host.written.length && guard++ < 500) {
+            const line = r.host.written[cursor++];
+            if (line == "WHOIS NickServ") {
+                r.verify("services.test", "services.test", "NickServ", versionText);
+                continue;
+            }
+            if (!line.startsWith("PRIVMSG ")) continue;
+            const at = line.indexOf(" :");
+            if (at < 0) continue;
+            const body = line[at + 2 .. $];
+            if (body.startsWith("\x01PING ")) r.feed(SVC ~ "NOTICE me :" ~ body);
+            else if (body != "\x01VERSION\x01") foreach (t; reply(body)) r.feed(SVC ~ "NOTICE me :" ~ t);
+        }
+    }
+    bool wrote(ref Rig r, string body) {
+        return r.host.written.any!(l => l.endsWith(" :" ~ body));
+    }
+
+    // Scripted account `acct` on 2.1.
+    bool protect;
+    string[] nicks = ["acct", "acct_"];
+    string[] reply(string body) {
+        if (body == "INFO acct") {
+            string[] rows = ["Information about nick \x02acct\x02:", "Account: acct (ID: 1)",
+                "Email address: acct@example.org", protect ? "Options: Auto op, Protection" : "Options: Auto op"];
+            if (protect) rows ~= "Protection after: 20 seconds";
+            return rows;
+        }
+        if (body == "HELP SET")
+            return ["Syntax: \x02SET \x1Foption\x1F \x1Fparameters\x1F\x02", " ",
+                "Sets various nickname options. option can be one of:",
+                "    SET\x1BAUTOOP       Should services op you automatically.",
+                "    SET\x1BPROTECT      Enable protection for your nickname",
+                "Type \x02/msg NickServ HELP SET \x1Foption\x1F\x02 for more information on a specific option."];
+        if (body.startsWith("HELP ")) return ["Syntax: \x02" ~ body[5 .. $] ~ "\x02"];
+        if (body == "SET PROTECT 20") {
+            protect = true;
+            return ["Protection is now \x02on\x02 after \x0220 seconds\x02 for \x02acct\x02."];
+        }
+        if (body == "AJOIN LIST")
+            return ["acct's auto join list:", "1: \x02#a\x02", "2: \x02#k\x02 (key: hunter2)"];
+        if (body == "GLIST") {
+            string[] rows = ["List of nicknames belonging to your account:"];
+            foreach (n; nicks) rows ~= "\x02" ~ n ~ "\x02: registered on Nov 06 2026";
+            rows ~= nicks.length.to!string ~ (nicks.length == 1 ? " nickname in the account." : " nicknames in the account.");
+            return rows;
+        }
+        if (body == "DROP acct_")
+            return ["Please confirm that you want to drop \x02acct_\x02 with \x02/msg NickServ DROP\x1Bacct_\x1BCode42\x02"];
+        if (body == "DROP acct_ Code42") {
+            nicks = ["acct"];
+            return ["Nickname \x02acct_\x02 has been dropped."];
+        }
+        return ["Unknown command \x02" ~ body ~ "\x02."];
+    }
+
+    {
+        auto r = Rig.make();
+        r.host.managed = true;
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountDrop, `{"nick":"acct_"}`));
+        drive(r, cursor, &reply);
+        ok("account hub: the Fiber network never drops its NickServ account",
+            r.last.status == ServiceStatus.rejected && r.last.reasonCode == "managed_account"
+            && !r.host.written.any!(l => l.canFind(":DROP") || l.canFind(":HELP DROP")));
+    }
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountSettings, `{}`));
+        drive(r, cursor, &reply, "Anope-2.0.20 services.test");
+        ok("account hub: the Anope 2.0 grammar answers unavailable/unsupported without a command",
+            r.last.status == ServiceStatus.unavailable && r.last.reasonCode == "unsupported"
+            && r.last.capabilities["accountSettings"]["state"].get!string == "unsupported"
+            && !wrote(r, "INFO acct"));
+    }
+    string revision;
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountSettings, `{}`));
+        drive(r, cursor, &reply);
+        auto d = r.last.data;
+        ok("account hub: own settings come from own INFO plus the HELP SET option list",
+            r.last.status == ServiceStatus.confirmed && d["kind"].get!string == "accountSettings"
+            && d["email"].get!string == "acct@example.org" && d["autoop"].get!bool && !d["protect"].get!bool
+            && d["availableOptions"].length == 2 && d["availableOptions"][1].get!string == "protect"
+            && r.last.capabilities["accountSet"]["state"].get!string == "allowed"
+            && r.last.capabilities["accountLogout"]["state"].get!string == "allowed"
+            && r.last.revision.length == 64 && !r.last.details.length);
+        revision = r.last.revision;
+
+        auto q = r.request(ServiceAction.accountSet, `{"option":"protect","value":"20s"}`);
+        q.expectedRevision = revision;
+        r.run(q);
+        drive(r, cursor, &reply);
+        ok("account hub: SET PROTECT sends whole seconds and is confirmed by the INFO read-back",
+            wrote(r, "SET PROTECT 20") && r.last.status == ServiceStatus.confirmed
+            && r.last.data["verification"].get!string == "readback" && r.last.data["effect"].get!string == "changed");
+
+        auto stale = r.request(ServiceAction.accountSet, `{"option":"protect","value":"off"}`);
+        stale.expectedRevision = revision;
+        r.run(stale);
+        drive(r, cursor, &reply);
+        ok("account hub: a write reviewed against older settings is stale and sends nothing",
+            r.last.status == ServiceStatus.stale && !wrote(r, "SET PROTECT OFF"));
+    }
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountAjoinList, `{}`));
+        drive(r, cursor, &reply);
+        const text = r.last.toJson().toString;
+        ok("account hub: AJOIN LIST reports key presence only",
+            r.last.status == ServiceStatus.confirmed && r.last.data["entries"].length == 2
+            && r.last.data["entries"][1]["hasKey"].get!bool && !text.canFind("hunter2"));
+    }
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountGroups, `{}`));
+        drive(r, cursor, &reply);
+        const groupsRevision = r.last.revision;
+        ok("account hub: GLIST offers ungroup and drop on an external network",
+            r.last.status == ServiceStatus.confirmed
+            && r.last.capabilities["accountUngroup"]["state"].get!string == "allowed"
+            && r.last.capabilities["accountDrop"]["state"].get!string == "allowed");
+        auto q = r.request(ServiceAction.accountDrop, `{"nick":"acct_"}`);
+        q.expectedRevision = groupsRevision;
+        r.run(q);
+        drive(r, cursor, &reply);
+        ok("account hub: DROP answers its own confirmation code once and verifies with GLIST",
+            wrote(r, "DROP acct_ Code42") && r.last.status == ServiceStatus.confirmed
+            && r.last.data["kind"].get!string == "dropped" && !r.last.details.length);
+    }
+    {
+        auto r = Rig.make();
+        r.host.managed = true;
+        size_t cursor;
+        nicks = ["acct", "acct_"];
+        r.run(r.request(ServiceAction.accountGroups, `{}`));
+        drive(r, cursor, &reply);
+        ok("account hub: GLIST on the Fiber network marks drop managed without asking HELP",
+            r.last.capabilities["accountDrop"]["state"].get!string == "unsupported"
+            && r.last.capabilities["accountDrop"]["reasonCode"].get!string == "managed_account"
+            && !wrote(r, "HELP DROP"));
+    }
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountLogout, `{}`));
+        drive(r, cursor, (string body) {
+            if (body != "LOGOUT") return reply(body);
+            // ns_logout acknowledges first; the ircd's logout (901) follows.
+            r.feed(SVC ~ "NOTICE me :Your nick has been logged out.");
+            r.host.who = ServicesActor(ServicesActorState.none, "");
+            r.t.onOwnAccount(r.host.who);
+            return cast(string[]) null;
+        });
+        ok("account hub: LOGOUT is confirmed by the server-stated logout, never cancelled by it",
+            r.last.status == ServiceStatus.confirmed && r.last.data["kind"].get!string == "loggedOut");
+    }
+}
+
 int main() {
     recoveryTransitionChecks();
     nativeChecks();
@@ -1844,6 +2044,7 @@ int main() {
     mutationPreflightChecks();
     frameBoundsChecks();
     nativeIdentityChecks();
+    accountHubChecks();
     fingerprintChecks();
     foreach (c; servicesLegacyAuthChecks()) ok(c.name, c.passed);
     foreach (c; servicesLegacyMetaChecks()) ok(c.name, c.passed);
