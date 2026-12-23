@@ -13,6 +13,7 @@ Behaviour (just enough IRC for the engine to register and for the proof):
   * `PING :x`          -> `PONG :x`
   * `JOIN #chan`       -> echo JOIN + 353 / 366
   * `NAMES #chan`      -> 353 / 366
+  * `WHO #chan`        -> 315 (finish the engine's post-JOIN roster probe)
   * `QUIT`             -> logged (and visible in LINES_FILE)
   * every received line is appended to LINES_FILE (one per line, CRLF
     stripped) so the shell proof can grep for JOIN / NAMES / QUIT.
@@ -780,6 +781,10 @@ def handle(conn, addr, ino, connection):
                 elif cmd == "NAMES" and len(parts) > 1 and nick:
                     for chan in parts[1].split(","):
                         names(conn, nick, chan)
+                elif cmd == "WHO" and len(parts) > 1 and parts[1].startswith("#") and nick:
+                    # An unanswered roster probe owns the legacy reply slot.
+                    # Nick probes remain driven by the private-query scenarios.
+                    send(conn, f":{SERVER} 315 {nick} {parts[1]} :End of /WHO list")
                 elif cmd == "PART" and len(parts) > 1 and nick and parity_options["enabled"]:
                     for chan in parts[1].split(","):
                         send(conn, f":{nick}!u@mock PART {chan} :Leaving")

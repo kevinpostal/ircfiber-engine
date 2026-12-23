@@ -11,8 +11,8 @@
 /// This drives the real `startEventProcessor` loop with real sinks — no
 /// predicate-only checks. An untagged PRIVMSG is fed last as a positive
 /// control: it must land in all three sinks, which proves the harness
-/// would see a CTCP row if the gate regressed, and (being processed after
-/// the CTCP events) that their fire-and-forget Mongo writes had their turn.
+/// would see a CTCP row if the gate regressed, and that the archive
+/// worker drained the earlier records in FIFO order.
 ///
 /// Requires the local Redis (6379) and MongoDB (27017) of the dev stack.
 /// Env: IRCFIBER_REDIS_URL (default redis://127.0.0.1:6379),
@@ -21,7 +21,18 @@
 module processor_ctcp_test;
 
 import core.stdc.stdlib : _Exit;
-import core.time : msecs;
+import core.time : msecs, seconds, MonoTime;
+import core.sys.posix.sys.stat : chmod;
+import std.exception : enforce;
+import std.file : tempDir, mkdir, rmdirRecurse;
+import std.path : buildPath;
+import std.string : toStringz;
+import ircfiber.archive_protocol : archiveOwnerKey, archiveProjectionKey;
+import ircfiber.db.network : NetworkRepository;
+import ircfiber.irc.registry : ServerRegistry;
+import ircfiber.engine.archive_control : ArchiveControl, stopArchive;
+import ircfiber.engine.archive_worker : ArchiveWorker;
+import ircfiber.engine.archive_spool : ArchiveSpool, ArchiveSpoolConfig, ArchiveSpoolStatus;
 import std.algorithm : canFind, count, filter;
 import std.array : array;
 import std.conv : to;
@@ -209,11 +220,17 @@ int run() {
     cfg.id = randomUUID();
     cfg.name = NETWORK_NAME;
     cfg.nick = "me";
+    cfg.host = "ctcp.invalid";
+    cfg.port = 6697;
     const nid = cfg.id.toString();
+    const server = SERVER_ID ~ "-" ~ nid;
+    g_ctx.networkRepo = new NetworkRepository(redis);
+    g_ctx.networkRepo.save(cfg, userId);
+    redis.getDb().hset(RedisKeys.networkAssignments(), nid, server);
 
     auto events = EngineEventChannel.create();
     // addNetwork only registers the client and its owner; nothing dials.
-    auto mgr = new ConnectionManager(events, redis, SERVER_ID, null);
+    auto mgr = new ConnectionManager(events, redis, server, null);
     mgr.addNetwork(cfg, userId);
 
     g_ctx.connManager = mgr;
@@ -221,7 +238,36 @@ int run() {
     g_ctx.bufferManager = new BufferManager(redis);
     g_ctx.messageRepo = new MessageRepository();
     g_ctx.eventChannel = events;
-    g_ctx.localServer.serverId = SERVER_ID;
+    g_ctx.localServer.serverId = server;
+    g_ctx.serverRegistry = new ServerRegistry(redis);
+    // Production history now passes through the journal and its real
+    // catalog/owner gate. A serverless row is not a registered producer.
+    ArchiveSpoolConfig journal;
+    import core.sys.posix.stdlib : realpath;
+    import core.stdc.stdlib : free;
+    import std.string : fromStringz;
+    auto root = realpath(tempDir().toStringz, null);
+    enforce(root !is null, "resolve fixture directory");
+    scope(exit) free(root);
+    journal.directory = buildPath(fromStringz(root).idup, server);
+    mkdir(journal.directory);
+    enforce(chmod(journal.directory.toStringz, 448) == 0, "protect journal");
+    journal.maxBytes = 64 * 1024 * 1024;
+    journal.minFreeBytes = 0;
+    journal.diagnosticPath = "";
+    g_ctx.archiveSpool = new ArchiveSpool(journal);
+    ArchiveSpoolStatus status;
+    const deadline = MonoTime.currTime + 5.seconds;
+    while (MonoTime.currTime < deadline) {
+        if (g_ctx.archiveSpool.tryStatus(status) && (status.ready || status.failed)) break;
+        sleep(10.msecs);
+    }
+    enforce(status.ready && !status.failed, "journal unavailable: " ~ status.failureReason);
+    g_ctx.archiveControl = new ArchiveControl;
+    enforce(g_ctx.archiveControl.prepareScope(g_ctx, nid, uid), "history ownership not established");
+    g_ctx.archiveWorker = new ArchiveWorker(g_ctx.archiveSpool, g_ctx.messageRepo, null, redis);
+    g_ctx.archiveWorker.start();
+    g_ctx.archiveControl.start(g_ctx);
 
     // Subscribe before anything is processed; listen() returns once the
     // subscription is live. Module-level so no scope destructor runs: the
@@ -249,8 +295,7 @@ int run() {
     control.networkId = nid;
     control.channel = "#ctcp-control";
 
-    // Control last: once its async Mongo write has landed, the earlier CTCP
-    // events' writes (if the gate regressed) would have been spawned first.
+    // A committed control at the FIFO tail proves earlier events were drained.
     foreach (ev; [versionReq, pingReply, malformed, control]) events.put(ev);
 
     foreach (_; 0 .. 100) {
@@ -286,6 +331,15 @@ int run() {
     // this run's keys and rows from the real stores.
     stopEventSubscriber(g_sub, RedisKeys.events(uid));
     check!("live-channel listener stopped")(!g_sub.isListening);
+    stopArchive(g_ctx);
+    enforce(g_ctx.archiveSpool.tryStatus(status) && status.stopped, "journal did not stop");
+    rmdirRecurse(journal.directory);
+    redis.getDb().hdel(RedisKeys.networkAssignments(), nid);
+    redis.getDb().del(archiveOwnerKey(nid));
+    redis.getDb().del(archiveProjectionKey(server, nid));
+    g_ctx.serverRegistry.unregisterServer(server);
+    AppMongoConnection.getDb()["networks"].deleteOne(Bson(["id": Bson(nid)]));
+    AppMongoConnection.getDb()["history_network_fences"].deleteOne(Bson(["_id": Bson(nid)]));
     cleanup(redis, nid, uid);
     check!("Redis scrollback cleaned up")(scrollbackRows(redis, nid).length == 0);
     check!("user stream cleaned up")(streamRows(redis, uid).length == 0);

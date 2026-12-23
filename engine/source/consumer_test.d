@@ -172,6 +172,311 @@ version (RoutingPolicyTest) {
             "Consumer writer fixtures leaked canonical networks");
         writeln("consumer-write-test: queued effects, held archive replay and real provider proofs PASS");
     }
+
+    /// BNC client-certificate broker lifecycle and denial checks.
+    ///
+    /// Only admitted loopback fixtures and a unique, disposable database.
+    private void runBncCertificateChecks() {
+        import std.algorithm : canFind;
+        import std.array : replicate;
+        import std.datetime : Clock;
+        import std.exception : enforce;
+        import std.process : environment;
+        import std.string : replace, startsWith;
+        import std.uuid : parseUUID, randomUUID;
+        import vibe.data.bson : Bson;
+        import vibe.data.json : Json;
+        import ircfiber.db.bnc_certificates;
+        import ircfiber.db.mongo : AppMongoConnection;
+        import ircfiber.db.network : NetworkRepository;
+        import ircfiber.db.prefs_mongo : deletePrefsDoc;
+        import ircfiber.engine.bootstrap : EngineContext;
+        import ircfiber.engine.bnc_certificates : handleCertificateControl;
+        import ircfiber.models.network : NetworkConfig, TLSMode;
+        import ircfiber.redis.protocol : ControlMessage, RedisKeys;
+        import ircfiber.testing.isolated_db : isolatedTestRedis, connectIsolatedTestMongo;
+        enforce(environment.get("IRCFIBER_CONSUMER_TEST_ISOLATED", "") == "1",
+            "Certificate checks require explicit isolated-fixture admission");
+        auto redis = isolatedTestRedis("certificate broker");
+        enforce(redis !is null, "Certificate checks require an isolated Redis");
+        scope(exit) redis.close();
+        const database = "bnc_cert_" ~ randomUUID().toString().replace("-", "") ~ "_test";
+        enforce(connectIsolatedTestMongo("certificate broker", database), "Missing isolated Mongo");
+        scope(exit) {
+            static struct DropDatabase { int dropDatabase = 1; }
+            AppMongoConnection.getDb().runCommandChecked(DropDatabase());
+        }
+
+        EngineContext ctx;
+        ctx.redis = redis;
+        ctx.networkRepo = new NetworkRepository(redis);
+        const proofSocket = environment.get("IRCFIBER_CONSUMER_TEST_CERT_SOCKET", "");
+        ctx.localServer.serverId = proofSocket.length ? "bnc-cert-proof" : "bnc-cert-test-" ~ randomUUID().toString();
+        ctx.holder = null;
+        ctx.connManager = null;
+        const server = ctx.localServer.serverId;
+
+        auto nowMs() { return Clock.currTime.toUnixTime!long * 1000; }
+        const fixtureFp = replicate("a3", 32);
+        const fixtureEnv = "c2VhbGVkLWZha2UtaWRlbnRpdHk=";
+        const futureMs = nowMs() + 365 * 86_400_000L;
+
+        string[] resultIds;
+        string[] assignedNets;
+        scope(exit) {
+            foreach (id; resultIds) redis.getDb().del(bncCertificateResultKey(id));
+            foreach (nid; assignedNets) redis.getDb().hdel(RedisKeys.networkAssignments(), nid);
+        }
+
+        ControlMessage certControl(string op, string nid, string uid,
+                long rev, long deadline, string gen = "") {
+            auto cfg = Json.emptyObject;
+            cfg["requestId"] = Json(randomUUID().toString());
+            cfg["operation"] = Json(op);
+            if (gen.length) cfg["generation"] = Json(gen);
+            cfg["expectedRevision"] = Json(rev);
+            cfg["deadlineMs"] = Json(deadline);
+            return ControlMessage("bncCertificate", nid, uid, cfg);
+        }
+
+        Json dispatch(ControlMessage msg) {
+            auto live = msg;
+            handleCertificateControl(ctx, live);
+            const id = msg.config["requestId"].get!string;
+            resultIds ~= id;
+            auto ack = redis.getJson(bncCertificateResultKey(id));
+            auto ttl = redis.getDb().ttl(bncCertificateResultKey(id));
+            enforce(ttl > 0 && ttl <= 30,
+                "certificate ack must carry a 30 s TTL");
+            enforce(!ack.toString().canFind("envelope"),
+                "certificate ack must never carry credential bytes");
+            return ack;
+        }
+
+        void checkAck(string name)(Json ack, bool ok, string code = "") {
+            bool good = ack.type == Json.Type.object
+                && ack["ok"].type == Json.Type.bool_
+                && ack["ok"].get!bool == ok;
+            if (ok) good = good && ack["code"].type == Json.Type.undefined;
+            else good = good && ack["code"].type == Json.Type.string
+                && ack["code"].get!string == code;
+            check!name(good);
+        }
+
+        void saveNetwork(string nid, string uid, TLSMode tls, bool disabled) {
+            NetworkConfig cfg;
+            cfg.id = parseUUID(nid[]);
+            cfg.name = "bnc-cert-test";
+            cfg.nick = "certbot";
+            cfg.host = "cert.invalid";
+            cfg.port = 6697;
+            cfg.tls = tls;
+            cfg.verifyServerCertificates = tls != TLSMode.disabled;
+            cfg.disabled = disabled;
+            ctx.networkRepo.save(cfg, parseUUID(uid[]));
+            redis.getDb().hset(RedisKeys.networkAssignments(), nid, server);
+            assignedNets ~= nid;
+        }
+
+        const farFuture = nowMs() + 600_000;
+        const past = nowMs() - 1_000;
+
+        // ── Denials that need no canonical row ──
+        checkAck!"unknown operation is invalid"(dispatch(
+            certControl("rekey", randomUUID().toString(),
+                randomUUID().toString(), 0, farFuture)), false, "invalid");
+        checkAck!"malformed ids are invalid"(dispatch(
+            certControl("generate", "nope", "nada", 0, farFuture)), false, "invalid");
+        {
+            const ghostOwner = randomUUID().toString();
+            const ghostNet = randomUUID().toString();
+            checkAck!"expired deadline is rejected before any effect"(dispatch(
+                certControl("generate", ghostNet, ghostOwner, 0, past)), false, "expired");
+            check!("expired request creates no store")(
+                !hasCertificateStore(ghostOwner, ghostNet));
+        }
+        checkAck!"missing network is denied"(dispatch(
+            certControl("generate", randomUUID().toString(),
+                randomUUID().toString(), 0, farFuture)), false, "denied");
+
+        // ── Owned, assigned fixtures ──
+        const ownerA = randomUUID().toString();
+        const netA = randomUUID().toString();
+        saveNetwork(netA, ownerA, TLSMode.required, false);
+        checkAck!"wrong owner is denied"(dispatch(
+            certControl("generate", netA, randomUUID().toString(), 0, farFuture)),
+            false, "denied");
+        check!("denied request creates no store")(!hasCertificateStore(ownerA, netA));
+        checkAck!"generate without a capable holder is unavailable"(dispatch(
+            certControl("generate", netA, ownerA, 0, farFuture)), false, "unavailable");
+        check!("unavailable request creates no store")(!hasCertificateStore(ownerA, netA));
+
+        const ownerB = randomUUID().toString();
+        const netB = randomUUID().toString();
+        saveNetwork(netB, ownerB, TLSMode.required, true);
+        checkAck!"disabled destination cannot arm an identity"(dispatch(
+            certControl("generate", netB, ownerB, 0, farFuture)), false, "denied");
+
+        const ownerC = randomUUID().toString();
+        const netC = randomUUID().toString();
+        saveNetwork(netC, ownerC, TLSMode.disabled, false);
+        checkAck!"plaintext destination cannot arm an identity"(dispatch(
+            certControl("generate", netC, ownerC, 0, farFuture)), false, "denied");
+
+        // ── Broker CAS denial, then store lifecycle ──
+        const gen1 = randomUUID().toString();
+        enforce(storePendingCertificate(ownerA, netA, 0, gen1, fixtureFp,
+            futureMs, fixtureEnv) == 1, "first staged write must land revision 1");
+        checkAck!"stale revision loses the CAS before any holder work"(dispatch(
+            certControl("generate", netA, ownerA, 0, farFuture)), false, "conflict");
+        check!("lost CAS keeps the stored generation")(certificateStatus(ownerA, netA)
+            ["pending"]["generation"].get!string == gen1);
+        checkAck!"stale generation cannot activate"(dispatch(
+            certControl("activate", netA, ownerA, 1, farFuture, randomUUID().toString())),
+            false, "invalid");
+        checkAck!"unknown generation cannot revoke"(dispatch(
+            certControl("revoke", netA, ownerA, 1, farFuture, randomUUID().toString())),
+            false, "invalid");
+        checkAck!"rewrap without a capable holder is unavailable"(dispatch(
+            certControl("rewrap", netA, ownerA, 1, farFuture, gen1)), false, "unavailable");
+        {
+            auto status = certificateStatus(ownerA, netA);
+            check!("public status carries revision and pending, never an envelope")(
+                status["revision"].get!long == 1
+                && status["pending"]["generation"].get!string == gen1
+                && status["pending"]["fingerprint"].get!string == fixtureFp
+                && !status.toString().canFind("envelope"));
+        }
+        bool conflicted;
+        try storePendingCertificate(ownerA, netA, 0, randomUUID().toString(),
+            fixtureFp, futureMs, fixtureEnv);
+        catch (CertConflictException) conflicted = true;
+        check!("direct stale write loses the CAS")(conflicted);
+        bool badActivate;
+        try activateCertificate(ownerA, netA, 1, randomUUID().toString());
+        catch (CertInvalidException) badActivate = true;
+        check!("direct stale generation cannot activate")(badActivate);
+        enforce(activateCertificate(ownerA, netA, 1, gen1) == 2,
+            "activation must advance to revision 2");
+        {
+            auto status = certificateStatus(ownerA, netA);
+            check!("activation publishes the active slot and clears pending")(
+                status["revision"].get!long == 2
+                && status["active"]["generation"].get!string == gen1
+                && status["pending"].type == Json.Type.undefined);
+            auto sealed = loadActiveSealedCertificate(ownerA, netA);
+            check!("sealed load exposes the envelope to the broker only")(
+                sealed.found && sealed.envelope == fixtureEnv
+                && sealed.fingerprint == fixtureFp);
+        }
+        const fixtureEnv2 = "c2VhbGVkLXJld3JhcHBlZC1pZGVudGl0eQ==";
+        enforce(rewrapCertificateEnvelope(ownerA, netA, 2, gen1, fixtureFp,
+            futureMs, fixtureEnv2) == 3, "rewrap must advance to revision 3");
+        check!("rewrap rotates only the envelope")(
+            loadActiveSealedCertificate(ownerA, netA).envelope == fixtureEnv2);
+        bool metadataMismatch;
+        try rewrapCertificateEnvelope(ownerA, netA, 3, gen1, replicate("b7", 32),
+            futureMs, fixtureEnv);
+        catch (CertInvalidException) metadataMismatch = true;
+        check!("rewrap with different metadata is refused without a write")(
+            metadataMismatch
+            && certificateStatus(ownerA, netA)["revision"].get!long == 3);
+        bool badRevoke;
+        try revokeCertificate(ownerA, netA, 3, randomUUID().toString());
+        catch (CertInvalidException) badRevoke = true;
+        check!("revoke of an unknown generation is invalid")(badRevoke);
+        enforce(revokeCertificate(ownerA, netA, 3, gen1) == 4,
+            "revoke must advance to revision 4");
+        check!("revoke clears both slots")(certificateStatus(ownerA, netA)["revision"].get!long == 4
+            && certificateStatus(ownerA, netA)["active"].type == Json.Type.undefined
+            && !loadActiveSealedCertificate(ownerA, netA).found);
+        const gen2 = randomUUID().toString();
+        enforce(storePendingCertificate(ownerA, netA, 4, gen2, fixtureFp,
+            futureMs, fixtureEnv) == 5, "re-stage must advance to revision 5");
+        bool badDiscard;
+        try discardPendingCertificate(ownerA, netA, 5, randomUUID().toString());
+        catch (CertInvalidException) badDiscard = true;
+        check!("discard of an unknown generation is invalid")(badDiscard);
+        enforce(discardPendingCertificate(ownerA, netA, 5, gen2) == 6,
+            "discard must advance to revision 6");
+        checkAck!"activate after discard is invalid"(dispatch(
+            certControl("activate", netA, ownerA, 6, farFuture, gen2)), false, "invalid");
+
+        // ── Teardown hooks ──
+        const ownerD = randomUUID().toString();
+        const netD = randomUUID().toString();
+        saveNetwork(netD, ownerD, TLSMode.required, false);
+        enforce(storePendingCertificate(ownerD, netD, 0, randomUUID().toString(),
+            fixtureFp, futureMs, fixtureEnv) == 1, "teardown fixture must stage");
+        ctx.networkRepo.deleteById(parseUUID(netD));
+        try redis.getDb().hdel(RedisKeys.networkAssignments(), netD);
+        catch (Exception) {}
+        check!("network deletion destroys both generations")(
+            !hasCertificateStore(ownerD, netD)
+            && certificateStatus(ownerD, netD)["revision"].get!long == 0);
+
+        const ownerE = randomUUID().toString();
+        const netE = randomUUID().toString();
+        enforce(storePendingCertificate(ownerE, netE, 0, randomUUID().toString(),
+            fixtureFp, futureMs, fixtureEnv) == 1, "account fixture must stage");
+        AppMongoConnection.getDb()["bnc_login_certificates"].insertOne(Bson([
+            "owner": Bson(ownerE), "fingerprint": Bson(fixtureFp)]));
+        deletePrefsDoc(ownerE);
+        check!("account teardown destroys sealed rows and login bindings")(
+            !hasCertificateStore(ownerE, netE)
+            && AppMongoConnection.getDb()["bnc_login_certificates"]
+                .countDocuments(Bson(["owner": Bson(ownerE)])) == 0);
+
+        check!("stale delete cannot target a staged replacement")(!loadActiveSealedCertificate(ownerA, netA).found
+            && !loadPendingSealedCertificate(ownerA, netA).found);
+        auto old = randomUUID().toString();
+        auto next = randomUUID().toString();
+        storePendingCertificate(ownerA, netA, 6, old, fixtureFp, futureMs, fixtureEnv);
+        activateCertificate(ownerA, netA, 7, old);
+        storePendingCertificate(ownerA, netA, 8, next, fixtureFp, futureMs, fixtureEnv2);
+        checkAck!"holder loss cannot block local revocation"(dispatch(
+            certControl("revoke", netA, ownerA, 9, farFuture, old)), true);
+        check!"revoking the active generation preserves the unrelated pending identity"(
+            !loadActiveSealedCertificate(ownerA, netA).found
+            && loadPendingSealedCertificate(ownerA, netA).generation == next);
+        checkAck!"holder loss cannot block a pending discard"(dispatch(
+            certControl("discard", netA, ownerA, 10, farFuture, next)), true);
+        if (proofSocket.length) {
+            import ircfiber.holder_client : HolderClient;
+            enforce(proofSocket.startsWith("/tmp/bnc-cert-proof.") && !proofSocket.canFind(".."),
+                "Certificate broker proof requires a disposable local holder");
+            ctx.holder = new HolderClient(server, "unix://" ~ proofSocket);
+            ctx.holder.connectControl();
+            enforce(ctx.holder.certificateCapable(), "Holder did not offer certificate identity");
+            checkAck!"real Unix holder stages a generation"(dispatch(
+                certControl("generate", netA, ownerA, 11, farFuture)), true);
+            auto staged = loadPendingSealedCertificate(ownerA, netA);
+            enforce(staged.found && !loadActiveSealedCertificate(ownerA, netA).found,
+                "staging must not select a generation");
+            checkAck!"real holder verifies pending proof on activation"(dispatch(
+                certControl("activate", netA, ownerA, 12, farFuture, staged.generation)), true);
+            checkAck!"real holder stages a replacement"(dispatch(
+                certControl("generate", netA, ownerA, 13, farFuture)), true);
+            auto replacement = loadPendingSealedCertificate(ownerA, netA);
+            check!"replacement retains original active key"(replacement.found
+                && replacement.fingerprint != staged.fingerprint
+                && loadActiveSealedCertificate(ownerA, netA).generation == staged.generation);
+            checkAck!"real holder rewraps a stored generation"(dispatch(
+                certControl("rewrap", netA, ownerA, 14, farFuture, staged.generation)), true);
+            auto rewrapped = loadActiveSealedCertificate(ownerA, netA);
+            check!"rewrap preserves public identity with fresh envelope"(rewrapped.envelope != staged.envelope
+                && rewrapped.fingerprint == staged.fingerprint && rewrapped.expiresMs == staged.expiresMs);
+            checkAck!"real holder rotates only the selected generation"(dispatch(
+                certControl("activate", netA, ownerA, 15, farFuture, replacement.generation)), true);
+            checkAck!"retired generation cannot revoke its replacement"(dispatch(
+                certControl("revoke", netA, ownerA, 16, farFuture, staged.generation)), false, "invalid");
+            checkAck!"real holder identity can be revoked"(dispatch(
+                certControl("revoke", netA, ownerA, 16, farFuture, replacement.generation)), true);
+            check!"issuance, rotation and revocation never dial"(ctx.holder.scan(false).length == 0
+                && !loadActiveSealedCertificate(ownerA, netA).found);
+        }
+        writeln("consumer-write-test: certificate broker lifecycle, denials and teardown PASS");
+    }
 }
 
 int main(string[] args) {
@@ -181,14 +486,16 @@ int main(string[] args) {
     version (RoutingPolicyTest) {
         import vibe.core.core : runTask, runEventLoop, exitEventLoop;
         const admissionOnly = args.length == 2 && args[1] == "--control-admission-only";
-        if (args.length != 1 && !admissionOnly) {
-            stderr.writeln("Usage: consumer-write-test [--control-admission-only]");
+        const certOnly = args.length == 2 && args[1] == "--certificate-only";
+        if (args.length != 1 && !admissionOnly && !certOnly) {
+            stderr.writeln("Usage: consumer-write-test [--control-admission-only|--certificate-only]");
             return 2;
         }
         runTask(() nothrow {
             try {
-                runControlAdmissionTest();
-                if (!admissionOnly) runWriterTests();
+                if (!certOnly) runControlAdmissionTest();
+                if (!admissionOnly) runBncCertificateChecks();
+                if (!admissionOnly && !certOnly) runWriterTests();
             }
             catch (Throwable error) {
                 ++failed;

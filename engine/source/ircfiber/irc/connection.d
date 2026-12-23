@@ -39,9 +39,14 @@ import ircfiber.irc.routing_policy_store : loadEffectiveRoutingPolicy;
 import ircfiber.metadata : USER_METADATA_KEYS, CHANNEL_METADATA_KEYS, PROFILE_KEYS, isValidMetadataValue;
 import ircfiber.db.lastseen : LastSeenRepository, heartbeatEchoJson;
 import ircfiber.db.messages : MessageRepository;
+import ircfiber.db.bnc_certificates : SealedCertificate, loadActiveSealedCertificate, CertStoreException,
+    certificateDestinationEligible;
 import ircfiber.db.mongo : AppMongoConnection;
 import ircfiber.db.network : NetworkRepository;
-import ircfiber.db.preferences : PreferencesRepository, UserPreferences;
+import ircfiber.db.preferences : PreferencesRepository, UserPreferences,
+    clampBncJoinTries, clampBncMaxJoins, BNC_JOIN_TRIES_MAX, BNC_MAX_JOINS_MAX;
+import ircfiber.bnc_settings : BncModuleSettings, BncSimpleAwaySettings,
+    BncAutoreplySettings, BncAwaystoreSettings, BncAutovoiceRule, BncAutoopRule;
 import ircfiber.irc.query_restore : QUERY_RESTORE_LIMIT, QUERY_RESTORE_WINDOW_MS, queriesToReopen;
 import ircfiber.redis.protocol : RedisKeys, TlsInfo;
 import ircfiber.storage.redis : RedisStorage;
@@ -56,8 +61,9 @@ import ircfiber.engine.session_snapshot : SessionSnapshot, ServerFeaturesSnapsho
 import ircfiber.irc.history_recovery : HistoryRecoveryMixin;
 public import ircfiber.irc.history_recovery : HistoryRequestResult;
 import ircfiber.irc.bnc_connection : BncConnectionMixin;
+import ircfiber.irc.bnc_automation;
 public import ircfiber.irc.bnc_ownership : BncCommandOwner;
-import ircfiber.irc.bnc_ownership : BncPendingWrite;
+import ircfiber.irc.bnc_ownership : BncEngineState, BncPendingWrite;
 import ircfiber.holder_client : HolderClient, DialTag, DialProxy, DialRequest, DialResult, DialEvent,
     DialProgress, AttachResult, HolderEntry, DialFailedException, HolderUnavailableException, HolderErrorException;
 import ircfiber.irc.registration_admission : RegistrationAdmission, registrationAdmission;
@@ -5631,25 +5637,39 @@ unittest {
 /// server that rate-limits *per command* (SuperNETs/DangerousIRCd answers
 /// `421 … connected for at least 5 seconds` to every early JOIN) then
 /// produces a single refusal to wait out, and the user's server log gets
-/// one line instead of one per channel.
-string[] joinBatches(const(string)[] chans, size_t maxArgLen = 400) pure @safe {
+/// one line instead of one per channel. `maxChans` caps channels per
+/// line for the account MaxJoins policy (0 = unlimited, legacy packing
+/// only); every channel is still attempted, across more lines.
+string[] joinBatches(const(string)[] chans, size_t maxArgLen = 400, size_t maxChans = 0) pure @safe {
     string[] out_;
     string cur;
+    size_t curCount;
     foreach (chan; chans) {
         if (chan.length == 0) continue;
-        if (cur.length == 0) {
-            cur = chan;
-            continue;
-        }
-        if (cur.length + 1 + chan.length > maxArgLen) {
+        if (cur.length != 0
+                && (cur.length + 1 + chan.length > maxArgLen
+                    || (maxChans > 0 && curCount >= maxChans))) {
             out_ ~= cur;
-            cur = chan;
-            continue;
+            cur = "";
+            curCount = 0;
         }
-        cur ~= "," ~ chan;
+        cur = cur.length ? cur ~ "," ~ chan : chan;
+        ++curCount;
     }
     if (cur.length) out_ ~= cur;
     return out_;
+}
+
+@("joinBatches honors a channel-count cap and defaults to legacy packing")
+unittest {
+    const chans = ["#a", "#bb", "#ccc", "#dddd"];
+    assert(joinBatches(chans) == ["#a,#bb,#ccc,#dddd"]);
+    assert(joinBatches(chans, 400, 2) == ["#a,#bb", "#ccc,#dddd"]);
+    assert(joinBatches(chans, 400, 1) == ["#a", "#bb", "#ccc", "#dddd"]);
+    assert(joinBatches(chans, 400, 99) == ["#a,#bb,#ccc,#dddd"]);
+    assert(joinBatches(chans, 8, 0) == ["#a,#bb", "#ccc", "#dddd"]);
+    assert(joinBatches(chans, 8, 2) == ["#a,#bb", "#ccc", "#dddd"]);
+    assert(joinBatches(null) == []);
 }
 
 /// Parses the grace period out of an ERR_UNKNOWNCOMMAND (421) JOIN throttle,
@@ -6099,6 +6119,285 @@ AwaySource restoreAwaySource(string stored, bool away) pure nothrow {
     }
 }
 
+/// ZNC `simple_away` default reason, expanded at write time. The engine
+/// never had ZNC's macro table: `%awaytime%` (and the legacy `%s`) become
+/// the supplied timestamp, `%nick%` the session nick; unknown tokens stay
+/// literal instead of corrupting stored text.
+enum string SIMPLE_AWAY_DEFAULT_REASON = "Auto away at %awaytime%";
+
+/// Only autoreply supports both scopes. A network instance wins.
+BncAutoreplySettings effectiveAutoreply(ref const BncModuleSettings net,
+        ref const BncModuleSettings account) @safe pure {
+    return net.autoreply.loaded ? net.autoreply : account.autoreply;
+}
+
+
+/// Effective simple_away wait in unix ms: explicit `delaySeconds` wins,
+/// then the legacy `idleMinutes` fallback; unset acts on the first
+/// confirmed sample. The hosted lease already confirms departures over two
+/// samples, so there is no ZNC 60 s constructor default here.
+long simpleAwayDelayMs(ref const BncSimpleAwaySettings s) @safe pure nothrow {
+    if (s.delaySeconds) return cast(long) s.delaySeconds * 1000;
+    if (s.idleMinutes) return cast(long) s.idleMinutes * 60_000;
+    return 0;
+}
+
+/// Effective minimum live clients before going away. 0/1 = one client keeps
+/// you present; validated to at most 16 on write.
+uint simpleAwayMinClients(ref const BncSimpleAwaySettings s) @safe pure nothrow {
+    return s.minClients >= 1 ? s.minClients : 1;
+}
+
+/// ZNC-style reason expansion at write/display time.
+string expandPresenceReason(string reason, string nick, string awayTime) @safe pure {
+    import std.string : replace;
+    string expanded = reason.length ? reason : SIMPLE_AWAY_DEFAULT_REASON;
+    if (awayTime.length)
+        expanded = expanded.replace("%awaytime%", awayTime).replace("%s", awayTime);
+    if (nick.length)
+        expanded = expanded.replace("%nick%", nick);
+    return expanded;
+}
+
+/// UTF-8-safe byte prefix: never splits a trailing multibyte sequence, so
+/// a bounded AWAY/NOTICE line stays valid text.
+string utf8Prefix(string s, size_t maxBytes) @safe pure nothrow {
+    if (s.length <= maxBytes) return s;
+    size_t n = maxBytes;
+    while (n > 0 && (s[n] & 0xC0) == 0x80) --n;
+    return s[0 .. n];
+}
+
+/// What one lease sample means while simple_away drives AWAY. Same wire
+/// mechanics as `decideAwayAction` (write/adopt/stamp/clear) but with the
+/// module reason, delay and minimum-client threshold. Manual AWAY always
+/// wins: a person-owned state is never touched, not even for identical
+/// text. `liveCount` below zero means the count is unknown and the raw
+/// verdict applies.
+struct PresenceAction {
+    bool write;
+    string line;
+    AwaySource source;
+    bool adoptOnly;
+    bool stampStreak;
+    bool clearStreak;
+}
+
+PresenceAction decidePresenceAction(AwayLeaseState lease, long liveCount,
+        AwaySource source, bool isAway, string awayMessage,
+        long emptyFirstSeenMs, long nowMs, long delayMs, uint minClients,
+        string reason, string selfNick, string awayTime) @safe pure {
+    PresenceAction noop;
+    const need = minClients >= 1 ? minClients : 1;
+    auto eff = lease;
+    if (lease != AwayLeaseState.unknown && need >= 2 && liveCount >= 0) {
+        if (liveCount >= need) eff = AwayLeaseState.active;
+        else eff = liveCount == 0 ? AwayLeaseState.empty : AwayLeaseState.idle;
+    }
+    final switch (eff) {
+        case AwayLeaseState.unknown:
+            noop.clearStreak = true;
+            return noop;
+        case AwayLeaseState.active:
+            noop.clearStreak = true;
+            if (source != AwaySource.idle && source != AwaySource.closed)
+                return noop;
+            if (!isAway) {
+                noop.adoptOnly = true;
+                noop.source = AwaySource.none;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY";
+            noop.source = AwaySource.none;
+            return noop;
+        case AwayLeaseState.idle:
+        case AwayLeaseState.empty:
+            if (source == AwaySource.manual)
+                return noop;
+            if (emptyFirstSeenMs == 0) {
+                noop.stampStreak = true;
+                if (delayMs > 0)
+                    return noop;
+            } else if (nowMs - emptyFirstSeenMs < delayMs) {
+                return noop;
+            }
+            const expanded = utf8Prefix(expandPresenceReason(reason, selfNick, awayTime), 400);
+            const wantSource = eff == AwayLeaseState.idle ? AwaySource.idle : AwaySource.closed;
+            if (isAway && awayMessage == expanded) {
+                if (source == wantSource)
+                    return noop;
+                noop.adoptOnly = true;
+                noop.source = wantSource;
+                return noop;
+            }
+            noop.write = true;
+            noop.line = "AWAY :" ~ expanded;
+            noop.source = wantSource;
+            return noop;
+    }
+}
+
+/// Pure autoreply verdict: the full NOTICE line to send, or "" to stay
+/// silent. Only live private queries to ourselves while actually away
+/// qualify; CTCP (including ACTION) never triggers a reply here.
+/// `%nick%` expands to our own nick, matching the ZNC default text ("…
+/// is currently away"). The caller owns the per-sender cooldown map.
+string autoreplyLine(string requester, string selfNick, bool queryToSelf, bool fromSelf,
+        string text, bool historical, bool connected, bool away, bool loaded,
+        string message, long nowMs, long notBeforeMs) @safe pure {
+    if (!loaded || !away || !connected || historical || !queryToSelf || fromSelf)
+        return "";
+    if (requester.length == 0)
+        return "";
+    if (text.length > 0 && text[0] == CTCP_DELIM)
+        return "";
+    if (nowMs < notBeforeMs)
+        return "";
+    import std.string : replace;
+    string body = message.length ? message : "%nick% is currently away, try again later";
+    body = body.replace("%nick%", selfNick);
+    size_t room = 510 > ("NOTICE ".length + requester.length + " :".length)
+        ? 510 - ("NOTICE ".length + requester.length + " :".length) : 0;
+    if (room == 0)
+        return "";
+    return "NOTICE " ~ requester ~ " :" ~ utf8Prefix(body, room);
+}
+
+@("presence: effective scope, delay, expansion and module decisions")
+unittest {
+    BncModuleSettings net, account;
+    assert(!effectiveAutoreply(net, account).loaded);
+    account.autoreply.loaded = true;
+    account.autoreply.message = "back soon";
+    assert(effectiveAutoreply(net, account).message == "back soon");
+    net.simpleAway.loaded = true;
+    net.simpleAway.reason = "net reason";
+    net.simpleAway.delaySeconds = 90;
+    net.simpleAway.minClients = 2;
+    const effSimple = net.simpleAway;
+    assert(effSimple.reason == "net reason");
+    assert(simpleAwayDelayMs(effSimple) == 90_000);
+    assert(simpleAwayMinClients(effSimple) == 2);
+    BncSimpleAwaySettings unset;
+    assert(simpleAwayDelayMs(unset) == 0);
+    assert(simpleAwayMinClients(unset) == 1);
+    unset.idleMinutes = 2;
+    assert(simpleAwayDelayMs(unset) == 120_000);
+    unset.delaySeconds = 30;
+    assert(simpleAwayDelayMs(unset) == 30_000);
+    assert(expandPresenceReason("", "me", "T") == "Auto away at T");
+    assert(expandPresenceReason("afk %awaytime%", "me", "T") == "afk T");
+    assert(expandPresenceReason("old %s style", "me", "T") == "old T style");
+    assert(expandPresenceReason("%nick% is away", "me", "T") == "me is away");
+    assert(expandPresenceReason("x %bogus%", "me", "T") == "x %bogus%");
+    assert(utf8Prefix("abcdef", 4) == "abcd");
+    assert(utf8Prefix("ééé", 4) == "éé" && utf8Prefix("ééé", 3) == "é", "a byte prefix must not split a code point");
+
+    BncSimpleAwaySettings mod;
+    mod.loaded = true;
+    mod.reason = "lunch";
+    PresenceAction a;
+    a = decidePresenceAction(AwayLeaseState.unknown, -1, AwaySource.none,
+        false, "", 0, 1000, 0, 1, mod.reason, "me", "T");
+    assert(a.clearStreak && !a.write && !a.stampStreak);
+    a = decidePresenceAction(AwayLeaseState.active, -1, AwaySource.closed,
+        true, "lunch", 0, 1000, 0, 1, mod.reason, "me", "T");
+    assert(a.write && a.line == "AWAY" && a.source == AwaySource.none);
+    a = decidePresenceAction(AwayLeaseState.active, -1, AwaySource.manual,
+        true, "brb", 0, 1000, 0, 1, mod.reason, "me", "T");
+    assert(!a.write && !a.adoptOnly, "manual state is never touched on return");
+    a = decidePresenceAction(AwayLeaseState.idle, -1, AwaySource.none,
+        false, "", 0, 1000, 60_000, 1, mod.reason, "me", "T");
+    assert(a.stampStreak && !a.write, "first idle sample stamps the delay");
+    a = decidePresenceAction(AwayLeaseState.idle, -1, AwaySource.none,
+        false, "", 1000, 30_000, 60_000, 1, mod.reason, "me", "T");
+    assert(!a.write && !a.stampStreak, "delay has not elapsed");
+    a = decidePresenceAction(AwayLeaseState.idle, -1, AwaySource.none,
+        false, "", 1000, 61_000, 60_000, 1, mod.reason, "me", "T");
+    assert(a.write && a.line == "AWAY :lunch" && a.source == AwaySource.idle);
+    a = decidePresenceAction(AwayLeaseState.empty, -1, AwaySource.none,
+        false, "", 0, 1000, 0, 1, mod.reason, "me", "T");
+    assert(a.write && a.line == "AWAY :lunch" && a.source == AwaySource.closed
+        && a.stampStreak, "zero delay acts on the first sample");
+    a = decidePresenceAction(AwayLeaseState.empty, -1, AwaySource.closed,
+        true, "lunch", 1000, 2000, 0, 1, mod.reason, "me", "T");
+    assert(!a.write && !a.adoptOnly, "steady module away is silent");
+    a = decidePresenceAction(AwayLeaseState.idle, -1, AwaySource.closed,
+        true, "lunch", 1000, 2000, 0, 1, mod.reason, "me", "T");
+    assert(!a.write && a.adoptOnly && a.source == AwaySource.idle);
+    a = decidePresenceAction(AwayLeaseState.empty, -1, AwaySource.manual,
+        true, "lunch", 1000, 2000, 0, 1, mod.reason, "me", "T");
+    assert(!a.write && !a.adoptOnly, "manual wins even for identical text");
+    a = decidePresenceAction(AwayLeaseState.active, 2, AwaySource.none,
+        false, "", 0, 1000, 0, 2, mod.reason, "me", "T");
+    assert(!a.write && a.clearStreak, "two of two required clients keep presence");
+    a = decidePresenceAction(AwayLeaseState.active, 1, AwaySource.none,
+        false, "", 0, 1000, 0, 2, mod.reason, "me", "T");
+    assert(a.write && a.source == AwaySource.idle,
+        "one of two required clients reads as idle");
+    a = decidePresenceAction(AwayLeaseState.active, -1, AwaySource.none,
+        false, "", 0, 1000, 0, 2, mod.reason, "me", "T");
+    assert(!a.write && a.clearStreak, "an unknown count keeps the raw verdict");
+
+    assert(autoreplyLine("bob", "me", true, false, "hello?", false, true,
+        true, true, "", 1000, 0) == "NOTICE bob :me is currently away, try again later");
+    assert(autoreplyLine("bob", "me", true, false, "hi", false, true,
+        true, true, "back in 5", 1000, 0) == "NOTICE bob :back in 5");
+    assert(autoreplyLine("bob", "me", true, false, "hi", false, true,
+        true, true, "x", 999, 1000) == "", "cooldown suppresses repeat senders");
+    assert(autoreplyLine("bob", "me", true, false, "\x01VERSION\x01", false, true,
+        true, true, "x", 1000, 0) == "", "never on CTCP");
+    assert(autoreplyLine("bob", "me", false, false, "hi", false, true,
+        true, true, "x", 1000, 0) == "", "channel traffic stays silent");
+    assert(autoreplyLine("me", "me", true, true, "hi", false, true,
+        true, true, "x", 1000, 0) == "", "no reply to our own echo");
+    assert(autoreplyLine("bob", "me", true, false, "hi", true, true,
+        true, true, "x", 1000, 0) == "", "no reply to replay");
+    assert(autoreplyLine("bob", "me", true, false, "hi", false, false,
+        true, true, "x", 1000, 0) == "", "not connected");
+    assert(autoreplyLine("bob", "me", true, false, "hi", false, true,
+        false, true, "x", 1000, 0) == "", "not actually away");
+    assert(autoreplyLine("bob", "me", true, false, "hi", false, true,
+        true, false, "x", 1000, 0) == "", "unloaded module stays silent");
+    assert(autoreplyLine("", "me", true, false, "hi", false, true,
+        true, true, "x", 1000, 0) == "");
+    string longNick;
+    foreach (i; 0 .. 501) longNick ~= "n";
+    assert(autoreplyLine(longNick, "me", true, false, "hi", false, true,
+        true, true, "x", 1000, 0) == "", "no wire line may exceed one frame");
+}
+
+@("presence account modules cache refreshes on the control plane")
+unittest {
+    NetworkConfig cfg;
+    cfg.nick = "me";
+    auto ch = EngineEventChannel.create();
+    scope(exit) ch.close();
+    auto client = new PersistentIRCClient(cfg, ch);
+    assert(!client.accountModules.simpleAway.loaded);
+    size_t reads;
+    bool failReads;
+    UserPreferences fixturePrefs;
+    client.performPreferencesLoader = (UUID owner) {
+        ++reads;
+        if (failReads) throw new Exception("fixture down");
+        return fixturePrefs;
+    };
+    fixturePrefs.bncModules.simpleAway.loaded = true;
+    fixturePrefs.bncModules.simpleAway.reason = "lunch";
+    fixturePrefs.bncModules.autoreply.loaded = true;
+    client.refreshJoinPolicy();
+    assert(reads == 1 && client.accountModules.simpleAway.loaded
+        && client.accountModules.simpleAway.reason == "lunch"
+        && client.accountModules.autoreply.loaded);
+    failReads = true;
+    fixturePrefs.bncModules.simpleAway.reason = "changed";
+    client.refreshJoinPolicy();
+    assert(reads == 2 && client.accountModules.simpleAway.reason == "lunch",
+        "a failed read retains the cached module record");
+}
+
 private string awaySourceName(AwaySource s) pure nothrow {
     final switch (s) {
         case AwaySource.none: return "none";
@@ -6130,6 +6429,19 @@ final class PersistentIRCClient {
         bool               registrationPermitUnproven;
         bool               relayRecoveryPending;
         bool               holderGenerationLost;
+        /// Active sealed client-certificate selection for this network
+        /// (owner+network store row). `found == false` means unconfigured:
+        /// the uncertified path applies with zero behavior change.
+        /// (Re)loaded at every DIAL/adopt boundary and on broker-driven
+        /// refresh; compared as an opaque generation, never logged,
+        /// published, or placed on any event stream.
+        SealedCertificate  certSelection;
+        /// Certificate generation presented on the live holder socket
+        /// (the DIAL tag or the adopted entry tag); "" when none. The
+        /// immutable generation fence: a socket whose generation stops
+        /// matching the active selection is retired, never reused.
+        string             socketCertGeneration;
+        long               nextCredentialCheckMs;
         long               maintenanceDeadlineMs;
         string             frozenProvider, frozenSlot, frozenExit, frozenNativeIpv6;
         string             frozenHost, frozenTls;
@@ -6177,6 +6489,12 @@ final class PersistentIRCClient {
         bool                joinThrottleRetryInFlight;
         /// Bumped per socket so a JOIN retry task of the old one stands down.
         uint                joinRetryEpoch;
+        /// Account join policy (ZNC JoinTries/MaxJoins), cached per
+        /// account — refreshed on socket setup, config update and snapshot
+        /// adopt, never per message. Defaults preserve legacy behavior:
+        /// 3 retry rounds, unbounded batch (byte packing only).
+        uint                joinTryLimit = BNC_JOIN_TRIES_MAX;
+        uint                joinBatchLimit = 0;
         /// Membership proven on this socket, unlike retained reconnect intent.
         bool[string]        confirmedMembership;
         /// One-shot guard for `scheduleJoinConfirmSweep` — armed right after
@@ -6303,10 +6621,22 @@ final class PersistentIRCClient {
         char[]              inboundPartial;
         /// Earliest unix ms at which another CTCP auto-reply may go out.
         long                ctcpReplyNotBeforeMs;
+        long[50]            ctcpReceived;
+        size_t              ctcpSlot;
+        uint                ctcpSettingsRevision;
         /// Account policy cache is private and bounded by the reply interval.
         long                ctcpPolicyNotBeforeMs;
         bool                ctcpPolicyAvailable;
         string[string]      ctcpReplies;
+        /// Cached account module record for presence (simple_away,
+        /// autoreply), refreshed by refreshJoinPolicy on the control plane;
+        /// the bound network instance in `config.bncModules` wins per
+        /// module. Never read per message from the database.
+        BncModuleSettings   accountModules;
+        /// Per-sender autoreply cooldowns (folded nick → earliest unix ms
+        /// for the next reply). Bounded by expiry prune.
+        long[string]        autoreplyNotBeforeMs;
+        string              automaticAwaySince;
         // ── FIBERMLS peer discovery (per TCP session) ─────────────────────
         /// Server-observed `nick!user@host` of this connection — the only
         /// identity a peer ticket may name. Set from our own JOIN echo and
@@ -6603,6 +6933,7 @@ final class PersistentIRCClient {
 
         mixin HistoryRecoveryMixin;
         mixin BncConnectionMixin;
+        mixin BncChannelAutomation;
 
         // Ownership metadata is independent of the saved connection's IID.
         import std.uuid : UUID;
@@ -7077,7 +7408,7 @@ final class PersistentIRCClient {
         // the next engine would replay it, and META is not a secret store.
         foreach (l; outboundQueue) if (!isSensitiveServiceLine(l)) s.outboundQueue ~= l;
         foreach (entry; pacedQueue)
-            if (!isSensitiveServiceLine(entry.line)) s.bncPendingWrites ~= entry;
+            if (!entry.fromModule && !isSensitiveServiceLine(entry.line)) s.bncPendingWrites ~= entry;
         s.bncOwnershipPayload = bncOwnership is null ? "" : bncOwnership.snapshot();
         s.channelState = channelState.dup;
         foreach (channel; channelState.byKey)
@@ -7306,6 +7637,10 @@ final class PersistentIRCClient {
         holderConnId = r.entry.id;
         holderInstance = r.entry.instance;
         holderConnectedAtMs = r.entry.connectedAtMs;
+        // The adopted socket's presented identity becomes this generation's
+        // fence value. The manager verified it against the active selection
+        // before and after ATTACH; any later mismatch retires the socket.
+        socketCertGeneration = r.entry.tag.certificateGeneration;
         detachedForHotSwap = false;
         metaDetachPending = false;
         isShutdownRequested = false;
@@ -7523,6 +7858,7 @@ final class PersistentIRCClient {
         // confirms it, and one the server ignores (already a member) falls
         // to the join-confirm sweep's NAMES probe. An initial burst that is
         // still owed already covers these channels.
+        refreshJoinPolicy();
         if (!initialJoinPending) {
             auto unrecorded = unrecordedWantedChannels();
             if (unrecorded.length) {
@@ -8234,6 +8570,7 @@ final class PersistentIRCClient {
                 }
                 if (ended) {
                     holderConnId = "";
+                    socketCertGeneration = "";
                     releaseProvenRegistrationPermit();
                     try connection.close(); catch (Exception) {}
                     return;
@@ -8249,6 +8586,7 @@ final class PersistentIRCClient {
         if (holderConnId.length && holder !is null) {
             const id = holderConnId;
             holderConnId = "";
+            socketCertGeneration = "";
             try holder.closeClaim(id, holderInstance, holderConnectedAtMs, quit);
             catch (HolderUnavailableException e) {
                 logWarn("transportClose: holder unavailable, upstream %s for %s left to the holder's detach timeout (%s)",
@@ -8402,6 +8740,7 @@ final class PersistentIRCClient {
         // Every connect attempt and every disconnect passes through here, so
         // this is the one place that guarantees a slot hold cannot outlive
         // the socket that took it.
+        bncAutomationReset();
         releaseEgressSlot();
         lagMs = -1;
         lagProbeSentMs = 0;
@@ -8440,6 +8779,8 @@ final class PersistentIRCClient {
         whoOut = 0;
         // A new socket gets a fresh throttle budget; pending JOINs from the
         // old one are meaningless (the reconnect re-sends the auto-joins).
+        // The cached account join policy survives: it is per account, not
+        // per socket, and refreshes at registration, not here.
         joinsAwaitingConfirm = [];
         joinCapacityDenials = null;
         joinCapacityDenialsFull = false;
@@ -8461,7 +8802,7 @@ final class PersistentIRCClient {
         try {
             BncPendingWrite[] retained;
             foreach (entry; pacedQueue)
-                if (entry.line !in oldAutomaticJoins && !isSensitiveServiceLine(entry.line)
+                if (!entry.fromModule && entry.line !in oldAutomaticJoins && !isSensitiveServiceLine(entry.line)
                         && !optionalRead(entry.line, true).command.length)
                     retained ~= entry;
             pacedQueue = retained;
@@ -9049,6 +9390,118 @@ final class PersistentIRCClient {
         return true;
     }
 
+    /// Phase 1 account join policy (ZNC JoinTries/MaxJoins): the stored
+    /// `bncJoinTries`/`bncMaxJoins` narrowed through the shared account
+    /// clamps (`BNC_JOIN_TRIES_MAX` == the pre-existing
+    /// `MAX_JOIN_THROTTLE_ROUNDS` rounds; `BNC_MAX_JOINS_MAX` within the
+    /// pre-existing `MAX_PENDING_JOINS` tracker). Explicit 0 tries disables
+    /// retries; 0 maxJoins keeps legacy byte packing. The initial burst
+    /// always goes out, and every wanted channel is still attempted —
+    /// MaxJoins only splits the burst across more lines. Keyed JOINs stay
+    /// one channel per line either way.
+    private static uint prefsJoinTries(ref const UserPreferences prefs) {
+        return cast(uint) clampBncJoinTries(prefs.bncJoinTries);
+    }
+
+    private static uint prefsMaxJoins(ref const UserPreferences prefs) {
+        return cast(uint) clampBncMaxJoins(prefs.bncMaxJoins);
+    }
+
+    /// The retry budget counts completed rounds, so the default 3 preserves
+    /// the legacy `>= MAX_JOIN_THROTTLE_ROUNDS` gates exactly.
+    private bool joinRetryBudgetSpent() const nothrow @safe {
+        return joinThrottleRounds >= cast(int) joinTryLimit;
+    }
+
+    /// Refresh the cached account policy. Control/registration plane
+    /// only — socket setup, config update, snapshot adopt — never per
+    /// message. A failed or sourceless read retains current values,
+    /// including the cached module record below.
+    private UserPreferences refreshJoinPolicy() {
+        try {
+            auto prefs = loadPerformPreferences();
+            joinTryLimit = prefsJoinTries(prefs);
+            joinBatchLimit = prefsMaxJoins(prefs);
+            if (accountModules.autoreply != prefs.bncModules.autoreply) autoreplyNotBeforeMs = null;
+            accountModules = prefs.bncModules;
+            return prefs;
+        } catch (Exception) {
+            logWarn("Account preferences unavailable; retaining join limits and skipping account hooks");
+            return UserPreferences.init;
+        }
+    }
+
+    /// "2026-12-22 14:05:06 UTC" for `%awaytime%` expansion. Display only;
+    /// an empty string leaves the token unexpanded rather than lying.
+    private static string awayTimeNow() {
+        try {
+            const t = Clock.currTime.toUTC();
+            import std.conv : to;
+            string two(int v) {
+                return v < 10 ? "0" ~ v.to!string : v.to!string;
+            }
+            return t.year.to!string ~ "-" ~ two(cast(int) t.month) ~ "-" ~ two(t.day)
+                ~ " " ~ two(t.hour) ~ ":" ~ two(t.minute) ~ ":" ~ two(t.second) ~ " UTC";
+        } catch (Exception) return "";
+    }
+
+    @("join policy narrows through the shared clamps, unset preserves legacy")
+    unittest {
+        UserPreferences stored;
+        assert(stored.bncJoinTries == BNC_JOIN_TRIES_MAX && stored.bncMaxJoins == 0);
+        assert(prefsJoinTries(stored) == 3 && prefsMaxJoins(stored) == 0);
+        stored.bncJoinTries = 1;
+        stored.bncMaxJoins = 10;
+        assert(prefsJoinTries(stored) == 1 && prefsMaxJoins(stored) == 10);
+        stored.bncJoinTries = 99;
+        stored.bncMaxJoins = 9999;
+        assert(prefsJoinTries(stored) == BNC_JOIN_TRIES_MAX
+            && prefsMaxJoins(stored) == BNC_MAX_JOINS_MAX);
+        stored.bncJoinTries = 0;
+        stored.bncMaxJoins = 0;
+        assert(prefsJoinTries(stored) == 0 && prefsMaxJoins(stored) == 0);
+    }
+
+    @("account join policy refresh caches within ceilings and retries honor it")
+    unittest {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        auto ch = EngineEventChannel.create();
+        scope(exit) ch.close();
+        auto client = new PersistentIRCClient(cfg, ch);
+        // Defaults preserve legacy behavior before any account read.
+        assert(client.joinTryLimit == 3 && client.joinBatchLimit == 0);
+        assert(!client.joinRetryBudgetSpent());
+        // A failed read retains current values instead of resetting.
+        size_t reads;
+        bool failReads = true;
+        UserPreferences fixturePrefs;
+        client.performPreferencesLoader = (UUID owner) {
+            ++reads;
+            if (failReads) throw new Exception("fixture down");
+            return fixturePrefs;
+        };
+        client.joinTryLimit = 2;
+        client.joinBatchLimit = 7;
+        client.refreshJoinPolicy();
+        assert(reads == 1 && client.joinTryLimit == 2 && client.joinBatchLimit == 7);
+        // A clean read applies the stored policy.
+        fixturePrefs.bncJoinTries = 1;
+        fixturePrefs.bncMaxJoins = 2;
+        failReads = false;
+        client.refreshJoinPolicy();
+        assert(reads == 2 && client.joinTryLimit == 1 && client.joinBatchLimit == 2);
+        // Narrowed policy binds every retry gate through one budget check.
+        client.joinTryLimit = 2;
+        client.joinThrottleRounds = 1;
+        assert(!client.joinRetryBudgetSpent());
+        client.joinThrottleRounds = 2;
+        assert(client.joinRetryBudgetSpent());
+        client.joinTryLimit = 0;
+        client.joinThrottleRounds = 0;
+        assert(client.joinRetryBudgetSpent());
+    }
+
     /// Automatic work has no owner. Recheck membership and keys when the
     /// shared queue admits it, not merely after a retry sleep.
     private void sendAutomaticJoins(string[] channels, bool retry = false) {
@@ -9078,7 +9531,7 @@ final class PersistentIRCClient {
                 initialAutomaticJoins.remove(line);
             }
         }
-        foreach (batch; joinBatches(unkeyed)) {
+        foreach (batch; joinBatches(unkeyed, 400, joinBatchLimit)) {
             const line = "JOIN " ~ batch;
             if (line in automaticJoinLines) continue;
             automaticJoinLines[line] = retry;
@@ -9176,6 +9629,11 @@ final class PersistentIRCClient {
     /// first round can itself be partially throttled.
     private enum MAX_JOIN_THROTTLE_ROUNDS = 3;
 
+    static assert(BNC_JOIN_TRIES_MAX == MAX_JOIN_THROTTLE_ROUNDS,
+        "account JoinTries ceiling must match the per-socket retry budget");
+    static assert(BNC_MAX_JOINS_MAX <= MAX_PENDING_JOINS,
+        "account MaxJoins ceiling must fit the pending-JOIN tracker");
+
     /// SuperNETs/DangerousIRCd (and UnrealIRCd anti-flood) answer a JOIN sent
     /// inside the first N seconds after connect with `421 <nick> JOIN :You
     /// must be connected for at least N seconds…` and drop the channel, so an
@@ -9187,10 +9645,12 @@ final class PersistentIRCClient {
     /// after the window landed only the first — the rest were dropped
     /// silently by the per-command rate limit. One command is one rate-limit
     /// hit, and `TARGMAX=…JOIN:` there is unlimited (`CHANLIMIT=#:10`).
+    /// An explicit account MaxJoins splits that one command into more
+    /// lines; the retry budget itself is the account JoinTries.
     private void scheduleJoinThrottleRetry(uint windowSecs) nothrow {
         prunePendingJoins();
         if (joinThrottleRetryInFlight) return;
-        if (joinThrottleRounds >= MAX_JOIN_THROTTLE_ROUNDS) return;
+        if (joinRetryBudgetSpent()) return;
         if (joinsAwaitingConfirm.length == 0) return;
         const targets = joinsAwaitingConfirm.dup;
         joinThrottleRounds++;
@@ -9223,10 +9683,10 @@ final class PersistentIRCClient {
                     // from the pending set — never re-ask for it. A further
                     // round picks up whatever does not fit in one line.
                     auto pending = untargetedPendingJoins(targets);
-                    auto batches = joinBatches(pending);
+                    auto batches = joinBatches(pending, 400, joinBatchLimit);
                     if (batches.length == 0) return;
-                    logInfo("Re-sending throttled JOIN(s) for %s as one command: %s",
-                        config.name, batches[0]);
+                    logInfo("Re-sending throttled JOIN(s) for %s in %s batch(es): %s",
+                        config.name, batches.length, batches[0]);
                     sendAutomaticJoins(pending, true);
                 } catch (Exception e) {
                     if (joinRetryEpoch == epoch) joinThrottleRetryInFlight = false;
@@ -9255,7 +9715,7 @@ final class PersistentIRCClient {
     /// 500 includes no retry interval. Back off locally and spend one of
     /// the existing per-socket retry rounds, without changing message pacing.
     private void scheduleTargetedJoinRetry(string channel) {
-        if (joinThrottleRounds >= MAX_JOIN_THROTTLE_ROUNDS) return;
+        if (joinRetryBudgetSpent()) return;
         if (hasTargetedJoinRetry(channel)) return;
         const token = ++nextTargetedJoinRetry;
         targetedJoinRetries[token] = channel;
@@ -9297,8 +9757,9 @@ final class PersistentIRCClient {
     /// stuck in `joinsAwaitingConfirm` forever — `isJoined` stayed true
     /// from the pre-disconnect snapshot, the roster never refreshed, and
     /// nothing short of a manual /part + /join noticed. Armed once per
-    /// auto-join burst; shares `joinThrottleRounds`/`MAX_JOIN_THROTTLE_ROUNDS`
-    /// with the other two retries so this can't itself become a JOIN loop.
+    /// auto-join burst; shares `joinThrottleRounds` with the other two
+    /// retries under the account JoinTries budget so this can't itself
+    /// become a JOIN loop.
     private void scheduleJoinConfirmSweep() nothrow {
         if (joinConfirmSweepArmed) return;
         joinConfirmSweepArmed = true;
@@ -9335,7 +9796,7 @@ final class PersistentIRCClient {
         // A throttle/flood retry already in flight covers these
         // same channels — don't send a second JOIN for them.
         if (joinThrottleRetryInFlight) return;
-        if (joinThrottleRounds >= MAX_JOIN_THROTTLE_ROUNDS) {
+        if (joinRetryBudgetSpent()) {
             probeMembership(pending, "join-retry-budget-spent");
             logJsonMap("warn", "connection",
                 "JOIN never confirmed or refused — giving up (round cap)",
@@ -9347,7 +9808,7 @@ final class PersistentIRCClient {
         }
         if (state != ConnectionState.connected) return;
         joinThrottleRounds++;
-        auto batches = joinBatches(pending);
+        auto batches = joinBatches(pending, 400, joinBatchLimit);
         if (batches.length == 0) return;
         logJsonMap("warn", "connection",
             "JOIN never confirmed or refused — probing membership, retrying once",
@@ -9663,10 +10124,21 @@ final class PersistentIRCClient {
         auto oldProfile = config.profileMetadata.dup;
         const oldServices = effectiveServices();
         const previouslyDisabled = config.disabledChannels;
+        if (config.bncModules.simpleAway != cfg.bncModules.simpleAway
+                || config.bncModules.awaystore.idleSeconds != cfg.bncModules.awaystore.idleSeconds
+                || config.bncModules.awaystore.loaded != cfg.bncModules.awaystore.loaded) {
+            awayEmptyFirstSeenMs = 0;
+            awayEmptySettled = false;
+            automaticAwaySince = null;
+        }
+        if (config.bncModules.autoreply != cfg.bncModules.autoreply) autoreplyNotBeforeMs = null;
         syncUserFlood(unixMsNow());
         if (cfg.host != config.host) { refusedRoutes = null; sessionBan = false; }
+        const automationOldModules = config.bncModules;
         config = cfg;
         syncUserFlood(unixMsNow());
+        bncAutomationOnConfigChanged(automationOldModules);
+        refreshJoinPolicy();
         markMetaDirty();
         if (effectiveServices() != oldServices) {
             services.onConfigChanged();
@@ -9697,6 +10169,12 @@ final class PersistentIRCClient {
     @property UUID getOwnerId() const { return ownerId; }
     void setOwnerId(UUID uid) {
         if (uid != ownerId) {
+            accountModules = BncModuleSettings.init;
+            autoreplyNotBeforeMs = null;
+            automaticAwaySince = null;
+            ctcpReceived[] = 0;
+            ctcpSlot = 0;
+            bncAutomationReset();
             awayEmptyFirstSeenMs = 0;
             awayEmptySettled = false;
         }
@@ -10560,6 +11038,15 @@ final class PersistentIRCClient {
         foreach (pin; policy.trustedServerFingerprints)
             if (!isCanonicalServerFingerprint(pin))
                 throw new DialFailedException("tls", "invalid canonical server certificate fingerprint");
+        // A presented client identity is bound to the verified handshake
+        // that precedes it (holder verifies PKI/pin before presenting).
+        // Never present it unless the canonical destination policy
+        // authorizes it: verified TLS on the selected endpoint and every
+        // alternate (no plaintext or downgrade target). Reads the canonical
+        // policy, never the request under construction.
+        if (req.certificateEnvelope.length && !certificateDestinationEligible(policy))
+            throw new DialFailedException("tls",
+                "client identity requires verified TLS on every configured endpoint; refusing to dial");
         if (req.tls == "none") {
             if (policy.verifyServerCertificates && policy.tls != TLSMode.disabled)
                 throw new DialFailedException("tls", "verified TLS cannot fall back to plaintext");
@@ -10567,6 +11054,147 @@ final class PersistentIRCClient {
         }
         req.verifyServerCertificates = policy.verifyServerCertificates;
         req.trustedServerFingerprints = policy.trustedServerFingerprints;
+    }
+
+    /// Opaque sealed-selection usability: a found row must carry the full
+    /// private identity (generation + envelope) and a positive revision.
+    /// Pure so the harness exercises the boundary without a store.
+    private static bool usableCertificateSelection(const ref SealedCertificate s) pure nothrow @safe {
+        return s.found && s.revision > 0 && s.generation.length != 0 && s.envelope.length != 0;
+    }
+
+    /// Loads this network's active sealed selection. Unconfigured accounts
+    /// return SealedCertificate.init (the uncertified path, unchanged). A
+    /// store outage or an unusable row fails CLOSED as
+    /// HolderUnavailableException: identity-dependent work never proceeds
+    /// on unknown or partial state.
+    private SealedCertificate loadCertificateSelection() {
+        SealedCertificate selected;
+        try selected = loadActiveSealedCertificate(ownerId.toString(), config.id.toString());
+        catch (CertStoreException e) {
+            throw new HolderUnavailableException(
+                "client-certificate store unavailable; refusing identity-dependent dial: " ~ e.msg);
+        }
+        if (!selected.found) return SealedCertificate.init;
+        if (!usableCertificateSelection(selected) || selected.expiresMs <= unixMsNow())
+            throw new HolderUnavailableException(
+                "client-certificate store holds an unusable identity; refusing to dial");
+        return selected;
+    }
+
+    /// Active generation string ("" when unconfigured). Authoritative at
+    /// every transport boundary; a store outage throws HolderUnavailable.
+    package(ircfiber) string currentCertGeneration() {
+        auto current = loadCertificateSelection();
+        return current.found ? current.generation : "";
+    }
+
+    /// Binds the captured selection to one DIAL request: both fields or
+    /// neither (the holder rejects partial pairs pre-socket). Called by
+    /// the owned-DIAL closure and exercised directly by the harness.
+    private void bindCertificateIdentity(ref DialRequest req,
+            string generation, string envelope) {
+        req.tag.certificateGeneration = generation;
+        req.certificateEnvelope = envelope;
+        if ((generation.length == 0) != (envelope.length == 0))
+            throw new HolderUnavailableException("partial client identity; refusing to dial");
+    }
+
+    /// DIAL-time enforcement for the captured selection: SASL EXTERNAL
+    /// needs an enrolled identity; a present identity needs an eligible
+    /// destination on a capable holder. Anything else fails before any
+    /// byte is sent. Unconfigured accounts without EXTERNAL return
+    /// immediately.
+    private void requireCertificateDialPolicy(string tlsMode) {
+        if (config.sasl == SASLMechanism.external && !certSelection.found)
+            throw new Exception("SASL EXTERNAL is selected but no active client certificate "
+                ~ "is enrolled for this network; enroll one with *cert (generate, register the "
+                ~ "fingerprint with services, activate) and reconnect");
+        if (!certSelection.found) return;
+        if (tlsMode == "none" || !certificateDestinationEligible(config))
+            throw new DialFailedException("tls", "an active client identity requires verified TLS "
+                ~ "on every configured endpoint; refusing plaintext, unverified or downgrade dial");
+        if (holder is null || !holder.certificateCapable())
+            throw new HolderUnavailableException(
+                "holder cannot present client identities; refusing certified dial");
+    }
+
+    /// Held-socket generation fence for adoption (the manager calls this
+    /// before ATTACH with the authoritative active generation): true
+    /// adopts; false abandons for a fresh DIAL. A definitive mismatch
+    /// includes an identity presented on an incapable holder. A store
+    /// outage throws HolderUnavailable so the claim is preserved for
+    /// retry, never abandoned.
+    package(ircfiber) bool adoptableHeldCertificate(const ref HolderEntry entry, string activeGeneration) {
+        if (entry.tag.certificateGeneration != activeGeneration) return false;
+        if (config.sasl == SASLMechanism.external && !activeGeneration.length) return false;
+        return certificatePresentationAllowed(activeGeneration);
+    }
+
+    /// Broker-driven rotation (via manager.refreshCertificate). A stale
+    /// generation, a stale destination setting, or a store outage never
+    /// leaves a running identity socket: the socket is retired so the loop
+    /// redials under a freshly loaded selection. Never dials here; a
+    /// disabled or detached client records only. An uncertified socket
+    /// survives a store outage (no downtime for unconfigured accounts);
+    /// only a socket presenting an identity the store can no longer
+    /// authorize is retired.
+    package(ircfiber) void reloadCertificateSelection() {
+        SealedCertificate now;
+        bool storeOk = false;
+        try {
+            now = loadCertificateSelection();
+            storeOk = true;
+        } catch (Exception e) {
+            string m;
+            try m = e.msg; catch (Exception) m = "unknown";
+            try logWarn("Certificate refresh without store for %s: %s", config.name, m);
+            catch (Exception) {}
+        }
+        if (storeOk) certSelection = now;
+        enforceSocketCertificateGeneration(storeOk);
+    }
+
+    /// Records a selection and retires a superseded socket. Package-visible
+    /// so the harness drives rotation without a store.
+    package(ircfiber) void applyCertificateSelection(SealedCertificate now) {
+        certSelection = now;
+        enforceSocketCertificateGeneration(true);
+    }
+
+    /// An identity may only ride a socket while the canonical destination
+    /// policy authorizes presentation and the holder is capable. ""
+    /// (uncertified) is always allowed.
+    private bool certificatePresentationAllowed(string active) {
+        if (!active.length) return true;
+        if (!certificateDestinationEligible(config)) return false;
+        return holder !is null && holder.certificateCapable();
+    }
+
+    /// Retires a socket whose presented generation is no longer the active
+    /// selection, or that presents any identity while the store cannot
+    /// authorize it. A socket presenting nothing while the store is merely
+    /// unreachable is left alone.
+    private void enforceSocketCertificateGeneration(bool storeOk) {
+        if (getStopping || detachedForHotSwap || config.disabled) return;
+        if (!holderConnId.length) {
+            // Nothing presented: wake the loop promptly so the next attempt
+            // uses the new selection instead of waiting out the backoff.
+            backoff.reset();
+            return;
+        }
+        const active = certSelection.found ? certSelection.generation : "";
+        if (storeOk && socketCertGeneration == active && certificatePresentationAllowed(active)) return;
+        if (!storeOk && !socketCertGeneration.length) return;
+        logJsonMap("warn", "connection", "Retiring socket on certificate refresh",
+            ["network": config.name, "event": "certificate_rotation",
+             "networkId": config.id.toString()]);
+        backoff.reset();
+        try transportClose(storeOk ? "client certificate rotation" : "client certificate store unavailable");
+        catch (Exception e) {
+            try logWarn("Certificate rotation close failed for %s: %s", config.name, e.msg);
+            catch (Exception) {}
+        }
     }
 
 
@@ -10689,10 +11317,20 @@ final class PersistentIRCClient {
         if (holder is null) throw new HolderUnavailableException("no connection holder configured");
         if (!config.hasUpstreamServer() || config.disabled || config.servicesProvisioningPending)
             throw new HolderUnavailableException("network has no admitted upstream server");
+        // Active sealed selection for this attempt; unconfigured accounts
+        // keep SealedCertificate.init and today's uncertified path. A store
+        // outage or an unusable row throws here: no DIAL, no fallback.
+        certSelection = loadCertificateSelection();
+        requireCertificateDialPolicy(tlsMode);
         const expectedEndpoint = config.selectedBncServer();
         const expectedRouting = config.routing;
         const expectedVerification = config.verifyServerCertificates;
         const expectedFingerprints = config.trustedServerFingerprints;
+        // Immutable generation fence for this attempt: the selection is
+        // captured once; a broker rotation mid-dial cannot mix a new
+        // envelope into an old admission or vice versa.
+        const expectedCertGeneration = certSelection.found ? certSelection.generation : "";
+        const expectedCertEnvelope = certSelection.found ? certSelection.envelope : "";
         requireMaintenanceRegistration();
         if (canonicalNetworkRepo is null) canonicalNetworkRepo = new NetworkRepository(redis);
         import ircfiber.irc.dial_guard : ownsNetworkForDial, dialWithOwnership;
@@ -10701,6 +11339,7 @@ final class PersistentIRCClient {
                 && ownsNetworkForDial(redis, serverId, config.id.toString());
         }
         DialResult ownedDial(DialRequest req, DialProgress progress, RouteKind kind, string trialToken) {
+            bindCertificateIdentity(req, expectedCertGeneration, expectedCertEnvelope);
             applyServerCertificatePolicy(req, config);
             releaseRegistrationPermit();
             if (registrationPermit)
@@ -10731,7 +11370,9 @@ final class PersistentIRCClient {
                                 || (req.tls != "none"
                                     && (req.verifyServerCertificates != expectedVerification
                                         || req.trustedServerFingerprints != expectedFingerprints))
-                                || req.host != expectedEndpoint.host || req.port != expectedEndpoint.port) {
+                                || req.host != expectedEndpoint.host || req.port != expectedEndpoint.port
+                                || (expectedCertGeneration.length && !certificateDestinationEligible(row.config))
+                                || currentCertGeneration() != expectedCertGeneration) {
                             if (row.isOwnedBy(ownerId)) updateConfig(row.config);
                             throw new HolderUnavailableException("canonical dial configuration changed");
                         }
@@ -10744,6 +11385,18 @@ final class PersistentIRCClient {
                         registrationStartKey = admitRegistration(req, kind, &mayDial, trialToken);
                         registrationStartEpoch = registrationPermitEpoch;
                     }, &completeRegistrationStart, sent);
+                // Rotation/withdrawal may have won during the handshake. Do
+                // not register on a now-superseded relay, including the first
+                // activation while a previously anonymous DIAL was in flight.
+                {
+                    scope(failure) {
+                        result.stream.close();
+                        holder.closeClaim(result.id, result.instance, result.connectedAtMs, "identity changed during dial");
+                    }
+                    if (currentCertGeneration() != expectedCertGeneration
+                            || !certificatePresentationAllowed(expectedCertGeneration))
+                        throw new HolderUnavailableException("client identity changed during dial");
+                }
                 observedUpstreamHost = req.host;
                 observedUpstreamPort = req.port;
                 observedUpstreamTls = result.tlsOk ? "tls" : req.tls == "none" ? "none" : "";
@@ -10784,6 +11437,7 @@ final class PersistentIRCClient {
             // gone without being settled: it did not prove the exit.
             settleEgressTrialOnEnd(0, isShutdownRequested);
             auto tag = DialTag(config.id.toString(), ownerId.toString(), config.name, "");
+            tag.certificateGeneration = expectedCertGeneration;
             const now = unixMsNow();
             if (now >= avoidUntilMs) { avoidEgressLabel = ""; avoidUntilMs = 0; }
             dropOldRefusals(refusedRoutes, now);
@@ -10799,6 +11453,7 @@ final class PersistentIRCClient {
             routeDialed = true;
             holderInstance = dr.instance;
             holderConnectedAtMs = dr.connectedAtMs;
+            socketCertGeneration = expectedCertGeneration;
             observed001AtMs = 0;
             lastGapHandled = lastGapAcknowledged = 0;
             nextGapAckAtMs = 0;
@@ -10870,6 +11525,7 @@ final class PersistentIRCClient {
                 || config.port == 7000 || config.port == 6699;
             bool mustRequireTls = verificationRequired || config.verifyServerCertificates
                 || config.trustedServerFingerprints.length != 0
+                || certSelection.found
                 || config.tls == TLSMode.required || config.tls == TLSMode.starttls
                 || (config.tls == TLSMode.enabled && isTlsOnlyPort);
             if (mustRequireTls) {
@@ -11011,7 +11667,7 @@ final class PersistentIRCClient {
         bncState().newSocket(unixMsNow());
         BncPendingWrite[] ordinaryWrites;
         foreach (entry; pacedQueue)
-            if (!entry.owner.request.length) ordinaryWrites ~= entry;
+            if (!entry.owner.request.length && !entry.fromModule) ordinaryWrites ~= entry;
         pacedQueue = ordinaryWrites;
         startHistoryRecovery();
         // The backoff is not reset here: runConnectionLoop resets it only
@@ -11425,6 +12081,8 @@ final class PersistentIRCClient {
                         // ── 001 welcomed ─────────────────────────────────────
                         case "001":
                             if (welcomed) break; // never mint new evidence from duplicate 001
+                            if (config.sasl == SASLMechanism.external && !saslSucceeded)
+                                throw new Exception("Registration refused: SASL EXTERNAL did not succeed");
                             welcomed = true;
                             observed001AtMs = unixMsNow();
                             externalRefusalAtMs = 0;
@@ -11526,7 +12184,8 @@ final class PersistentIRCClient {
                             // and only when a credential proves we own the
                             // nick's services account, so this never
                             // touches a stranger's session.
-                            if (!ghostReclaimAttempted && sessionNick == requestedNick) {
+                            if (!ghostReclaimAttempted && sessionNick == requestedNick
+                                    && config.sasl != SASLMechanism.external) {
                                 ghostReclaimAttempted = true;
                                 const ghostPass = config.nspass.length > 0 ? config.nspass
                                     : (config.sasl != SASLMechanism.none ? config.saslPassword : "");
@@ -11840,7 +12499,7 @@ final class PersistentIRCClient {
         if (!welcomed) throw new Exception("Registration timeout: 001 not received before read limit");
         // Authenticate before deferred JOINs/probes and connect-script work.
         // This setup secret is written now, never retained in a pacing/META queue.
-        if (config.nspass.length > 0) {
+        if (config.nspass.length > 0 && config.sasl != SASLMechanism.external) {
             const identify = "PRIVMSG NickServ :IDENTIFY " ~ config.nspass;
             if (admitServiceLine(identify) && gateLegacyAuth(() { services.noteManualLine(identify); }))
                 writeRaw(identify);
@@ -11866,12 +12525,11 @@ final class PersistentIRCClient {
 
         // The reader must keep consuming upstream traffic throughout even a
         // 65535-second panel delay. Only the initial automatic burst waits.
+        // One account snapshot governs both the JOIN burst and perform.
+        auto prefs = refreshJoinPolicy();
         initialJoinPending = true;
         sendInitialAutomaticJoins();
-
-
-
-        runConnectPerform();
+        runConnectPerform(prefs);
         if (joinsAwaitingConfirm.length) scheduleJoinConfirmSweep();
     }
 
@@ -11886,13 +12544,7 @@ final class PersistentIRCClient {
         return (new PreferencesRepository(redis)).loadStrict(ownerId);
     }
 
-    private void runConnectPerform() {
-        UserPreferences prefs;
-        try prefs = loadPerformPreferences();
-        catch (Exception) {
-            // Do not log exception text: preference failures can contain data.
-            logWarn("Account perform preferences unavailable; skipping account connect hook");
-        }
+    private void runConnectPerform(const ref UserPreferences prefs) {
         if (prefs.bncUserPerformLoaded)
             runConnectCommands(prefs.bncUserPerformCommands);
         if (config.bncPerformLoaded())
@@ -12045,6 +12697,13 @@ private void processEvents() {
                     requestMetaPublication();
             }
 
+            // Only authenticated sockets pay for periodic revalidation. This
+            // also fences a missed broker refresh or an expired generation.
+            if (socketCertGeneration.length && unixMsNow() >= nextCredentialCheckMs) {
+                nextCredentialCheckMs = unixMsNow() + 30_000;
+                reloadCertificateSelection();
+                if (!holderConnId.length) throw new Exception("Client certificate is no longer active");
+            }
             // FIBERMLS probes leave on their own 1 s pacing.
             drainFiberProbes();
             // Services: deadlines, then the dedicated paced write queue.
@@ -12052,6 +12711,7 @@ private void processEvents() {
             drainServicesQueue();
             tickHistoryRecovery();
             if (bncOwnership !is null) bncOwnership.tick(unixMsNow());
+            bncAutomationTick();
 
             yield();
             // Detach pause: while a hot-swap detach is being prepared, spin
@@ -12905,6 +13565,8 @@ private void processEvents() {
             return;
         }
         const privateResponse = !inMultilineMerge && bncState().observeResponse(event, replay.historical);
+        if (!privateResponse && !replay.historical && !inMultilineMerge && bncState().legacyReading
+                && bncState().observeLegacyResponse(event, unixMsNow())) return;
         if (handleReplayBatch(event, replay)) return;
         if (privateResponse) return;
         if (replayQuarantined(event)) return;
@@ -12985,6 +13647,7 @@ private void processEvents() {
                 if (params.length > 0) {
                     auto chan = normalizeChannelName(params[0]);
                     if (sameNick(event.nick, sessionNick)) {
+                        bncAutomationOnSelfJoin(event, chan);
                         captureChannelIntent(event, chan, true);
                         channelState[chan] = "";
                         if (foldNick(chan) !in confirmedMembership)
@@ -13093,6 +13756,7 @@ private void processEvents() {
                                     recordOwnedIdentity(idents, event.nick, userAt[0 .. at]);
                             }
                         }
+                        if (!wasIn) bncAutomationOnJoin(event, chan);
                         // Flap guard (see `MemberFlap`): the roster and the
                         // identity above are current either way; a held
                         // JOIN publishes nothing and skips the WHOIS.
@@ -13159,6 +13823,7 @@ private void processEvents() {
                             return;
                         }
                     }
+                    bncAutomationOnPart(event, chan);
                     logJsonMap("debug", "protocol",
                         "PART",
                         ["network": config.name,
@@ -13207,6 +13872,7 @@ private void processEvents() {
                             f.pending = IRCRawEvent.init;
                         }
                     }
+                    bncAutomationOnKick(event, chan, targetNick);
                     logJsonMap("info", "protocol",
                         "KICK",
                         ["network": config.name,
@@ -13263,6 +13929,7 @@ private void processEvents() {
                 // rows; when every one is held, so is it. A nick in no
                 // tracked channel has nothing to hold, but its repeats still
                 // count against the budget.
+                bncAutomationOnQuit(event, quitChannels, selfQuit);
                 if (!selfQuit && (quitInAny ? quitChannels.length == 0
                                             : holdMembership("", event.nick, false, false) !is null))
                     return;
@@ -13326,6 +13993,15 @@ private void processEvents() {
                 break;
             }
 
+            case "479": // ERR_BADCHANNAME — juped or illegal name: the sticky
+                        // unstick equivalent. Cancels pending automation and
+                        // marks the channel refused, without touching the
+                        // shared retire path (a bad name is never joined).
+                {
+                    auto badPs = event.getParams();
+                    bncAutomationOnJoinRefused(event, badPs);
+                    break;
+                }
             case "403": // ERR_NOSUCHCHANNEL
             case "437": // ERR_UNAVAILRESOURCE (channel target only)
             case "470": // ERR_LINKCHANNEL — retire the requested channel, not its destination
@@ -13338,6 +14014,7 @@ private void processEvents() {
             case "484": // ERR_RESTRICTED
             case "489": { // ERR_SECUREONLYCHAN
                 auto ps = event.getParams();
+                bncAutomationOnJoinRefused(event, ps);
                 if (ps.length > 1 && retireRefusedJoin(ps[1], event))
                     event.persistChannelIntent = true;
                 break;
@@ -13345,6 +14022,7 @@ private void processEvents() {
 
             case "405", "500": {
                 auto ps = event.getParams();
+                bncAutomationOnJoinThrottled(event, ps);
                 if (!liveJoinNumeric(event, ps)) break;
                 const target = correlatedJoinTarget(ps[1]);
                 if (!target.length) break;
@@ -13388,11 +14066,13 @@ private void processEvents() {
                     revertEvt.text = oldNick;
                     revertEvt.paramsJson = `["` ~ oldNick ~ `"]`;
                     eventChannel.put(revertEvt);
+                    bncAutomationOnNickRejected(event);
                 }
                 break;
 
             case "NICK":
                 auto params = event.getParams();
+                bncAutomationOnNick(event);
                 if (params.length > 0) {
                     const newNick = params[$ - 1];
                     // Capture account/DM proof before moving any cache key.
@@ -14031,6 +14711,7 @@ private void processEvents() {
             // ── CTCP ──────────────────────────────────────────────────────────
             case "PRIVMSG":
                 if (handlePrivmsg(event)) return; // consumed; don't publish
+                maybeAutoreply(event);
                 // Non-CTCP channel-target PRIVMSGs only — query PRIVMSGs are
                 // skipped to avoid logging the content of every DM.
                 {
@@ -14052,7 +14733,9 @@ private void processEvents() {
             case "NOTICE":
                 if (event.text.length > 0 && event.text[0] == CTCP_DELIM) {
                     if (sameNick(event.nick, sessionNick)) return;
-                    event.addTag("ctcp", isCtcp(event.text) ? parseCtcp(event.text)[0] : "MALFORMED");
+                    const ctcpKind = isCtcp(event.text) ? parseCtcp(event.text)[0] : "MALFORMED";
+                    if (ctcpKind != "ACTION" && !fiberHistorical(event) && ctcpFlooded(unixMsNow())) return;
+                    event.addTag("ctcp", ctcpKind);
                     break;
                 }
                 {
@@ -14247,6 +14930,7 @@ private void processEvents() {
                     // Our own status may have just changed, which decides
                     // whether floodprot's "hoaq" exemption covers us.
                     refreshFloodExemption(mp[0]);
+                    bncAutomationOnMode(event, mp);
                 } else if (mp.length >= 2 && sameNick(mp[0], sessionNick)) {
                     // User-mode change on ourselves: `MODE <us> +o` is the
                     // live signal that we just gained (or lost) the
@@ -15407,7 +16091,22 @@ private void processEvents() {
         return true;
     }
 
-    /// Consume only our non-ACTION echoes; publish every other diagnostic.
+    /// One sliding window per real socket, upstream of both automatic
+    /// replies and downstream diagnostic fanout. ACTION is ordinary chat.
+    private bool ctcpFlooded(long now) {
+        const policy = accountModules.ctcpflood;
+        if (!policy.loaded) return false;
+        if (ctcpSettingsRevision != accountModules.revision) {
+            ctcpSlot = 0;
+            ctcpReceived[] = 0;
+            ctcpSettingsRevision = accountModules.revision;
+        }
+        if (!policy.maxQueries || !policy.windowSeconds) return true;
+        if (ctcpReceived[ctcpSlot] && now - ctcpReceived[ctcpSlot] < policy.windowSeconds * 1000L) return true;
+        ctcpReceived[ctcpSlot] = now;
+        ctcpSlot = (ctcpSlot + 1) % policy.maxQueries;
+        return false;
+    }
     private bool handlePrivmsg(ref IRCRawEvent event) {
         if (event.text.length == 0 || event.text[0] != CTCP_DELIM) return false;
         const framed = isCtcp(event.text);
@@ -15416,13 +16115,14 @@ private void processEvents() {
         auto param = ctcp[1];
         if (framed && cmd == "ACTION") return false;
         if (sameNick(event.nick, sessionNick)) return true;
+        if (!fiberHistorical(event) && ctcpFlooded(unixMsNow())) return true;
         event.addTag("ctcp", cmd);
         if (!framed) return false;
 
         // Auto-reply only to a live request from someone else: never to a
         // replayed (chathistory) one, nor to our own echo or another of our
         // clients, and rate-limited.
-        const replayed = fiberHistorical(event);
+        const replayed = lineFromBacklog || fiberHistorical(event);
         const requester = event.nick;
         auto params = event.getParams();
         const mayReply = (state == ConnectionState.connected
@@ -15561,6 +16261,8 @@ private void processEvents() {
                 if (capName.length > 0) serverCaps ~= capName;
             }
             if (registered || isMultiline) return;
+            if (config.sasl == SASLMechanism.external && !serverCaps.canFind("sasl"))
+                throw new Exception("Registration refused: server did not offer SASL EXTERNAL");
             // Request only caps we want AND the server offers, in two REQs:
             // CAP REQ is all-or-nothing, so a server that refuses one draft
             // cap must not cost us the stable ones.
@@ -15677,6 +16379,8 @@ private void processEvents() {
                 // 2026-08-12 BLCKND outage: sasl configured, server
                 // never granted it, CAP END never sent, server closed
                 // with "Registration Timeout" after ~40s, forever).
+                if (config.sasl == SASLMechanism.external)
+                    throw new Exception("Registration refused: server did not grant SASL EXTERNAL");
                 logWarn("SASL not granted by %s (server does not offer sasl) — proceeding without SASL",
                     config.host);
                 saslDone = true;
@@ -15694,6 +16398,8 @@ private void processEvents() {
             // cannot deadlock (BLCKND outage).
             if (!saslDone && config.sasl != SASLMechanism.none
                 && capLine.split(" ").canFind("sasl")) {
+                if (config.sasl == SASLMechanism.external)
+                    throw new Exception("Registration refused: server rejected SASL EXTERNAL");
                 logWarn("SASL NAK'd by %s (server does not offer sasl) — proceeding without SASL",
                     config.host);
                 saslDone = true;
@@ -16119,7 +16825,7 @@ private void processEvents() {
 
     /// Queues noncritical traffic, retaining each owned request separately.
     private bool enqueuePaced(string line, BncCommandOwner owner = BncCommandOwner.init,
-            string epoch = "", string wireLabel = "", string awayResendSource = "") {
+            string epoch = "", string wireLabel = "", string awayResendSource = "", bool fromModule = false) {
         if (pacedQueue.length >= MAX_PACED_QUEUE) {
             logJsonMap("warn", "connection",
                 "Paced outbound queue full — dropping line",
@@ -16140,6 +16846,11 @@ private void processEvents() {
         }
         auto entry = BncPendingWrite(line, owner, epoch, wireLabel);
         entry.awayResendSource = awayResendSource;
+        if (fromModule) {
+            entry.fromModule = true;
+            entry.networkRevision = config.bncModules.revision;
+            entry.accountRevision = accountModules.revision;
+        }
         entry.acceptedAtMs = unixMsNow();
         // A foreground line passes only the trailing run of background lines,
         // never another foreground line; no lane state is stored, so this
@@ -16352,9 +17063,26 @@ private void processEvents() {
                 pacedQueue = pacedQueue[1 .. $];
                 continue;
             }
+            // Legacy private serialization: one confusable query at a time;
+            // terminal leftovers never reach a new socket.
+            const legacyGate = bncState().gatePacedEntry(entry.line,
+                entry.owner.request.length != 0, entry.wireLabel, unixMsNow());
+            if (legacyGate == 2) {
+                pacedQueue = pacedQueue[1 .. $];
+                if (!entry.owner.request.length) {
+                    forgetOptionalRead(entry.line);
+                    emitLog("flood_pacing", "An earlier private query still has no reply. This read was not sent.");
+                }
+                continue;
+            }
+            if (legacyGate == 1) return;
             const background = backgroundPacedLine(entry);
             string line = entry.line;
-            if (!entry.owner.request.length) {
+            if (entry.fromModule && !prepareModuleWrite(line, entry.networkRevision, entry.accountRevision)) {
+                pacedQueue = pacedQueue[1 .. $];
+                continue;
+            }
+            if (!entry.owner.request.length && !entry.fromModule) {
                 if (entry.line in initialAutomaticJoins) {
                     if (initialJoinsDelayed(now)) {
                         initialJoinPending = true;
@@ -16461,9 +17189,14 @@ private void processEvents() {
             scope(exit) noncriticalWriting = false;
             try {
                 bool sent;
-                if (entry.owner.request.length)
-                    sent = bncState().writeOwned(line, entry.owner, now, entry.epoch, entry.wireLabel).length != 0;
-                else {
+                if (entry.owner.request.length) {
+                    if (bncState().isLegacyOperation(entry.wireLabel))
+                        sent = bncState().writeLegacyOwned(line, entry.owner, now,
+                            entry.epoch, entry.wireLabel).length != 0;
+                    else
+                        sent = bncState().writeOwned(line, entry.owner, now,
+                            entry.epoch, entry.wireLabel).length != 0;
+                } else {
                     const alive = transportAlive;
                     writeRaw(line, restoreAwaySource(entry.awayResendSource, true));
                     sent = alive;
@@ -16726,6 +17459,9 @@ private void processEvents() {
         const args = space < 0 ? "" : commandLine[space + 1 .. $].strip();
         const fromClient = (line in clientReadLines) !is null;
         clientReadLines.remove(line);
+        // A legacy private wire is attributed by matching, never by the
+        // unowned tracking below; its replies must not feed WHO/LIST state.
+        const legacyPrivate = bncState().isLegacyWire(commandLine);
         if (auto read = line in optionalReads) read.sentAtMs = unixMsNow();
         switch (command) {
             case "AWAY":
@@ -16752,7 +17488,7 @@ private void processEvents() {
                 }
                 break;
             case "LIST":
-                if (!privateLabel) beginChannelList(args);
+                if (!privateLabel && !legacyPrivate) beginChannelList(args);
                 break;
             case "JOIN":
                 recordPendingJoins(args, !writingAutomaticJoin);
@@ -16767,7 +17503,7 @@ private void processEvents() {
                         pendingPartIntent[channelIntentKey(raw)] = channelIntent(raw, true);
                 break;
             case "WHO":
-                if (!labeled) trackWho(commandLine, fromClient);
+                if (!labeled && !legacyPrivate) trackWho(commandLine, fromClient);
                 break;
             case "WHOIS":
                 if (fromClient && !privateLabel) {
@@ -16810,12 +17546,28 @@ private void processEvents() {
     /// Only confirmed departures read preferences. An unknown sample is not
     /// an active client: neither a Redis outage nor a missing lease clears AWAY.
     void applyAwayLeaseSample(string expectedOwner, AwayLeaseState lease,
-            long nowMs, scope AwayPolicy delegate() getPolicy) {
+            long nowMs, scope AwayPolicy delegate() getPolicy, long liveCount = -1) {
         bool current() {
             return state == ConnectionState.connected && ownerId != UUID.init
                 && ownerId.toString() == expectedOwner;
         }
         if (!current()) lease = AwayLeaseState.unknown;
+        // Module drivers first, sharing the one automatic writer. simple_away
+        // owns the full idle/empty path when loaded; otherwise awaystore's
+        // idleSeconds only delays the idle verdict (empty/active/manual keep
+        // the closed-state handlers below). Manual AWAY wins everywhere.
+        auto simpleAway = config.bncModules.simpleAway;
+        if (simpleAway.loaded) {
+            applyModuleAway(expectedOwner, lease, liveCount, nowMs, simpleAway);
+            return;
+        }
+        if (lease == AwayLeaseState.idle && config.bncModules.awaystore.loaded
+                && config.bncModules.awaystore.idleSeconds > 0) {
+            simpleAway.delaySeconds = config.bncModules.awaystore.idleSeconds;
+            simpleAway.reason = AWAY_IDLE_TEXT;
+            applyModuleAway(expectedOwner, lease, liveCount, nowMs, simpleAway);
+            return;
+        }
         AwayPolicy policy;
         if (lease != AwayLeaseState.empty) awayEmptySettled = false;
         else if (awayEmptySettled || awaySource == AwaySource.manual) return;
@@ -16924,6 +17676,97 @@ private void processEvents() {
         if (recipient is service) return line;
         if (rest.startsWith(":")) rest = rest[1 .. $];
         return line[0 .. start] ~ "PRIVMSG " ~ recipient ~ " :" ~ rest;
+    }
+
+    /// simple_away-driven AWAY: module reason/delay/min-clients instead of
+    /// the closed-state policy, so no preferences read happens here — the
+    /// record is already cached by refreshJoinPolicy. Manual AWAY wins.
+    private void applyModuleAway(string expectedOwner, AwayLeaseState lease,
+            long liveCount, long nowMs, ref BncSimpleAwaySettings simpleAway) {
+        bool current() {
+            return state == ConnectionState.connected && ownerId != UUID.init
+                && ownerId.toString() == expectedOwner;
+        }
+        if (!current()) lease = AwayLeaseState.unknown;
+        auto eff = lease;
+        const need = simpleAwayMinClients(simpleAway);
+        if (lease != AwayLeaseState.unknown && need >= 2 && liveCount >= 0) {
+            if (liveCount >= need) eff = AwayLeaseState.active;
+            else eff = liveCount == 0 ? AwayLeaseState.empty : AwayLeaseState.idle;
+        }
+        if (eff != AwayLeaseState.empty) awayEmptySettled = false;
+        else if (awayEmptySettled || awaySource == AwaySource.manual) return;
+        const delay = simpleAwayDelayMs(simpleAway);
+        if (eff == AwayLeaseState.active || eff == AwayLeaseState.unknown || awaySource == AwaySource.manual)
+            automaticAwaySince = null;
+        else if (!automaticAwaySince.length) automaticAwaySince = awayTimeNow();
+        const action = decidePresenceAction(lease, liveCount, awaySource, isAway,
+            awayMessage, awayEmptyFirstSeenMs, nowMs, delay, need,
+            simpleAway.reason, sessionNick, automaticAwaySince);
+        if (action.clearStreak) awayEmptyFirstSeenMs = 0;
+        if (action.stampStreak) awayEmptyFirstSeenMs = nowMs;
+        if (action.write) {
+            if (!automaticAwayReadyNow(action.line)) return;
+            noncriticalWriting = true;
+            scope (exit) noncriticalWriting = false;
+            const savedAway = isAway;
+            const savedMessage = awayMessage;
+            const savedSource = awaySource;
+            try writeRaw(action.line, action.source);
+            catch (Exception) {
+                isAway = savedAway;
+                awayMessage = savedMessage;
+                awaySource = savedSource;
+                return;
+            }
+            lastPacedWriteMs = unixMsNow();
+            chargeUserFlood(lastPacedWriteMs);
+        } else if (action.adoptOnly) {
+            awaySource = action.source;
+            markMetaDirty();
+        }
+        if (eff == AwayLeaseState.empty && !action.stampStreak
+                && (action.clearStreak || nowMs - awayEmptyFirstSeenMs >= delay))
+            awayEmptySettled = true;
+    }
+
+    /// autoreply while actually away: one rate-limited NOTICE per sender
+    /// for live private queries. Never on CTCP, replay, handoff backlog,
+    /// self echoes or channel traffic; this owning connection answers, so
+    /// zero attached clients still get a reply. Never throws into the
+    /// reader: a dead transport drops the reply, not the inbound line.
+    private void maybeAutoreply(ref IRCRawEvent event) {
+        if (event.command != "PRIVMSG") return;
+        auto effective = effectiveAutoreply(config.bncModules, accountModules);
+        if (!effective.loaded || !isAway) return;
+        if (event.text.length > 0 && event.text[0] == CTCP_DELIM) return;
+        if (fiberHistorical(event) || lineFromBacklog) return;
+        if (state != ConnectionState.connected) return;
+        if (event.nick.length == 0 || sameNick(event.nick, sessionNick)) return;
+        const params = event.getParams();
+        if (params.length == 0 || !sameNick(params[0], sessionNick)) return;
+        const key = foldNick(event.nick);
+        const cooldownMs = (effective.cooldownSeconds ? effective.cooldownSeconds : 120) * 1000L;
+        const now = unixMsNow();
+        const notBefore = autoreplyNotBeforeMs.get(key, 0);
+        if (now < notBefore) return;
+        if (autoreplyNotBeforeMs.length >= 512) {
+            long[string] kept;
+            foreach (k, v; autoreplyNotBeforeMs)
+                if (v > now) kept[k] = v;
+            autoreplyNotBeforeMs = kept;
+            if (autoreplyNotBeforeMs.length >= 512) return;
+        }
+        // Gated above: a live private query to ourselves, not CTCP, not
+        // history, not our own echo, while actually away and loaded.
+        const line = autoreplyLine(event.nick, sessionNick, true, false,
+            event.text, false, true, true, true, effective.message,
+            now, notBefore);
+        if (!line.length) return;
+        try {
+            if (enqueueModuleWrite(line)) autoreplyNotBeforeMs[key] = now + cooldownMs;
+        }
+        catch (Exception) {}
     }
 
     private void writeRaw(string line, AwaySource source = AwaySource.manual) {
@@ -17416,7 +18259,7 @@ private void processEvents() {
         bool attemptedOwnedWrite;
         scope (exit) if (owned && !attemptedOwnedWrite)
             bncState().reject(owner, "COMMAND_REJECTED", "Upstream command was rejected", wireLabel, expectedEpoch);
-        if (owned && !preflightBncWrite(owner, wireLabel, expectedEpoch)) {
+        if (owned && !preflightBncWrite(owner, wireLabel, expectedEpoch, line)) {
             attemptedOwnedWrite = true;
             return;
         }
@@ -17485,6 +18328,20 @@ private void processEvents() {
         }
         if (owned) {
             attemptedOwnedWrite = true;
+            // Legacy private queries (unlabeled upstreams) serialize with
+            // every other confusable read and never carry the operation
+            // label on the wire; replies route privately by matching.
+            if (owner.legacy && !hasCap("labeled-response") && BncEngineState.legacyCommandOf(wire).length != 0) {
+                if (!bncState().enqueueLegacy(owner, wireLabel, wire, expectedEpoch, unixMsNow())) return;
+                if (pacedQueue.length >= MAX_PACED_QUEUE) {
+                    reportQueueFull();
+                    bncState().failLegacyQueued(wireLabel, "TOO_MANY_PENDING",
+                        "Too many outstanding private requests");
+                    return;
+                }
+                enqueuePaced(wire, owner, expectedEpoch, wireLabel);
+                return;
+            }
             if (sensitive || immediateProtocolLine(wire))
                 bncState().writeOwned(wire, owner, unixMsNow(), expectedEpoch, wireLabel);
             else enqueuePaced(wire, owner, expectedEpoch, wireLabel);
@@ -18517,11 +19374,15 @@ unittest {
 unittest {
     import std.typecons : tuple;
 
-    static auto run(string[] lines, bool registered = false, bool history = false) {
+    static auto run(string[] lines, bool registered = false, bool history = false, bool limit = false) {
         NetworkConfig cfg;
         cfg.nick = "me";
         auto ch = EngineEventChannel.create();
         auto c = new PersistentIRCClient(cfg, ch);
+        if (limit) {
+            c.accountModules.ctcpflood.loaded = true;
+            c.accountModules.ctcpflood.maxQueries = 1;
+        }
         // Replies go out only on a registered connection; hold the paced
         // queue so the lines a request would send stay inspectable.
         if (registered) {
@@ -18536,6 +19397,12 @@ unittest {
         while (ch.tryConsumeOne(event)) events ~= event;
         return tuple(c, events);
     }
+    auto limited = run([":a!u@h NOTICE me :\x01PING x\x01", ":b!u@h PRIVMSG me :\x01VERSION\x01",
+        ":a!u@h PRIVMSG #room :\x01ACTION waves\x01"], true, false, true);
+    assert(limited[0].pacedQueue.length == 0 && limited[1].length == 2
+        && limited[1][1].channel == "#room", "flooded CTCP cannot elicit a reply or fanout, ACTION survives");
+    limited[0].accountModules.ctcpflood.loaded = false;
+    assert(!limited[0].ctcpFlooded(unixMsNow()), "unload disables the active flood window");
     auto direct = run([":alice!u@h PRIVMSG me :\x01VERSION\x01"], true);
     assert(direct[1].length == 1, "a request must publish one diagnostic");
     assert(direct[1][0].channel == "_server" && direct[1][0].getTag("ctcp") == "VERSION");
@@ -18917,6 +19784,286 @@ version (FiberMlsWireHarness) version = FiberMlsChecks;
 version (MemoryReliabilityHarness) version = FiberMlsChecks;
 
 version (FiberMlsChecks) {
+/// BNC channel-automation behavior (ircfiber.irc.bnc_automation): kickrejoin
+/// delay/except, keepnick reclaim + 433 backoff + Disable + re-arm, sticky
+/// list sweep + forced-part rejoin + refusal, autovoice/autoop grants with
+/// negatives, autocycle alone-cycle via events and via the idle tick. One
+/// loopback fixture per nick; automation ticks are driven directly (the
+/// event loop is not running in the harness) with cadence fields forced so
+/// no check waits out a real 30/60 s interval.
+Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
+    import std.algorithm : count;
+    import vibe.core.net : listenTCP;
+    import vibe.stream.operations : readLine;
+
+    Ircv3Check[] checks;
+    void check(string name, bool passed) { checks ~= Ircv3Check(name, passed); }
+    size_t occurrences(string[] lines, string line) { return lines.count(line); }
+    string[] received;
+    string bannedChan;
+    string selfNick = "me";
+    TCPConnection serverPeer;
+    bool peerClosed;
+    auto listener = listenTCP(0, (TCPConnection peer) {
+        serverPeer = peer;
+        bool welcomed;
+        try {
+            while (!peer.empty) {
+                const line = (cast(const(char)[]) peer.readLine()).idup;
+                received ~= line;
+                if (line.startsWith("NICK ")) selfNick = line[5 .. $];
+                if (!welcomed && line.startsWith("USER ")) {
+                    welcomed = true;
+                    peer.write(":s 001 " ~ selfNick ~ " :Welcome\r\n"
+                        ~ ":s 005 " ~ selfNick ~ " CHANTYPES=# CHANMODES=b,k,l,imnst PREFIX=(ov)@+ NICKLEN=30 CASEMAPPING=rfc1459 :supported\r\n"
+                        ~ ":s 376 " ~ selfNick ~ " :End of MOTD\r\n");
+                    peer.flush();
+                }
+                if (line.startsWith("PART ")) {
+                    peer.write(":" ~ selfNick ~ "!u@host PART " ~ line[5 .. $] ~ "\r\n");
+                    peer.flush();
+                }
+                if (line.startsWith("JOIN ")) {
+                    foreach (target; line[5 .. $].split(",")) {
+                        auto chan = target.split(" ")[0];
+                        if (chan.length && chan == bannedChan) {
+                            peer.write(":s 474 " ~ selfNick ~ " " ~ chan ~ " :Cannot join channel (+b)\r\n");
+                        } else if (chan.length) {
+                            peer.write(":" ~ selfNick ~ "!u@host JOIN " ~ chan ~ "\r\n"
+                                ~ ":s 353 " ~ selfNick ~ " = " ~ chan ~ " :@" ~ selfNick ~ "\r\n"
+                                ~ ":s 366 " ~ selfNick ~ " " ~ chan ~ " :End of NAMES\r\n");
+                        }
+                        peer.flush();
+                    }
+                }
+            }
+        } catch (Exception) {}
+        try peer.close(); catch (Exception) {}
+        peerClosed = true;
+    }, "127.0.0.1");
+
+    auto pumpFor(PersistentIRCClient client, long milliseconds = 150) {
+        const until = unixMsNow() + milliseconds;
+        ubyte[4096] buffer;
+        while (unixMsNow() < until) {
+            const n = client.readFromStream(buffer[], 10.msecs);
+            if (!n) continue;
+            client.inboundPartial ~= cast(const(char)[]) buffer[0 .. n];
+            for (;;) {
+                const end = client.inboundPartial.indexOf("\r\n");
+                if (end < 0) break;
+                const line = client.inboundPartial[0 .. end].idup;
+                client.inboundPartial = client.inboundPartial[end + 2 .. $];
+                client.processLine(line);
+            }
+        }
+    }
+
+    void bringUp(PersistentIRCClient client) {
+        client.state = ConnectionState.connecting;
+        client.performRegistration();
+        client.state = ConnectionState.connected;
+        client.connectedAtMs = unixMsNow();
+        client.processOutboundQueue();
+        pumpFor(client);
+        pumpFor(client);
+    }
+
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+
+    // ── Fixture A: kickrejoin / sticky / voice / op / autocycle ──────────
+    {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        cfg.name = "BNC automation fixture";
+        cfg.autoJoinChannels = ["#t"];
+        cfg.bncModules.kickrejoin.loaded = true;
+        cfg.bncModules.kickrejoin.delaySeconds = 0;
+        cfg.bncModules.stickychan.loaded = true;
+        cfg.bncModules.stickychan.channels = ["#s"];
+        cfg.bncModules.autovoice.loaded = true;
+        cfg.bncModules.autovoice.rules = [BncAutovoiceRule("v", "*!*@trusted.example", null)];
+        cfg.bncModules.autoop.loaded = true;
+        cfg.bncModules.autoop.rules = [BncAutoopRule("boss", null, null)];
+        cfg.bncModules.autocycle.loaded = true;
+        cfg.bncModules.autocycle.idleSeconds = 0;
+        auto client = new PersistentIRCClient(cfg, events);
+        client.connection = connectTCP("127.0.0.1", listener.bindAddress.port);
+        scope(exit) {
+            ++client.joinRetryEpoch;
+            client.connection.close();
+        }
+        bringUp(client);
+        check("registration auto-join reaches the wire once",
+            occurrences(received, "JOIN #t") == 1);
+        // Kick → immediate rejoin (delay 0), intent restored.
+        client.processLine(":op!u@h KICK #t me :bye"); // direct: no reply expected
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("kick schedules an immediate rejoin", occurrences(received, "JOIN #t") == 2);
+        check("rejoin restores the saved channel",
+            client.config.autoJoinChannels.canFind("#t")
+            && !client.config.partedChannels.canFind("#t"));
+        pumpFor(client); // consume the rejoin echo + NAMES
+        // `except` wins: kicked again, no rejoin.
+        auto cfg2 = client.config;
+        cfg2.bncModules.kickrejoin.except = ["#t"];
+        client.updateConfig(cfg2);
+        client.processLine(":op!u@h KICK #t me :bye");
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("kickrejoin except suppresses the rejoin", occurrences(received, "JOIN #t") == 2);
+        // Sticky sweep joins the listed channel the engine is out of.
+        auto cfg3 = client.config;
+        cfg3.bncModules.kickrejoin.except = null;
+        client.updateConfig(cfg3);
+        client.bncAutoSweepMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("sticky sweep joins the listed channel", occurrences(received, "JOIN #s") == 1);
+        pumpFor(client);
+        // Forced PART of a sticky channel rejoins immediately (live event).
+        const joinsBefore = occurrences(received, "JOIN #s");
+        client.processLine(":me!u@h PART #s");
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("forced part of a sticky channel rejoins at once",
+            occurrences(received, "JOIN #s") == joinsBefore + 1);
+        pumpFor(client);
+        // Voice grant on matching hostmask while holding op.
+        client.processLine(":alice!bob@trusted.example JOIN #s");
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("autovoice voices a matching joiner", occurrences(received, "MODE #s +v alice") == 1);
+        // Op grant on verified account via extended-join.
+        client.processLine(":carol!x@y JOIN #s boss :Carol");
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("autoop ops a verified account", occurrences(received, "MODE #s +o carol") == 1);
+        // Negatives: unknown account and non-matching host stay silent.
+        client.recordOwnedIdentity(client.accounts, "mallory", "boss");
+        client.processLine(":mallory!x@y JOIN #s * :Logged out");
+        client.processLine(":dave!x@other.example JOIN #s");
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("a logged-out JOIN cannot inherit an old verified account", occurrences(received, "MODE #s +o mallory") == 0);
+        check("unknown accounts are never opped", occurrences(received, "MODE #s +o dave") == 0);
+        check("non-matching hosts are never voiced", occurrences(received, "MODE #s +v dave") == 0);
+        // Lose op, empty the channel, autocycle parts and rejoins.
+        client.processLine(":op!u@h MODE #s -o me");
+        client.processLine(":alice!bob@trusted.example PART #s");
+        client.processLine(":carol!x@y PART #s");
+        client.processLine(":mallory!x@y PART #s");
+        const partsBefore = occurrences(received, "PART #s");
+        const rejoinsBefore = occurrences(received, "JOIN #s");
+        client.processLine(":dave!x@other.example PART #s");
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("autocycle parts the lone channel", occurrences(received, "PART #s") == partsBefore + 1);
+        check("autocycle rejoins at once", occurrences(received, "JOIN #s") == rejoinsBefore + 1);
+        pumpFor(client);
+        // Refusal parks the channel: 474 on a sticky join, then silence.
+        bannedChan = "#r";
+        auto cfg4 = client.config;
+        cfg4.bncModules.stickychan.channels = ["#s", "#t", "#r"];
+        client.updateConfig(cfg4);
+        client.bncAutoSweepMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        pumpFor(client);
+        const refusedJoins = occurrences(received, "JOIN #r");
+        client.bncAutoSweepMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("refused channel joins once, then never again",
+            refusedJoins == 1 && occurrences(received, "JOIN #r") == 1);
+        bannedChan = "";
+        wire ~= received;
+        received = null;
+    }
+
+    // ── Fixture B: keepnick reclaim, 433 backoff, Disable, re-arm ────────
+    {
+        NetworkConfig cfg;
+        cfg.nick = "WantNick";
+        cfg.name = "Keepnick fixture";
+        cfg.bncModules.keepnick.loaded = true;
+        auto client = new PersistentIRCClient(cfg, events);
+        client.connection = connectTCP("127.0.0.1", listener.bindAddress.port);
+        scope(exit) {
+            ++client.joinRetryEpoch;
+            client.connection.close();
+        }
+        bringUp(client);
+        const baseNicks = occurrences(received, "NICK WantNick");
+        // Forced rename away from the primary nick.
+        client.processLine(":WantNick!u@h NICK Guest1");
+        client.bncKeepnickNextTryMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("keepnick reclaims the primary nick", occurrences(received, "NICK WantNick") == baseNicks + 1);
+        // 433 against the wanted nick parks attempts for an hour.
+        client.processLine(":s 433 me WantNick :Nickname is in use");
+        client.bncKeepnickNextTryMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("433 parks keepnick attempts", occurrences(received, "NICK WantNick") == baseNicks + 1);
+        // Disable keeps attempts off; clearing it re-arms.
+        auto off = client.config;
+        off.bncModules.keepnick.paused = true;
+        client.updateConfig(off);
+        client.bncKeepnickNextTryMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("keepnick Disable holds attempts", occurrences(received, "NICK WantNick") == baseNicks + 1);
+        auto on = client.config;
+        on.bncModules.keepnick.paused = false;
+        client.updateConfig(on);
+        client.bncKeepnickNextTryMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("keepnick re-arms on Enable", occurrences(received, "NICK WantNick") == baseNicks + 2);
+        wire ~= received;
+        received = null;
+    }
+
+    try listener.stopListening(); catch (Exception) {}
+    return checks;
+}
+
 struct Ircv3Check {
     string name;
     bool passed;
@@ -19142,6 +20289,278 @@ Ircv3Check[] holderCertificateRegistrationChecks() {
     return checks;
 }
 
+
+/// Outbound client-certificate DIAL policy, adoption fence and rotation
+/// (plan phase 4). Fixture-free: selections are assigned directly to the
+/// client, the holder is a loopback fake, and no database is touched. The
+/// sealed store itself is the broker's surface; only the engine's use of
+/// the loaded selection is exercised here.
+Ircv3Check[] bncClientCertificateChecks() {
+    import std.string : stripRight;
+    import vibe.core.net : listenTCP, connectTCP;
+    import vibe.stream.operations : readLine;
+
+    Ircv3Check[] checks;
+    void check(string name, bool passed) { checks ~= Ircv3Check(name, passed); }
+
+    SealedCertificate sealed(string generation) {
+        SealedCertificate s;
+        s.found = true;
+        s.revision = 2;
+        s.generation = generation;
+        s.fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        s.expiresMs = 1900000000000L;
+        s.envelope = "fixture-envelope-" ~ generation;
+        return s;
+    }
+
+    NetworkConfig eligibleConfig() {
+        NetworkConfig cfg;
+        cfg.host = "irc.example";
+        cfg.port = 6697;
+        cfg.nick = "me";
+        cfg.name = "certificate fixture";
+        cfg.tls = TLSMode.enabled;
+        cfg.verifyServerCertificates = true;
+        cfg.trustedServerFingerprints =
+            ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"];
+        return cfg;
+    }
+
+    // ── Pure selection boundary ──────────────────────────────────────────
+    {
+        SealedCertificate none;
+        check("unconfigured selection is absent",
+            !none.found && !PersistentIRCClient.usableCertificateSelection(none));
+        auto partial = sealed("g1");
+        partial.envelope = "";
+        check("a found row without the sealed envelope is unusable",
+            !PersistentIRCClient.usableCertificateSelection(partial));
+        auto complete = sealed("g1");
+        check("a complete sealed row is usable", PersistentIRCClient.usableCertificateSelection(complete));
+        auto unversioned = sealed("g1");
+        unversioned.revision = 0;
+        check("a found row without a positive revision is unusable",
+            !PersistentIRCClient.usableCertificateSelection(unversioned));
+    }
+
+    // ── Canonical destination eligibility ────────────────────────────────
+    {
+        auto cfg = eligibleConfig();
+        check("a verified TLS-only policy is eligible",
+            certificateDestinationEligible(cfg));
+        cfg.verifyServerCertificates = false;
+        check("an unverified canonical policy is ineligible",
+            !certificateDestinationEligible(cfg));
+        cfg = eligibleConfig();
+        cfg.bncAlternateServers =
+            [BncServerEndpoint("plain.example", 6667, TLSMode.disabled, "")];
+        check("a plaintext alternate vetoes presentation",
+            !certificateDestinationEligible(cfg));
+        cfg = eligibleConfig();
+        cfg.bncAlternateServers =
+            [BncServerEndpoint("other.example", 6697, TLSMode.enabled, "")];
+        check("a TLS alternate keeps the policy eligible",
+            certificateDestinationEligible(cfg));
+    }
+
+    // ── DIAL policy and request binding (no sockets) ─────────────────────
+    {
+        auto events = EngineEventChannel.create();
+        scope(exit) events.close();
+        auto client = new PersistentIRCClient(eligibleConfig(), events);
+        bool quiet;
+        try {
+            client.requireCertificateDialPolicy("implicit");
+            quiet = true;
+        } catch (Exception) {}
+        check("an unconfigured network dials uncertified without complaint", quiet);
+
+        auto external = eligibleConfig();
+        external.sasl = SASLMechanism.external;
+        auto externalClient = new PersistentIRCClient(external, events);
+        string externalMsg;
+        try externalClient.requireCertificateDialPolicy("implicit");
+        catch (Exception e) externalMsg = e.msg;
+        check("SASL EXTERNAL without an enrolled identity names enrollment",
+            externalMsg.canFind("enroll") && externalMsg.canFind("*cert"));
+
+        foreach (line; [":s CAP * LS :multi-prefix", ":s CAP * NAK :sasl"]) {
+            auto c = new PersistentIRCClient(external, events);
+            auto cap = c.parseIRCLine(line);
+            bool refused;
+            try c.handleCapLine(cap, false);
+            catch (Exception e) refused = e.msg.canFind("SASL EXTERNAL");
+            check("EXTERNAL never continues anonymously: " ~ line, refused && !c.saslDone);
+        }
+        client.certSelection = sealed("gen-one");
+        bool noPlain, noUnverified, noIncable, noDowngrade;
+        try client.requireCertificateDialPolicy("none");
+        catch (DialFailedException) noPlain = true;
+        catch (Exception) {}
+        auto unverified = eligibleConfig();
+        unverified.verifyServerCertificates = false;
+        client.config = unverified;
+        try client.requireCertificateDialPolicy("implicit");
+        catch (DialFailedException) noUnverified = true;
+        catch (Exception) {}
+        client.config = eligibleConfig();
+        try client.requireCertificateDialPolicy("implicit");
+        catch (HolderUnavailableException) noIncable = true;
+        catch (Exception) {}
+        client.config.bncAlternateServers =
+            [BncServerEndpoint("plain.example", 6667, TLSMode.disabled, "")];
+        try client.requireCertificateDialPolicy("implicit");
+        catch (DialFailedException) noDowngrade = true;
+        catch (Exception) {}
+        check("an identity never rides plaintext", noPlain);
+        check("an identity never rides an unverified channel", noUnverified);
+        check("an identity is refused on an incapable holder", noIncable);
+        check("a plaintext alternate refuses the certified dial", noDowngrade);
+
+        DialRequest req;
+        req.tag = DialTag("net", "user", "name", "");
+        client.config = eligibleConfig();
+        client.bindCertificateIdentity(req, "gen-one", "env-one");
+        check("binding sets both the tag generation and the envelope",
+            req.tag.certificateGeneration == "gen-one" && req.certificateEnvelope == "env-one");
+        bool partial;
+        try client.bindCertificateIdentity(req, "gen-one", "");
+        catch (HolderUnavailableException) partial = true;
+        catch (Exception) {}
+        check("a partial identity is refused before any dial", partial);
+    }
+
+    // ── Adoption fence (no sockets, no holder) ──────────────────────────
+    {
+        auto events = EngineEventChannel.create();
+        scope(exit) events.close();
+        auto client = new PersistentIRCClient(eligibleConfig(), events);
+        HolderEntry entry;
+        entry.tag = DialTag("net", "user", "name", "");
+        check("a tag with no identity adopts onto no selection",
+            client.adoptableHeldCertificate(entry, ""));
+        entry.tag.certificateGeneration = "gen-one";
+        check("a superseded generation never adopts",
+            !client.adoptableHeldCertificate(entry, "")
+            && !client.adoptableHeldCertificate(entry, "gen-two"));
+        check("an identity on an incapable holder never adopts",
+            !client.adoptableHeldCertificate(entry, "gen-one"));
+    }
+
+    // ── Rotation retires the socket through a real holder control ────────
+    TCPConnection[] peers;
+    size_t closes;
+    static void closeFixturePeer(TCPConnection peer) nothrow {
+        try peer.close(); catch (Exception) {}
+    }
+    auto listener = listenTCP(0, (TCPConnection peer) {
+        peers ~= peer;
+        try {
+            while (!peer.empty) {
+                const line = (cast(const(char)[]) peer.readLine(65536, "\n")).stripRight.idup;
+                if (line.startsWith("HELLO ")) {
+                    auto hello = Json.emptyObject;
+                    hello["proto"] = 1;
+                    hello["instance"] = "fixture-cert-holder";
+                    hello["capabilities"] = Json([Json("tls_leaf_sha256_v1")]);
+                    hello["certIdentityVersion"] = 1;
+                    peer.write("OK " ~ hello.toString() ~ "\n");
+                } else if (line == "STATUS") {
+                    auto status = Json.emptyObject;
+                    status["proto"] = 1;
+                    status["instance"] = "fixture-cert-holder";
+                    status["capabilities"] = Json([Json("tls_leaf_sha256_v1")]);
+                    status["certIdentityVersion"] = 1;
+                    peer.write("OK " ~ status.toString() ~ "\n");
+                } else if (line.startsWith("INFO ")) {
+                    auto candidate = Json.emptyObject;
+                    candidate["id"] = "fixture-candidate";
+                    candidate["instance"] = "fixture-cert-holder";
+                    candidate["connectedAtMs"] = 1700000000000L;
+                    candidate["state"] = "open";
+                    peer.write("OK " ~ candidate.toString() ~ "\n");
+                } else if (line.startsWith("CLOSE ")) {
+                    ++closes;
+                    peer.write("OK {}\n");
+                } else {
+                    peer.write("ERR {\"code\":\"bad_request\"}\n");
+                }
+                peer.flush();
+            }
+        } catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) {
+        listener.stopListening();
+        foreach (peer; peers) closeFixturePeer(peer);
+    }
+    TCPConnection[] relayPeers;
+    auto relayListener = listenTCP(0, (TCPConnection peer) {
+        relayPeers ~= peer;
+        try {
+            while (!peer.empty) peer.readLine(65536, "\n");
+        } catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) {
+        relayListener.stopListening();
+        foreach (peer; relayPeers) closeFixturePeer(peer);
+    }
+    {
+        auto events = EngineEventChannel.create();
+        scope(exit) events.close();
+        auto holder = new HolderClient("fixture",
+            "tcp://127.0.0.1:" ~ listener.bindAddress.port.to!string);
+        holder.connectControl();
+        holder.status();
+        auto client = new PersistentIRCClient(eligibleConfig(), events,
+            null, "", UUID.init, holder);
+        bool capable;
+        try {
+            client.certSelection = sealed("gen-live");
+            client.requireCertificateDialPolicy("implicit");
+            capable = true;
+        } catch (Exception) {}
+        check("a capable holder admits the certified dial policy", capable);
+
+        client.holderConnId = "fixture-candidate";
+        client.holderInstance = "fixture-cert-holder";
+        client.holderConnectedAtMs = 1700000000000L;
+        client.socketCertGeneration = "gen-live";
+        client.connection = connectTCP("127.0.0.1", relayListener.bindAddress.port);
+        client.certSelection = sealed("gen-live");
+        client.applyCertificateSelection(sealed("gen-live"));
+        check("an unchanged selection never bounces the socket",
+            closes == 0 && client.holderConnId == "fixture-candidate"
+            && client.socketCertGeneration == "gen-live");
+
+        client.applyCertificateSelection(sealed("gen-next"));
+        check("rotation retires the superseded socket through the holder",
+            closes == 1 && client.holderConnId.length == 0
+            && client.socketCertGeneration.length == 0);
+
+        client.holderConnId = "fixture-candidate";
+        client.holderInstance = "fixture-cert-holder";
+        client.holderConnectedAtMs = 1700000000000L;
+        client.socketCertGeneration = "";
+        client.connection = connectTCP("127.0.0.1", relayListener.bindAddress.port);
+        client.applyCertificateSelection(SealedCertificate.init);
+        check("an unconfigured refresh leaves the uncertified socket alone",
+            closes == 1 && client.holderConnId == "fixture-candidate");
+
+        auto outage = new PersistentIRCClient(eligibleConfig(), events,
+            null, "", UUID.init, new HolderClient("fixture-nowhere", "tcp://127.0.0.1:1"));
+        outage.holderConnId = "fixture-candidate";
+        outage.holderInstance = "gone";
+        outage.holderConnectedAtMs = 1700000000000L;
+        outage.socketCertGeneration = "gen-live";
+        outage.connection = connectTCP("127.0.0.1", relayListener.bindAddress.port);
+        outage.certSelection = sealed("gen-live");
+        outage.enforceSocketCertificateGeneration(false);
+        check("a store outage retires a socket presenting an identity",
+            outage.holderConnId.length == 0 && outage.socketCertGeneration.length == 0);
+    }
+    return checks;
+}
 
 /// Socket-level regressions for early server JOINs, shared command admission,
 /// optional reads, and the progress users see while a connection is paced.
@@ -22200,6 +23619,53 @@ Ircv3Check[] selfAwayPolicyChecks() {
     const optout = AwayPolicy(false, "Lunch");
     const emptyText = AwayPolicy(true, "");
     const t0 = 1_700_000_000_000L;
+    {
+        auto pending = decidePresenceAction(AwayLeaseState.empty, 0, AwaySource.none,
+            false, "", 0, t0, 3000, 1, "Lunch", "me", "T");
+        auto waiting = decidePresenceAction(AwayLeaseState.empty, 0, AwaySource.none,
+            false, "", t0, t0 + 2999, 3000, 1, "Lunch", "me", "T");
+        auto elapsed = decidePresenceAction(AwayLeaseState.empty, 0, AwaySource.none,
+            false, "", t0, t0 + 3000, 3000, 1, "Lunch", "me", "T");
+        check("simple_away fires only after the confirmed timer at zero clients",
+            pending.stampStreak && !pending.write && !waiting.write && elapsed.write && elapsed.line == "AWAY :Lunch");
+        foreach (clients; [1L, 2L]) {
+            auto action = decidePresenceAction(AwayLeaseState.active, clients, AwaySource.none,
+                false, "", 0, t0, 0, 2, "Idle", "me", "T");
+            check("minimum two clients, present=" ~ clients.to!string, action.write == (clients == 1));
+        }
+        auto manual = decidePresenceAction(AwayLeaseState.active, 2, AwaySource.manual,
+            true, "mine", 0, t0, 0, 2, "Idle", "me", "T");
+        check("simple_away never clears a manual AWAY", !manual.write && !manual.adoptOnly);
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        auto eventQueue = EngineEventChannel.create();
+        scope (exit) eventQueue.close();
+        auto c = new PersistentIRCClient(cfg, eventQueue);
+        c.state = ConnectionState.connected;
+        c.noncriticalWriting = true;
+        c.accountModules.autoreply.loaded = true;
+        c.accountModules.autoreply.message = "away now";
+        c.processLine(":bob!u@h PRIVMSG me :online");
+        c.isAway = true;
+        c.processLine(":bob!u@h PRIVMSG me :first");
+        c.processLine(":BOB!u@h PRIVMSG me :second");
+        c.processLine(":alice!u@h PRIVMSG #room :public");
+        c.processLine(":me!u@h PRIVMSG me :echo");
+        c.accountModules.autoreply.loaded = false;
+        c.processLine(":alice!u@h PRIVMSG me :after unload");
+        check("autoreply only answers the first live private message per sender while actually away",
+            c.pacedQueue.length == 1 && c.pacedQueue[0].line == "NOTICE bob :away now");
+        c.noncriticalWriting = false;
+        c.drainPacedQueue();
+        check("unload cancels a waiting reply before it can be sent", !c.pacedQueue.length && !c.linesOut);
+        c.accountModules.ctcpflood.loaded = true;
+        c.accountModules.ctcpflood.maxQueries = 1;
+        c.accountModules.ctcpflood.windowSeconds = 10;
+        check("ctcpflood uses one sliding window before diagnostic delivery and auto-reply",
+            !c.ctcpFlooded(t0) && c.ctcpFlooded(t0 + 9999) && !c.ctcpFlooded(t0 + 10000));
+        c.accountModules.ctcpflood.loaded = false;
+        check("ctcpflood unload stops suppression", !c.ctcpFlooded(t0 + 10001));
+    }
 
     // unknown: never means "everyone left" — change nothing, clear pending.
     {

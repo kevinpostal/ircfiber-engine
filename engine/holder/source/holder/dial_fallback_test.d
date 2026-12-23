@@ -25,13 +25,17 @@ import std.socket : AddressFamily, Internet6Address, TcpSocket;
 import std.stdio : stderr, writeln;
 import std.array : replicate;
 import std.string : indexOf, replace, strip, toLower;
+import std.uuid : randomUUID;
 import vibe.core.core : exitEventLoop, runEventLoop, runTask, setTimer, sleep;
 import vibe.core.net : TCPConnection, TCPListener, WaitForDataStatus, connectTCP, listenTCP;
 import vibe.core.stream : IOMode;
 import vibe.stream.operations : readLine;
-import vibe.stream.tls : TLSContext, TLSContextKind, TLSStream, createTLSContext, createTLSStream;
+import vibe.stream.tls : TLSPeerValidationData, TLSPeerValidationMode, TLSContext, TLSContextKind, TLSStream,
+    createTLSContext, createTLSStream;
 import vibe.data.json : Json, parseJsonString;
-import holder.ipc : HolderConfig, HolderServer, connectHolderAddr, parseHolderAddr, runHolderMetaRegressions;
+import holder.cert_identity : issueCertificate, testCertificateIdentity;
+import holder.ipc : HolderConfig, HolderServer, certIpcTokenFromEnv, connectHolderAddr, parseHolderAddr,
+    runHolderMetaRegressions;
 import ircfiber.holder_client : HolderClient, ClientDialRequest = DialRequest, DialFailedException;
 import holder.dial : DialFailed, DialOutcome, ResolvedAddr, createTLSStreamWithTimeout, dialUpstream,
     seedResolvedAddresses, dnsCacheStats, DNS_CACHE_MAX_ENTRIES, resolveAllAddresses, DnsLookupOutcome;
@@ -71,6 +75,11 @@ private final class Endpoint {
     TCPListener listener;
     TLSContext certCtx;
     bool holdAfterReply;
+    /// When set, the server requests a client certificate and records
+    /// whether the peer presented one — the "before presentation"
+    /// observable for identity rejection cases.
+    bool requestClientCert;
+    bool clientCertSeen;
     this(string ip, Upstream behavior) { this.ip = ip; this.behavior = behavior; }
 }
 
@@ -171,6 +180,20 @@ private void send(ref TCPConnection c, string line) {
 private void serveTls(Endpoint ep, TCPConnection c) {
     auto certCtx = ep.certCtx is null ? gCertCtx : ep.certCtx;
     auto sctx = createTLSContext(TLSContextKind.serverSNI);
+    if (ep.requestClientCert) {
+        // Both layers require the peer certificate: the selected chain
+        // context carries it, and the SNI wrapper enforces it even if the
+        // backend does not inherit verify settings across the switch.
+        // Never mutate the shared fixture context: mTLS cases always
+        // supply a per-case chain context via ep.certCtx.
+        if (certCtx !is gCertCtx)
+            certCtx.peerValidationMode = TLSPeerValidationMode.requireCert;
+        sctx.peerValidationMode = TLSPeerValidationMode.requireCert;
+        sctx.peerValidationCallback = (scope TLSPeerValidationData data) {
+            ep.clientCertSeen = true;
+            return true;
+        };
+    }
     sctx.sniCallback = (string name) @safe {
         ep.sni ~= name;
         return name == HOST ? certCtx : null;
@@ -308,7 +331,7 @@ private void closeOutcome(ref DialOutcome o) {
 private void begin(string name) {
     gCase = name;
     gCases++;
-    writeln("case ", name);
+    stderr.writeln("case ", name);
 }
 
 // ── Cases ───────────────────────────────────────────────────────────────────
@@ -466,6 +489,317 @@ private void caseHolderCertificateAttestation(string dir) {
     send(result.stream, "PING :verified-holder\r\n");
     check(cast(string) readLine(result.stream).idup == ":127.0.0.1 PONG PING :verified-holder",
         "credentials-capable relay is exposed only after leaf enforcement");
+}
+
+/// 64 fresh hex chars for harness keyring keys and IPC tokens.
+private string hex64() {
+    char[64] output;
+    foreach (i; 0 .. 32) {
+        const b = uniform(0, 256);
+        output[2 * i] = "0123456789abcdef"[b >> 4];
+        output[2 * i + 1] = "0123456789abcdef"[b & 15];
+    }
+    return output.idup;
+}
+
+/// Mints a holder-local client identity for `harness-owner` /
+/// `harness-network` and returns its sealed envelope. Needs the harness
+/// keyring (`IRCFIBER_HOLDER_CERT_KEYRING`) configured by `main`.
+private string issueHarnessIdentity(out string generation) {
+    generation = randomUUID().toString();
+    return issueCertificate("harness-owner", "harness-network", generation).envelope;
+}
+
+private TLSContext mtlsServerCtx(string dir, bool selfSigned = false) {
+    auto ctx = createTLSContext(TLSContextKind.server);
+    ctx.useCertificateChainFile(buildPath(dir, selfSigned ? "self.crt" : "srv.crt"));
+    ctx.usePrivateKeyFile(buildPath(dir, selfSigned ? "self.key" : "srv.key"));
+    return ctx;
+}
+
+/// mTLS positive on one family: the holder presents the owner-authorized
+/// generation over verified TLS (implicit and STARTTLS); the server
+/// requires a client certificate, observes it, and the app round-trips.
+private void caseClientIdentityRoundTrip(string dir, bool starttls, bool overV6, bool pinned = false) {
+    begin("mTLS " ~ (starttls ? "STARTTLS" : "implicit") ~ (pinned ? " pinned" : " PKI")
+        ~ " identity over " ~ (overV6 ? "::1" : "127.0.0.1"));
+    const behavior = starttls ? Upstream.starttlsTls : Upstream.tls;
+    auto v6 = new Endpoint("::1", behavior), v4 = new Endpoint("127.0.0.1", behavior);
+    v6.certCtx = v4.certCtx = mtlsServerCtx(dir, pinned);
+    v6.requestClientCert = v4.requestClientCert = true;
+    const port = bindPair(v6, v4);
+    scope (exit) stopPair(v6, v4);
+    if (overV6) seedBothFamilies(HOST);
+    else seedResolvedAddresses(HOST, [ResolvedAddr("127.0.0.1", AddressFamily.INET)]);
+    string generation;
+    string envelope;
+    try envelope = issueHarnessIdentity(generation);
+    catch (Exception e) { check(false, "harness issuance failed: " ~ e.msg); return; }
+    auto req = request(HOST, port, starttls ? "starttls" : "implicit", 5_000, overV6 ? "::1" : "");
+    if (overV6) req.addressFamily = "ipv6";
+    req.verifyServerCertificates = true;
+    if (pinned) req.trustedServerFingerprints = [gSelfFingerprint];
+    req.tag.userId = "harness-owner";
+    req.tag.networkId = "harness-network";
+    req.tag.certificateGeneration = generation;
+    req.certificateEnvelope = envelope;
+    DialOutcome o;
+    try o = dialUpstream(req, null);
+    catch (DialFailed e) { check(false, "mTLS dial failed [" ~ e.phase ~ "] " ~ e.msg); return; }
+    scope (exit) closeOutcome(o);
+    check(o.tls !is null && o.tlsVerified, "verified stream carries the identity dial");
+    roundTrip(o, overV6 ? v6 : v4);
+    sleep(100.msecs);
+    check((overV6 ? v6 : v4).clientCertSeen, "server observed the presented client certificate");
+}
+
+/// Rejection happens during the handshake: a bad pin or a wrong target
+/// aborts before the client Certificate message, so a server that
+/// requires a client certificate never sees one and no app bytes flow.
+private void caseClientIdentityRejectedBeforePresentation(string dir, bool badPin, bool starttls) {
+    begin("mTLS " ~ (starttls ? "STARTTLS" : "implicit")
+        ~ (badPin ? " mismatched pin" : " wrong target") ~ ": no presentation");
+    const behavior = starttls ? Upstream.starttlsTls : Upstream.tls;
+    auto v6 = new Endpoint("::1", behavior), v4 = new Endpoint("127.0.0.1", behavior);
+    v6.certCtx = v4.certCtx = mtlsServerCtx(dir);
+    v6.requestClientCert = v4.requestClientCert = true;
+    const port = bindPair(v6, v4);
+    scope (exit) stopPair(v6, v4);
+    const host = badPin ? HOST : BLOCKED_HOST;
+    const priorAllowHosts = environment.get("IRCFIBER_DIAL_PRIVATE_HOSTS", "");
+    environment["IRCFIBER_DIAL_PRIVATE_HOSTS"] = HOST ~ "," ~ host;
+    scope (exit) environment["IRCFIBER_DIAL_PRIVATE_HOSTS"] = priorAllowHosts;
+    seedResolvedAddresses(host, [ResolvedAddr("127.0.0.1", AddressFamily.INET)]);
+    string generation;
+    string envelope;
+    try envelope = issueHarnessIdentity(generation);
+    catch (Exception e) { check(false, "harness issuance failed: " ~ e.msg); return; }
+    auto req = request(host, port, starttls ? "starttls" : "implicit");
+    req.sni = HOST; // PKI identity MUST still be checked against req.host.
+    req.verifyServerCertificates = true;
+    if (badPin)
+        req.trustedServerFingerprints = ["0000000000000000000000000000000000000000000000000000000000000000"];
+    req.tag.userId = "harness-owner";
+    req.tag.networkId = "harness-network";
+    req.tag.certificateGeneration = generation;
+    req.certificateEnvelope = envelope;
+    DialFailed failure;
+    try {
+        auto o = dialUpstream(req, null);
+        check(false, "identity dial with a rejected server must not connect");
+        closeOutcome(o);
+    } catch (DialFailed e) failure = e;
+    check(failure !is null && failure.phase == "tls", "server rejection fails in the TLS phase");
+    sleep(300.msecs);
+    check(!v4.clientCertSeen && !v6.clientCertSeen, "requiring server saw ZERO client certificate bytes");
+    check(v4.received.length == 0, "rejected peer received ZERO IRC application bytes");
+}
+
+/// Exercises the authenticated issuance IPC plus the paired-identity DIAL
+/// boundary against a real holder: unix + token only, wrong token and
+/// unpaired/plaintext identity rejected, generation echoed in entries.
+private void caseCertificateIpcBoundary(string dir) {
+    begin("authenticated issuance IPC and generation-bound DIAL");
+    auto v6 = new Endpoint("::1", Upstream.tls), v4 = new Endpoint("127.0.0.1", Upstream.tls);
+    const port = bindPair(v6, v4);
+    scope (exit) stopPair(v6, v4);
+    seedResolvedAddresses(HOST, [ResolvedAddr("127.0.0.1", AddressFamily.INET)]);
+    HolderConfig cfg;
+    cfg.serverId = "cert-ipc-harness";
+    cfg.token = "fixture-only-token";
+    cfg.addrText = "unix://" ~ buildPath(dir, "cert-holder.sock");
+    cfg.addr = parseHolderAddr(cfg.addrText);
+    cfg.certIpcToken = certIpcTokenFromEnv();
+    cfg.detachBufferBytes = DETACH_BUFFER_BYTES;
+    v4.holdAfterReply = true;
+    v4.certCtx = mtlsServerCtx(dir);
+    v4.requestClientCert = true;
+    auto server = new HolderServer(cfg);
+    server.start();
+    scope (exit) { server.quitAll(); server.stop(); }
+    check(server.statusJson()["certIdentityVersion"] == Json(1), "STATUS advertises certIdentityVersion 1");
+    check(server.statusJson()["capabilities"].get!(Json[]).canFind(Json("cert-identity-v1")),
+        "STATUS advertises the cert-identity-v1 capability");
+
+    string exchange(Json payload, string verb) {
+        auto c = connectHolderAddr(cfg.addr.toNetworkAddress(true), 3.seconds);
+        scope (exit) c.close();
+        send(c, verb ~ " " ~ payload.toString() ~ "\n");
+        if (c.waitForDataEx(3.seconds) != WaitForDataStatus.dataAvailable)
+            throw new Exception("issuance IPC response timed out");
+        return cast(string) readLine(c, 1024 * 1024, "\n").idup;
+    }
+    void rejected(string line, string label, string code) {
+        check(line.length > 4 && line[0 .. 4] == "ERR ", label ~ ": expected ERR, got " ~ line);
+        if (line.length > 4 && line[0 .. 4] == "ERR ")
+            check(parseJsonString(line[4 .. $])["code"].get!string == code, label ~ ": rejection code");
+    }
+    string generation = randomUUID().toString();
+    // Fresh object per exchange: vibe Json copies alias the same backing.
+    Json issuePayload(string token, string owner, string envelope = null) {
+        auto p = Json.emptyObject;
+        if (token.length) p["token"] = token;
+        p["owner"] = owner;
+        p["network"] = "harness-network";
+        p["generation"] = generation;
+        if (envelope !is null) p["envelope"] = envelope;
+        return p;
+    }
+    rejected(exchange(issuePayload("wrong-token", "harness-owner"), "CERT_ISSUE"),
+        "wrong issuance token", "auth");
+    rejected(exchange(issuePayload("", "harness-owner"), "CERT_ISSUE"),
+        "missing issuance token", "auth");
+    rejected(exchange(issuePayload(cfg.certIpcToken, "has\ttab"), "CERT_ISSUE"),
+        "control bytes in owner", "bad_request");
+    auto issueLine = exchange(issuePayload(cfg.certIpcToken, "harness-owner"), "CERT_ISSUE");
+    check(issueLine.length > 3 && issueLine[0 .. 3] == "OK ", "issuance succeeds");
+    auto issued = parseJsonString(issueLine[3 .. $]);
+    check(issued["generation"].get!string == generation, "generation echoed");
+    check(issued["fingerprint"].get!string.length == 64, "public fingerprint shape");
+    check(issued["expiresMs"].get!long > 0 && issued["envelope"].get!string.length > 0, "expiry and envelope");
+    check(issueLine.indexOf(cfg.certIpcToken) < 0, "token never echoed");
+    auto rewrapLine = exchange(
+        issuePayload(cfg.certIpcToken, "harness-owner", issued["envelope"].get!string), "CERT_REWRAP");
+    check(rewrapLine.length > 3 && rewrapLine[0 .. 3] == "OK ", "rewrap succeeds");
+    auto rewrapped = parseJsonString(rewrapLine[3 .. $]);
+    check(rewrapped["fingerprint"].get!string == issued["fingerprint"].get!string
+        && rewrapped["expiresMs"].get!long == issued["expiresMs"].get!long
+        && rewrapped["generation"].get!string == generation, "rewrap keeps public metadata");
+    check(rewrapped["envelope"].get!string.length > 0, "rewrap returns an envelope");
+    rejected(exchange(issuePayload(cfg.certIpcToken, "harness-owner", "not-valid!!"), "CERT_REWRAP"),
+        "malformed rewrap envelope", "bad_request");
+
+    // Unpaired identity never reaches TCP: generation without envelope,
+    // envelope without generation, and identity on plaintext TLS. All
+    // three payloads are built by hand: serializing an unpaired request
+    // already throws on the engine side.
+    Json dialPayload(string tls, bool withGeneration, bool withEnvelope) {
+        auto payload = Json.emptyObject;
+        payload["token"] = cfg.token;
+        auto tag = Json.emptyObject;
+        tag["networkId"] = "n";
+        tag["userId"] = "u";
+        if (withGeneration) tag["certificateGeneration"] = generation;
+        payload["tag"] = tag;
+        payload["host"] = HOST;
+        payload["port"] = port;
+        payload["tls"] = tls;
+        if (withEnvelope) payload["certificateEnvelope"] = issued["envelope"].get!string;
+        return payload;
+    }
+    rejected(exchange(dialPayload("implicit", true, false), "DIAL"),
+        "generation without envelope", "bad_request");
+    rejected(exchange(dialPayload("implicit", false, true), "DIAL"),
+        "envelope without generation", "bad_request");
+    rejected(exchange(dialPayload("none", true, true), "DIAL"),
+        "identity on plaintext", "bad_request");
+    auto unauthorized = dialPayload("implicit", true, true);
+    unauthorized["verifyServerCertificates"] = true;
+    unauthorized["sni"] = HOST;
+    rejected(exchange(unauthorized, "DIAL"), "legacy verb cannot present an identity", "bad_request");
+    rejected(exchange(unauthorized, "CERT_DIAL"), "certified DIAL requires separate authorization", "auth");
+    unauthorized["certToken"] = cfg.certIpcToken;
+    unauthorized["certInstance"] = "retired";
+    rejected(exchange(unauthorized, "CERT_DIAL"), "request belongs to an older holder", "auth");
+    sleep(300.msecs);
+    check(v6.accepts == 0 && v4.accepts == 0, "all rejected DIALs opened ZERO upstream sockets");
+
+    // End to end through the shared client: paired identity dials, the
+    // entry echoes the generation, and issuance over the client works.
+    auto client = new HolderClient(cfg.serverId, cfg.addrText, cfg.token);
+    client.connectControl();
+    check(client.certificateCapable(), "client observes certIdentityVersion 1");
+    check(client.status().certIdentityVersion == 1, "STATUS round-trips the version");
+    auto viaClient = client.issueCertificate("harness-owner", "harness-network", generation);
+    check(viaClient["generation"].get!string == generation, "client issuance echo");
+    ClientDialRequest req;
+    req.host = HOST;
+    req.port = port;
+    req.tls = "implicit";
+    req.sni = HOST;
+    req.verifyServerCertificates = true;
+    req.tag.networkId = "harness-network";
+    req.tag.userId = "harness-owner";
+    req.tag.name = "mtls-ipc";
+    req.tag.certificateGeneration = generation;
+    req.certificateEnvelope = viaClient["envelope"].get!string;
+    auto result = client.dial(req, null);
+    scope (exit) result.stream.close();
+    check(result.id.length > 0 && result.tlsOk, "paired identity CONNECTED through IPC");
+    check(client.infoIdentity(result.id).tag.certificateGeneration == generation,
+        "INFO entry echoes the presented generation");
+    send(result.stream, "PING :cert-ipc\r\n");
+    check(cast(string) readLine(result.stream).idup == ":127.0.0.1 PONG PING :cert-ipc",
+        "identity stream carries the application round trip");
+
+    // A caller with the wrong token file fails closed without a credential.
+    const badTokenPath = buildPath(dir, "cert-ipc-bad.token");
+    write(badTokenPath, hex64());
+    const priorTokenFile = environment.get("IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE", "");
+    environment["IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE"] = badTokenPath;
+    scope (exit) environment["IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE"] = priorTokenFile;
+    bool authFailed;
+    try {
+        client.issueCertificate("harness-owner", "harness-network", randomUUID().toString());
+    } catch (Exception e) {
+        import ircfiber.holder_client : HolderErrorException;
+        if (auto he = cast(HolderErrorException) e) authFailed = he.code == "auth";
+    }
+    check(authFailed, "wrong issuance token fails closed with auth");
+}
+
+/// A paired identity DIAL against a holder without keyring material fails
+/// in phase tls before any socket: no downgrade to an unattested stream.
+private void caseIdentityNeedsCapableHolder(string dir) {
+    begin("identity DIAL without holder keyring fails before any socket");
+    auto v6 = new Endpoint("::1", Upstream.tls), v4 = new Endpoint("127.0.0.1", Upstream.tls);
+    const port = bindPair(v6, v4);
+    scope (exit) stopPair(v6, v4);
+    seedResolvedAddresses(HOST, [ResolvedAddr("127.0.0.1", AddressFamily.INET)]);
+    const priorKeyring = environment.get("IRCFIBER_HOLDER_CERT_KEYRING", "");
+    environment.remove("IRCFIBER_HOLDER_CERT_KEYRING");
+    scope (exit) if (priorKeyring.length) environment["IRCFIBER_HOLDER_CERT_KEYRING"] = priorKeyring;
+    HolderConfig cfg;
+    cfg.serverId = "no-keyring-harness";
+    cfg.token = "fixture-only-token";
+    cfg.addrText = "unix://" ~ buildPath(dir, "nokey-holder.sock");
+    cfg.certIpcToken = certIpcTokenFromEnv();
+    cfg.addr = parseHolderAddr(cfg.addrText);
+    cfg.detachBufferBytes = 64 * 1024;
+    auto server = new HolderServer(cfg);
+    server.start();
+    scope (exit) { server.quitAll(); server.stop(); }
+    check(server.statusJson()["certIdentityVersion"].type == Json.Type.undefined, "no keyring means no version");
+    auto c = connectHolderAddr(cfg.addr.toNetworkAddress(true), 3.seconds);
+    scope (exit) c.close();
+    auto payload = Json.emptyObject;
+    payload["token"] = cfg.token;
+    auto tag = Json.emptyObject;
+    tag["networkId"] = "n";
+    tag["userId"] = "u";
+    tag["certificateGeneration"] = "11111111-2222-4333-8444-555555555555";
+    payload["tag"] = tag;
+    payload["host"] = HOST;
+    payload["port"] = port;
+    payload["tls"] = "implicit";
+    payload["sni"] = HOST;
+    payload["verifyServerCertificates"] = true;
+    payload["certificateEnvelope"] = "aGk=";
+    payload["certToken"] = cfg.certIpcToken;
+    payload["certInstance"] = server.statusJson()["instance"];
+    send(c, "CERT_DIAL " ~ payload.toString() ~ "\n");
+    string line;
+    foreach (_; 0 .. 10) {
+        if (c.waitForDataEx(3.seconds) != WaitForDataStatus.dataAvailable) break;
+        line = cast(string) readLine(c, 1024 * 1024, "\n").idup;
+        if (line.length >= 6 && line[0 .. 6] == "EVENT ") continue;
+        break;
+    }
+    check(line.length > 7 && line[0 .. 7] == "FAILED ", "incapable holder FAILED, got " ~ line);
+    if (line.length > 7 && line[0 .. 7] == "FAILED ")
+        check(parseJsonString(line[7 .. $])["phase"].get!string == "tls", "identity failure is phase tls");
+    sleep(300.msecs);
+    check(v6.accepts == 0 && v4.accepts == 0, "incapable holder opened ZERO upstream sockets");
 }
 
 /// The reported production shape: the TCP winner drops the handshake, the
@@ -916,6 +1250,25 @@ private void caseOldHolderCapability() {
     check(dialCommands == 0 && v4.accepts == 0 && v6.accepts == 0,
         "unsupported TLS capability opens ZERO DIAL/upstream sockets");
 
+    // A generation-bound identity is fail-closed on an old holder: the
+    // envelope never leaves the engine when the peer cannot present it.
+    auto identityReq = nativeReq;
+    identityReq.addressFamily = "any";
+    identityReq.bindIp6 = "";
+    identityReq.verifyServerCertificates = true;
+    identityReq.tag.certificateGeneration = "11111111-2222-4333-8444-555555555555";
+    identityReq.certificateEnvelope = "aGk=";
+    rejected = null;
+    try {
+        auto unexpected = client.dial(identityReq, null);
+        unexpected.stream.close();
+        check(false, "old holder accepted a client identity");
+    } catch (DialFailedException e) rejected = e;
+    check(rejected !is null && rejected.phase == "tls" && !rejected.terminalDnsTcp,
+        "identity refused before any DIAL on an old holder");
+    check(dialCommands == 0 && v4.accepts == 0 && v6.accepts == 0,
+        "identity refusal sent ZERO DIAL commands and ZERO upstream sockets");
+
     auto anyReq = nativeReq;
     anyReq.addressFamily = "any";
     anyReq.bindIp6 = "";
@@ -1042,16 +1395,42 @@ int main() {
         if (oldCertFile.length) environment["SSL_CERT_FILE"] = oldCertFile;
         else environment.remove("SSL_CERT_FILE");
     }
+    // Holder-local identity material for the mTLS/issuance cases below:
+    // fresh keyring + IPC token, never production paths, restored on exit.
+    write(buildPath(dir, "cert-keyring.json"), `{"active":"v1","keys":{"v1":"` ~ hex64() ~ `"}}`);
+    write(buildPath(dir, "cert-ipc.token"), hex64());
+    const oldKeyring = environment.get("IRCFIBER_HOLDER_CERT_KEYRING", "");
+    environment["IRCFIBER_HOLDER_CERT_KEYRING"] = buildPath(dir, "cert-keyring.json");
+    const oldTokenFile = environment.get("IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE", "");
+    environment["IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE"] = buildPath(dir, "cert-ipc.token");
+    scope (exit) {
+        if (oldKeyring.length) environment["IRCFIBER_HOLDER_CERT_KEYRING"] = oldKeyring;
+        else environment.remove("IRCFIBER_HOLDER_CERT_KEYRING");
+        if (oldTokenFile.length) environment["IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE"] = oldTokenFile;
+        else environment.remove("IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE");
+    }
 
     bool timedOut;
     runTask(() nothrow {
         auto watchdog = setTimer(120.seconds, { timedOut = true; exitEventLoop(); });
         scope (exit) { watchdog.stop(); exitEventLoop(); }
         try {
+            begin("holder-only key issuance, installation and recovery");
+            testCertificateIdentity();
             caseDnsCacheCapacity();
             caseResolverFailureNotProof();
             caseTrustedFixture();
             caseHolderCertificateAttestation(dir);
+            caseClientIdentityRoundTrip(dir, false, false);
+            caseClientIdentityRoundTrip(dir, false, true);
+            caseClientIdentityRoundTrip(dir, true, false);
+            caseClientIdentityRoundTrip(dir, false, false, true);
+            caseClientIdentityRoundTrip(dir, true, true, true);
+            caseClientIdentityRejectedBeforePresentation(dir, true, false);
+            caseClientIdentityRejectedBeforePresentation(dir, false, false);
+            caseClientIdentityRejectedBeforePresentation(dir, true, true);
+            caseIdentityNeedsCapableHolder(dir);
+            caseCertificateIpcBoundary(dir);
             caseCertificateRequestValidation();
             caseCertificatePolicy(false, "implicit", false, false);
             caseCertificatePolicy(false, "implicit", false, false, true);
@@ -1084,7 +1463,8 @@ int main() {
             begin("holder META: owned bounded wire storage and public-consumer round trips");
             runHolderMetaRegressions(dir, (bool passed, string name) { check(passed, name); });
         } catch (Throwable t) {
-            try gFailures ~= gCase ~ ": unexpected " ~ t.toString(); catch (Throwable) {}
+            try gFailures ~= gCase ~ ": " ~ t.file ~ ":" ~ t.line.to!string ~ ": " ~ t.msg;
+            catch (Throwable) { gFailures ~= "unreported holder failure"; }
         }
     });
     runEventLoop();

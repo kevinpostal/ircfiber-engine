@@ -27,6 +27,10 @@ import vibe.core.stream : IOMode;
 import vibe.core.task : Task;
 import vibe.stream.tls : TLSContext, TLSContextKind, TLSPeerValidationMode, TLSStream,
     createTLSContext, createTLSStream;
+import deimos.openssl.ssl : SSL;
+import deimos.openssl.x509 : X509;
+import deimos.openssl.x509_vfy : X509_STORE_CTX;
+import holder.cert_identity : CertIdentityException, certificateCapable, useCertificate;
 import ircfiber.async : safeFiberRun;
 import ircfiber.netaddr : dialableAddresses, isInternalOnlyName, isIpLiteral,
     isPrivateAllowedHost, isPublicUnicast;
@@ -235,6 +239,7 @@ DnsCacheStats dnsCacheStats() {
 }
 shared static this() {
     try { gDnsLock = new Object(); } catch (Throwable) {}
+    try { g_verifyPolicyLock = new Object(); } catch (Throwable) {}
 }
 
 /// Resolver errors/timeouts are not evidence of an empty successful lookup.
@@ -766,7 +771,8 @@ private TcpWinner raceDirectTcp(string host, ushort port, const ResolvedAddr[] c
  *    clean timeout exception instead of killing the TaskFiber.
  */
 TLSStream createTLSStreamWithTimeout(TCPConnection connection, TLSContext ctx, string host, Duration timeout,
-                                    bool requireCompletion = false, bool* terminalHandshake = null) {
+                                    bool requireCompletion = false, bool* terminalHandshake = null,
+                                    ClientVerifyPolicy* policy = null) {
     import core.atomic : atomicLoad, atomicStore;
     import core.sys.posix.sys.socket : shutdown, SHUT_RDWR;
     if (terminalHandshake !is null) *terminalHandshake = false;
@@ -788,6 +794,12 @@ TLSStream createTLSStreamWithTimeout(TCPConnection connection, TLSContext ctx, s
     try { rawFd = cast(int) connection.fd; } catch (Exception) {}
 
     auto task = safeFiberRun("tls_handshake", host, {
+        // The handshake fiber can outlive its caller on a timeout. Keep its
+        // policy rooted here, then detach it before any renegotiation.
+        scope(exit) if (policy !is null) {
+            import deimos.openssl.ssl : SSL_CTX_set_ex_data;
+            SSL_CTX_set_ex_data(policy.context, g_verifyPolicyIndex, null);
+        }
         try {
             resultStream = createTLSStream(holder.conn, ctx, host);
             atomicStore(handshakeDone, true);
@@ -1020,6 +1032,173 @@ private void recordAddrs(ref DialOutcome o, ref TCPConnection conn) {
     } catch (Exception) {}
 }
 
+/// Expected server identity enforced DURING the handshake, before OpenSSL
+/// may send any installed client certificate. One policy per fresh client
+/// context; the context is discarded after the handshake, so the anchored
+/// struct only needs to outlive `createTLSStreamWithTimeout`.
+private struct ClientVerifyPolicy {
+    import deimos.openssl.ssl : SSL_CTX;
+    SSL_CTX* context;
+    /// Bracket-stripped expected host, kept alive here for the handshake.
+    string hostOwned;
+    const(char)* hostPtr;
+    size_t hostLen;
+    bool hostIsIp;
+    /// NUL-terminated host for `X509_check_ip_asc` when `hostIsIp`.
+    string ipAscZ;
+    /// Exact leaf pins (lowercase hex); empty on the PKI path.
+    const(string)[] pins;
+}
+
+private __gshared int g_verifyPolicyIndex = -1;
+private __gshared Object g_verifyPolicyLock;
+
+/// Ex-data slot for the per-context verify policy. Allocated lazily:
+/// OpenSSL must be initialized, which only holds after startup.
+private int verifyPolicyIndex() {
+    import deimos.openssl.ssl : SSL_CTX_get_ex_new_index;
+    if (g_verifyPolicyIndex >= 0) return g_verifyPolicyIndex;
+    synchronized (g_verifyPolicyLock) {
+        if (g_verifyPolicyIndex < 0) {
+            g_verifyPolicyIndex = SSL_CTX_get_ex_new_index(0, null, null, null, null);
+            if (g_verifyPolicyIndex < 0)
+                throw new DialFailed("tls", "TLS verify policy slot unavailable");
+        }
+        return g_verifyPolicyIndex;
+    }
+}
+
+private bool matchHex64(string pin, ref const ubyte[32] digest) nothrow @safe {
+    if (pin.length != 64) return false;
+    enum digits = "0123456789abcdef";
+    foreach (i, b; digest) {
+        if (pin[2 * i] != digits[b >> 4] || pin[2 * i + 1] != digits[b & 15]) return false;
+    }
+    return true;
+}
+
+private bool checkPolicyHost(X509* cert, const(ClientVerifyPolicy)* policy) nothrow @trusted {
+    import deimos.openssl.x509v3 : X509_check_host, X509_check_ip_asc, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
+    if (policy.hostLen == 0 || cert is null) return false;
+    int ok;
+    if (policy.hostIsIp)
+        ok = X509_check_ip_asc(cert, policy.ipAscZ.ptr, 0);
+    else
+        ok = X509_check_host(cert, policy.hostPtr, policy.hostLen,
+            X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, null);
+    return ok == 1;
+}
+
+/// OpenSSL verify callback: enforce PKI and hostname, or an explicitly
+/// pinned leaf, DURING the handshake. A pinned leaf replaces hostname
+/// and chain trust (private roots stay dialable), but nothing
+/// above the leaf can smuggle identity bytes out: any depth-0 mismatch
+/// aborts before the client Certificate message. Fail-closed throughout.
+private extern(C) int clientVerifyCallback(int preverifyOk, X509_STORE_CTX* store) nothrow @trusted {
+    import deimos.openssl.evp : EVP_sha256;
+    import deimos.openssl.ssl : SSL_get_SSL_CTX, SSL_CTX_get_ex_data, SSL_get_ex_data_X509_STORE_CTX_idx;
+    import deimos.openssl.x509 : X509_digest;
+    import deimos.openssl.x509_vfy : X509_STORE_CTX_get_current_cert, X509_STORE_CTX_get_error_depth,
+        X509_STORE_CTX_get_ex_data, X509_STORE_CTX_set_error, X509_V_ERR_APPLICATION_VERIFICATION,
+        X509_V_ERR_CERT_CHAIN_TOO_LONG, X509_V_OK;
+    try {
+        auto ssl = cast(SSL*) X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+        if (ssl is null || g_verifyPolicyIndex < 0) return 0;
+        auto raw = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), g_verifyPolicyIndex);
+        if (raw is null) return 0;
+        auto policy = cast(const(ClientVerifyPolicy)*) raw;
+        const depth = X509_STORE_CTX_get_error_depth(store);
+        if (depth < 0 || depth > 9) {
+            X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_CHAIN_TOO_LONG);
+            return 0;
+        }
+        if (depth != 0) {
+            // Above the leaf the exact pin decides later: an untrusted
+            // intermediate must not kill a pinned handshake before the
+            // leaf is seen. The PKI path keeps the default verdict.
+            if (policy.pins.length) {
+                X509_STORE_CTX_set_error(store, X509_V_OK);
+                return 1;
+            }
+            return preverifyOk;
+        }
+        auto cert = X509_STORE_CTX_get_current_cert(store);
+        if (cert is null) {
+            X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+            return 0;
+        }
+        if (policy.pins.length) {
+            ubyte[32] digest;
+            uint len;
+            if (X509_digest(cert, EVP_sha256(), digest.ptr, &len) != 1 || len != digest.length) {
+                X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+                return 0;
+            }
+            bool match;
+            foreach (pin; policy.pins)
+                if (matchHex64(pin, digest)) { match = true; break; }
+            if (!match) {
+                X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+                return 0;
+            }
+            X509_STORE_CTX_set_error(store, X509_V_OK);
+            return 1;
+        }
+        if (!checkPolicyHost(cert, policy)) {
+            X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+            return 0;
+        }
+        return preverifyOk;
+    } catch (Throwable) {
+        return 0;
+    }
+}
+
+/// Installs the during-handshake hostname/pin check on `ctx`. Must run
+/// before the handshake starts; the anchored `policy` must outlive it.
+private void enforceVerifiedPeer(TLSContext ctx, ref const DialRequest req, out ClientVerifyPolicy policy) {
+    import vibe.stream.openssl : OpenSSLContext;
+    import deimos.openssl.ssl : SSL_CTX_set_ex_data, SSL_CTX_set_verify,
+        SSL_VERIFY_CLIENT_ONCE, SSL_VERIFY_PEER;
+    auto ossl = cast(OpenSSLContext) ctx;
+    if (ossl is null) throw new DialFailed("tls", "TLS verification requires the OpenSSL backend");
+    enum ctxIdx = fieldIndexOf!(OpenSSLContext, "m_ctx");
+    static assert(ctxIdx >= 0 && __traits(identifier, OpenSSLContext.tupleof[ctxIdx]) == "m_ctx");
+    auto raw = ossl.tupleof[ctxIdx];
+    const expected = stripHostBrackets(req.host);
+    if (!expected.length) throw new DialFailed("tls", "TLS verification requires a host");
+    policy.context = raw;
+    policy.hostOwned = expected;
+    policy.hostPtr = policy.hostOwned.ptr;
+    policy.hostLen = policy.hostOwned.length;
+    policy.hostIsIp = isIpLiteral(expected);
+    if (policy.hostIsIp) policy.ipAscZ = expected ~ '\0';
+    policy.pins = req.trustedServerFingerprints;
+    if (SSL_CTX_set_ex_data(raw, verifyPolicyIndex(), cast(void*) &policy) != 1)
+        throw new DialFailed("tls", "TLS verify policy could not be installed");
+    SSL_CTX_set_verify(raw, SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE, &clientVerifyCallback);
+}
+
+/// Presents the owner-authorized generation on `ctx` before the handshake,
+/// after the verified context is configured. Throws `DialFailed("tls", …)`;
+/// never substitutes another auth mechanism or retries with other material.
+private void installClientCertificate(TLSContext ctx, ref const DialRequest req) {
+    import vibe.stream.openssl : OpenSSLContext;
+    auto ossl = cast(OpenSSLContext) ctx;
+    if (ossl is null) throw new DialFailed("tls", "client identity requires the OpenSSL backend");
+    enum ctxIdx = fieldIndexOf!(OpenSSLContext, "m_ctx");
+    static assert(ctxIdx >= 0 && __traits(identifier, OpenSSLContext.tupleof[ctxIdx]) == "m_ctx");
+    try {
+        useCertificate(ossl.tupleof[ctxIdx], req.tag.userId, req.tag.networkId,
+            req.tag.certificateGeneration, req.certificateEnvelope);
+    } catch (CertIdentityException e) {
+        // Vault messages are codes plus at most the generation: safe to relay.
+        throw new DialFailed("tls", "client identity rejected: " ~ e.msg);
+    } catch (Exception) {
+        throw new DialFailed("tls", "client identity installation failed");
+    }
+}
+
 private TLSContext clientTlsContext(ref const DialRequest req) {
     auto ctx = createTLSContext(TLSContextKind.client);
     // Pin mode intentionally accepts self-signed leaves at handshake time.
@@ -1114,8 +1293,18 @@ private void negotiate(ref DialRequest req, ref DialOutcome o, EventSink emit) {
         if (req.tls == "implicit") report(emit, "tls", "");
         bool handshakeTerminal;
         try {
-            o.tls = createTLSStreamWithTimeout(o.conn, clientTlsContext(req), stripHostBrackets(req.sni),
-                req.tlsTimeoutMs.msecs, req.hasProxy && req.proxy.provider == "nordvpn", &handshakeTerminal);
+            auto tlsCtx = clientTlsContext(req);
+            // Verified context first (PKI/hostname and exact pin checked
+            // during the handshake), then the client identity: rejection
+            // happens before a single identity byte reaches the peer.
+            ClientVerifyPolicy* policy;
+            if (req.certificateEnvelope.length) {
+                policy = new ClientVerifyPolicy;
+                enforceVerifiedPeer(tlsCtx, req, *policy);
+                installClientCertificate(tlsCtx, req);
+            }
+            o.tls = createTLSStreamWithTimeout(o.conn, tlsCtx, stripHostBrackets(req.sni),
+                req.tlsTimeoutMs.msecs, req.hasProxy && req.proxy.provider == "nordvpn", &handshakeTerminal, policy);
             if (req.verifyServerCertificates) {
                 verifyPeer(req, o.tls);
                 o.tlsVerified = true;
@@ -1189,6 +1378,10 @@ private DialOutcome dialDirect(ref DialRequest req, Duration connectTimeout, Eve
 DialOutcome dialUpstream(ref DialRequest req, EventSink emit) {
     try req.validateTransport();
     catch (Exception e) { throw new DialFailed("bad_request", e.msg); }
+    // No capable holder, no identity bytes: fail before any socket, never
+    // downgrade to an unattested stream with the same envelope.
+    if (req.certificateEnvelope.length && !certificateCapable())
+        throw new DialFailed("tls", "holder cannot present client certificates");
     const target = stripHostBrackets(req.host);
     const connectTimeout = req.connectTimeoutMs.msecs;
     if (!req.hasProxy) return dialDirect(req, connectTimeout, emit);

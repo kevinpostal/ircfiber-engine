@@ -944,6 +944,23 @@ final class ConnectionManager {
         }
     }
 
+    /// Broker-driven client-certificate rotation (E/engine/bnc_certificates.d
+    /// calls this after activate/revoke/discard). Reloads the active sealed
+    /// selection for one existing client and retires a socket whose presented
+    /// generation is no longer active, so the loop redials under the new
+    /// selection. Never wakes a stopped network: unknown/removed clients are
+    /// a no-op (their next add/attach loads the selection fresh). Never
+    /// dials here: a disabled or paused client records the selection and its
+    /// own loop picks it up. A no-op for unconfigured accounts (no store, no
+    /// socket identity): their transport is never bounced.
+    void refreshCertificate(UUID networkId) {
+        if (terminating) return;
+        const key = networkId.toString();
+        auto p = key in clients;
+        if (p is null || *p is null) return;
+        (*p).reloadCertificateSelection();
+    }
+
     string getOwnerId(UUID networkId) {
         const key = networkId.toString();
         if (auto p = key in networkOwners) {
@@ -1445,10 +1462,30 @@ final class ConnectionManager {
         removedAtMs.remove(key);
 
         bool tryAttach(bool refreshSnapshot = false) {
+            import ircfiber.holder_client : HolderUnavailableException;
             if (terminating || client.getStopping) return true;
             client.beginHeldAttach();
             scope(exit) client.endHeldAttach();
             AttachResult r;
+            // Held-socket generation fence at the claim boundary: a socket
+            // presenting a retired/superseded identity is closed and
+            // replaced with a fresh DIAL under the active selection, never
+            // adopted. A store outage preserves the claim for retry.
+            try {
+                if (!client.adoptableHeldCertificate(entry, client.currentCertGeneration())) {
+                    holder.closeClaim(entry.id, entry.instance, entry.connectedAtMs,
+                        "client identity superseded");
+                    client.abandonPendingHeldEntry();
+                    startFreshClient(client, key);
+                    return true;
+                }
+            } catch (HolderUnavailableException e) {
+                logJsonMap("warn", "connection", "Held attach deferred; preserving socket claim",
+                    ["network": config.name, "holderId": entry.id,
+                     "code": "store_unavailable", "event": "attach_retry"]);
+                client.attachPending = true;
+                return false;
+            }
             try {
                 auto status = holder.status();
                 if (status.instance != entry.instance) {
@@ -1498,6 +1535,17 @@ final class ConnectionManager {
                     client.abandonPendingHeldEntry();
                     startFreshClient(client, key);
                     return true;
+                }
+                // Authentication and store state can change while ATTACH yields.
+                {
+                    scope(failure) r.stream.close();
+                    if (!client.adoptableHeldCertificate(r.entry, client.currentCertGeneration())) {
+                        holder.closeClaim(entry.id, entry.instance, entry.connectedAtMs, "identity changed during attach");
+                        r.stream.close();
+                        client.abandonPendingHeldEntry();
+                        startFreshClient(client, key);
+                        return true;
+                    }
                 }
             } catch (HolderErrorException e) {
                 if (e.code != "closed" && e.code != "not_found") {

@@ -19,7 +19,10 @@ import vibe.core.stream : IOMode;
 import vibe.data.json : Json, parseJsonString;
 import ircfiber.async : safeFiberRun;
 import ircfiber.logging : logJsonMap;
+import ircfiber.models.network : isCanonicalServerFingerprint;
 import ircfiber.irc.ipv6 : ipv6InRoutedPrefix;
+import holder.cert_identity : CertIdentityException, certIdentityVersion, certificateCapable,
+    issueCertificate, rewrapCertificate;
 import holder.dial : DialFailed, DialOutcome, dialUpstream, unixMsNow;
 import holder.held : Held, HeldMemoryCounters, HeldAdmissionException,
     sampleHeldMemory, heldAdmissionAvailable, HeldQueueCounters, sampleHeldQueues, mergeHeldQueueProgress;
@@ -141,6 +144,9 @@ struct HolderConfig {
     string addrText;
     HolderAddr addr;
     string token;
+    /// 64-hex token authorizing Unix-socket certificate issuance. Empty
+    /// disables `CERT_ISSUE`/`CERT_REWRAP` (opt-in, disabled by default).
+    string certIpcToken;
     string buildShort;
     string quitMsg;
     size_t detachBufferBytes;
@@ -176,7 +182,30 @@ HolderConfig configFromEnv() {
     c.detachMaxSecs = parseDetachMaxSecs(environment.get(ENV_DETACH_MAX_SECS, DETACH_MAX_SECS.to!string));
     c.closedRetainSecs = envLong(ENV_CLOSED_RETAIN_SECS, CLOSED_RETAIN_SECS);
     c.routedIpv6Prefix = environment.get("IRCFIBER_IPV6_PREFIX", "");
+    c.certIpcToken = certIpcTokenFromEnv();
     return c;
+}
+
+/// Reads the issuance token from `IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE`.
+/// Anything but a 64-hex file means issuance stays disabled. Package for
+/// the harness; production callers go through `configFromEnv`.
+package string certIpcTokenFromEnv() {
+    import std.file : exists, readText;
+    import std.string : strip;
+    string token;
+    try {
+        const path = environment.get(ENV_CERT_IPC_TOKEN_FILE, "");
+        if (path.length && exists(path)) token = readText(path).strip;
+    } catch (Exception) return "";
+    return validCertIpcToken(token) ? token : "";
+}
+
+/// Exactly 64 lowercase hex chars; the file must hold nothing else.
+package bool validCertIpcToken(string token) @safe pure nothrow @nogc {
+    if (token.length != 64) return false;
+    foreach (c; token)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
 }
 
 /// Run only after authenticating DIAL. This applies to source-bound requests
@@ -292,7 +321,7 @@ final class HolderServer {
         j["proto"] = PROTO_VERSION;
         j["serverId"] = cfg.serverId;
         j["instance"] = instance;
-        j["capabilities"] = capabilitiesJson();
+        writeCapabilities(j);
         j["dialFamilies"] = Json([Json("any"), Json("ipv6")]);
         j["holder"] = cfg.buildShort;
         j["pid"] = cast(long) thisProcessID;
@@ -320,10 +349,23 @@ final class HolderServer {
         return result;
     }
 
-    private Json capabilitiesJson() {
+    private void writeCapabilities(ref Json j) {
         auto values = Json.emptyArray;
         foreach (capability; HOLDER_CAPABILITIES) values ~= Json(capability);
-        return values;
+        if (cfg.addr.isUnix && cfg.certIpcToken.length && certificateCapable()) {
+            values ~= Json("cert-identity-v1");
+            j["certIdentityVersion"] = cast(int) certIdentityVersion;
+        }
+        j["capabilities"] = values;
+    }
+
+    private bool authenticatedCertificateRequest(Json payload, string field) {
+        import std.digest : secureEqual;
+        if (!cfg.addr.isUnix || !cfg.certIpcToken.length || payload.type != Json.Type.object
+                || payload[field].type != Json.Type.string) return false;
+        const supplied = payload[field].get!string;
+        return supplied.length == cfg.certIpcToken.length && secureEqual(cast(const(ubyte)[])supplied,
+            cast(const(ubyte)[])cfg.certIpcToken);
     }
 
     private Record registerHeld(Held held) {
@@ -608,9 +650,12 @@ final class HolderServer {
         if (shuttingDown) { writeLine(c, errLine(ERR_CLOSED, "holder shutting down")); return; }
         switch (verb) {
             case "HELLO": controlSession(c, payload); break;
-            case "DIAL": dial(c, payload); break;
+            case "DIAL": dial(c, payload, false); break;
+            case "CERT_DIAL": dial(c, payload, true); break;
             case "ATTACH": attach(c, payload); break;
-            default: writeLine(c, errLine(ERR_PROTO, "expected HELLO, DIAL or ATTACH"));
+            case "CERT_ISSUE": certIssue(c, payload, false); break;
+            case "CERT_REWRAP": certIssue(c, payload, true); break;
+            default: writeLine(c, errLine(ERR_PROTO, "expected HELLO, DIAL, ATTACH, CERT_DIAL, CERT_ISSUE or CERT_REWRAP"));
         }
     }
 
@@ -655,7 +700,7 @@ final class HolderServer {
         ok["pid"] = cast(long) thisProcessID;
         ok["uptimeMs"] = unixMsNow() - startedAtMs;
         ok["instance"] = instance;
-        ok["capabilities"] = capabilitiesJson();
+        writeCapabilities(ok);
         writeLine(c, okLine(ok));
         logJsonMap("info", "holder", "Control session opened",
             ["engine": hello.engine, "event": "hello"]);
@@ -771,8 +816,13 @@ final class HolderServer {
 
     // ── DIAL → relay ────────────────────────────────────────────────────
 
-    private void dial(ref TCPConnection c, Json payload) {
+    private void dial(ref TCPConnection c, Json payload, bool certified) {
         if (auto code = tokenError(payload)) { writeLine(c, errLine(code, "bad token")); return; }
+        if (certified && (!authenticatedCertificateRequest(payload, "certToken")
+                || payload["certInstance"].type != Json.Type.string || payload["certInstance"].get!string != instance)) {
+            writeLine(c, errLine(ERR_AUTH, "client identity authorization required"));
+            return;
+        }
         string nordToken;
         try nordToken = beginNordAttempt(payload);
         catch (RequestError e) { writeLine(c, errLine(e.code, e.msg)); return; }
@@ -780,6 +830,8 @@ final class HolderServer {
         DialRequest req;
         try {
             req = DialRequest.fromJson(payload);
+            if (certified != (req.certificateEnvelope.length != 0))
+                throw new Exception("DIAL: certified transport required for a client identity");
             validateSourcePool(req, cfg.routedIpv6Prefix);
         }
         catch (Exception e) {
@@ -865,6 +917,97 @@ final class HolderServer {
             }
         } catch (Throwable) { return false; }
         return closed;
+    }
+
+    // ── CERT_ISSUE / CERT_REWRAP → sealed outbound identity ─────────────
+
+    /// Issues (or rewraps) an outbound client certificate without dialing.
+    /// Unix socket plus the issuance token only; the keyring stays
+    /// holder-local and only the public fingerprint/expiry/generation plus
+    /// the sealed envelope leave this boundary. Never logs secrets.
+    private void certIssue(ref TCPConnection c, Json payload, bool rewrap) {
+        if (!authenticatedCertificateRequest(payload, "token")) {
+            writeLine(c, errLine(ERR_AUTH, "bad token"));
+            return;
+        }
+        const owner = payload.type == Json.Type.object && payload["owner"].type == Json.Type.string
+            ? payload["owner"].get!string : "";
+        const network = payload.type == Json.Type.object && payload["network"].type == Json.Type.string
+            ? payload["network"].get!string : "";
+        const generation = payload.type == Json.Type.object && payload["generation"].type == Json.Type.string
+            ? payload["generation"].get!string : "";
+        const envelope = payload.type == Json.Type.object && payload["envelope"].type == Json.Type.string
+            ? payload["envelope"].get!string : "";
+        if (!validCertIdentityField(owner) || !validCertIdentityField(network)
+                || !validHolderInstance(generation)
+                || (rewrap ? !validCertificateEnvelope(envelope) : envelope.length != 0)) {
+            writeLine(c, errLine(ERR_BAD_REQUEST, "owner, network, generation and envelope required"));
+            return;
+        }
+        if (!certificateCapable()) {
+            writeLine(c, errLine(ERR_UNAVAILABLE, "holder cannot issue client certificates"));
+            return;
+        }
+        string outGeneration, fingerprint, outEnvelope;
+        long expiresMs;
+        try {
+            if (rewrap) {
+                auto issued = rewrapCertificate(owner, network, generation, envelope);
+                outGeneration = issued.generation;
+                fingerprint = issued.fingerprint;
+                expiresMs = issued.expiresMs;
+                outEnvelope = issued.envelope;
+            } else {
+                auto issued = issueCertificate(owner, network, generation);
+                outGeneration = issued.generation;
+                fingerprint = issued.fingerprint;
+                expiresMs = issued.expiresMs;
+                outEnvelope = issued.envelope;
+            }
+        } catch (CertIdentityException e) {
+            writeLine(c, errLine(certIssueErrorCode(e.code), "certificate issuance failed"));
+            return;
+        } catch (Exception) {
+            writeLine(c, errLine(ERR_UNAVAILABLE, "certificate issuance failed"));
+            return;
+        }
+        // Generation echo plus public shape only; a defective result fails
+        // closed rather than shipping a half credential.
+        if (outGeneration != generation || !isCanonicalServerFingerprint(fingerprint)
+                || expiresMs <= 0 || !validCertificateEnvelope(outEnvelope)) {
+            writeLine(c, errLine(ERR_UNAVAILABLE, "certificate issuance failed"));
+            return;
+        }
+        auto ok = Json.emptyObject;
+        ok["generation"] = outGeneration;
+        ok["fingerprint"] = fingerprint;
+        ok["expiresMs"] = expiresMs;
+        ok["envelope"] = outEnvelope;
+        writeLine(c, okLine(ok));
+        logJsonMap("info", "holder", "Certificate identity served",
+            ["generation": outGeneration, "event": rewrap ? "cert_rewrap" : "cert_issue"]);
+    }
+
+    /// Binding/envelope/expiry problems are the caller's; missing or broken
+    /// holder material is `unavailable`. Vault messages never carry secrets.
+    private string certIssueErrorCode(string code) @safe pure nothrow {
+        switch (code) {
+            case "bad_binding":
+            case "binding_mismatch":
+            case "envelope_rejected":
+            case "credential_expired":
+                return ERR_BAD_REQUEST;
+            default:
+                return ERR_UNAVAILABLE;
+        }
+    }
+
+    /// Owner/network binding scope: bounded, no line framing smuggled in.
+    private bool validCertIdentityField(string value) @safe pure nothrow @nogc {
+        if (value.length == 0 || value.length > 256) return false;
+        foreach (c; value)
+            if (c < ' ' || c == 0x7f) return false;
+        return true;
     }
 
     // ── ATTACH → relay ──────────────────────────────────────────────────
