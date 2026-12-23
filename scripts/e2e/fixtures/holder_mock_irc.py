@@ -14,6 +14,7 @@ Behaviour (just enough IRC for the engine to register and for the proof):
   * `JOIN #chan`       -> echo JOIN + 353 / 366
   * `NAMES #chan`      -> 353 / 366
   * `WHO #chan`        -> 315 (finish the engine's post-JOIN roster probe)
+  * `WHOIS nick`       -> 318 when an injected line had that nick join
   * `QUIT`             -> logged (and visible in LINES_FILE)
   * every received line is appended to LINES_FILE (one per line, CRLF
     stripped) so the shell proof can grep for JOIN / NAMES / QUIT.
@@ -669,6 +670,20 @@ def targeted_inject_loop(conn, stop, current_nick):
         stop.wait(0.2)
 
 
+joined = set()
+
+
+def note_joins(data):
+    """The engine looks up everyone it sees join. An unanswered lookup holds
+    the legacy reply slot, like an unanswered roster probe does."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        words = line.split(" ")
+        if words[0].startswith("@"):
+            words = words[1:]
+        if len(words) > 1 and words[1] == "JOIN" and "!" in words[0]:
+            joined.add(words[0][1:].split("!")[0].lower())
+
+
 def inject_loop(conn, stop, history=None):
     """Write INJECT_FILE's contents to the connection whenever it appears."""
     while not stop.is_set():
@@ -681,6 +696,7 @@ def inject_loop(conn, stop, history=None):
                 if data:
                     data = parity_control(data)
                 if data:
+                    note_joins(data)
                     print(f"mock_irc: inject: {data!r}", flush=True)
                     if history:
                         history.raw_inject(data)
@@ -785,6 +801,8 @@ def handle(conn, addr, ino, connection):
                     # An unanswered roster probe owns the legacy reply slot.
                     # Nick probes remain driven by the private-query scenarios.
                     send(conn, f":{SERVER} 315 {nick} {parts[1]} :End of /WHO list")
+                elif cmd == "WHOIS" and len(parts) > 1 and nick and parts[-1].lower() in joined:
+                    send(conn, f":{SERVER} 318 {nick} {parts[-1]} :End of /WHOIS list")
                 elif cmd == "PART" and len(parts) > 1 and nick and parity_options["enabled"]:
                     for chan in parts[1].split(","):
                         send(conn, f":{nick}!u@mock PART {chan} :Leaving")
