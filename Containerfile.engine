@@ -205,7 +205,7 @@ ENV IRCFIBER_VERSION=0.3.0 \
     IRCFIBER_BUILD_TIME=$BUILD_TIME \
     IRCFIBER_BUILD_HOST=builder \
     IRCFIBER_BUILD_MESSAGE=$GIT_MESSAGE \
-    IRCFIBER_BUILD_COMMIT_URL=https://github.com/kevinpostal/ircfiber-engine/commit/$GIT_HASH
+    IRCFIBER_BUILD_COMMIT_URL=https://github.com/ircfiber/engine/commit/$GIT_HASH
 LABEL org.opencontainers.image.revision=$GIT_HASH
 LABEL com.ircfiber.routing-policy-version="1"
 # Canonical/control writers use the shared logical exclusion through all effects.
@@ -258,5 +258,5 @@ ENV IRCFIBER_VERSION=0.3.0 \
     IRCFIBER_BUILD_TIME=$BUILD_TIME \
     IRCFIBER_BUILD_HOST=builder \
     IRCFIBER_BUILD_MESSAGE=$GIT_MESSAGE \
-    IRCFIBER_BUILD_COMMIT_URL=https://github.com/kevinpostal/ircfiber-engine/commit/$GIT_HASH
+    IRCFIBER_BUILD_COMMIT_URL=https://github.com/ircfiber/engine/commit/$GIT_HASH
 LABEL org.opencontainers.image.revision=$GIT_HASH

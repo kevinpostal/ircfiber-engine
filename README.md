@@ -3,8 +3,8 @@
 **D daemon that holds IRC TCP/TLS for IRC Fiber.** Always-on, rejoins, replays via `CHATHISTORY`. Portfolio analog for **Celery workers + Python daemons** at scale.
 
 <p align="center">
-  <a href="https://github.com/kevinpostal/irc-fiber">
-    <img src="https://github.com/kevinpostal/irc-fiber/releases/download/v0.3.0-demo/irc-fiber-final-minimal.gif" width="800" alt="IRC Fiber demo — #zod typing" />
+  <a href="https://github.com/ircfiber/infrastructure">
+    <img src="https://github.com/ircfiber/infrastructure/releases/download/v0.3.0-demo/irc-fiber-final-minimal.gif" width="800" alt="IRC Fiber demo — #zod typing" />
   </a>
 </p>
 
@@ -12,7 +12,7 @@
 ![vibe.d](https://img.shields.io/badge/vibe.d-0.10-8B0000)
 ![Redis](https://img.shields.io/badge/Redis-7-DC382D)
 ![Ansible](https://img.shields.io/badge/Ansible-decoupled-E00)
-[![Hits](https://hits.dwyl.com/kevinpostal/ircfiber-engine.svg)](https://hits.dwyl.com/kevinpostal/ircfiber-engine)
+[![Hits](https://hits.dwyl.com/ircfiber/engine.svg)](https://hits.dwyl.com/ircfiber/engine)
 
 <p align="center"><a href="https://skillicons.dev"><img src="https://skillicons.dev/icons?i=d,redis,py&perline=5" alt="Skills" /></a></p>
 
@@ -72,13 +72,13 @@ Crash adoption merges committed Redis cursors with unresolved holder-META intent
 a complete pre-gap seed must not erase a stalled failed-storage page's retry.
 Unresolvable timestamp-only boundaries remain explicitly stalled.
 
-Part of [kevinpostal/irc-fiber](https://github.com/kevinpostal/irc-fiber) superproject.
+Part of [ircfiber/infrastructure](https://github.com/ircfiber/infrastructure) superproject.
 
 ## Quick start
 
 ```bash
-git clone --recurse-submodules https://github.com/kevinpostal/ircfiber-engine.git
-cd ircfiber-engine
+git clone --recurse-submodules https://github.com/ircfiber/engine.git
+cd engine
 ./scripts/generate-version.sh
 dub --root=common build && dub --root=engine build
 ./engine/irc-fiber-engine --config config/dev.conf
@@ -94,10 +94,10 @@ docker compose logs -f engine
 ## Structure
 
 ```
-ircfiber-engine/
+engine/
  engine/source/app_engine.d
  engine/source/ircfiber/{irc/{connection,manager,parser,sasl},engine/{bootstrap,consumer,processor,state}}
- common/                                  # pinned ircfiber-common git submodule
+ common/                                  # pinned common git submodule
  backend/dub.sdl + dub.selections.json           # stub for dub validation
  Containerfile.engine + Makefile.engine + docker-compose.yml
  (deploys: `make ship-engine` from ircfiber-infra — site/deploy/playbooks/engine-deploy.yml)
@@ -130,7 +130,7 @@ Durable archive ingress uses `/var/lib/ircfiber/archive` by default. Mount persi
 
 ```bash
 dub --root=engine test && dub --root=common test
-# common/ is a submodule of kevinpostal/ircfiber-common; bump the gitlink to update it
+# common/ is a submodule of ircfiber/common; bump the gitlink to update it
 python3 -m pytest tests/irc_parity -v  # against mock ircd
 ```
 
@@ -362,9 +362,9 @@ remain mandatory.
 
 ## Links
 
-* Superproject: [kevinpostal/irc-fiber](https://github.com/kevinpostal/irc-fiber)
-* Site: [kevinpostal/ircfiber-site](https://github.com/kevinpostal/ircfiber-site)
-* Common: [kevinpostal/ircfiber-common](https://github.com/kevinpostal/ircfiber-common)
+* Superproject: [ircfiber/infrastructure](https://github.com/ircfiber/infrastructure)
+* Site: [ircfiber/site](https://github.com/ircfiber/site)
+* Common: [ircfiber/common](https://github.com/ircfiber/common)
 
 ## License
 

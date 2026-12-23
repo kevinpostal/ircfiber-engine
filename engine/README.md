@@ -39,7 +39,7 @@ make build-engine # engine binary only
 ## Shared dependency and process-state ownership
 
 `common/` is a real git submodule pinned to one immutable commit of
-`kevinpostal/ircfiber-common`. Existing clones should run
+`ircfiber/common`. Existing clones should run
 `git submodule update --init --recursive`. Do not restore an inline mirror or
 edit common sources in this repository. The local deployment stack is the
 sibling `../site/deploy/local` tree, configurable through `LOCAL_STACK_DIR`.
