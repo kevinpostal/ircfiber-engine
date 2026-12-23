@@ -33,7 +33,8 @@ import core.time : Duration, dur, msecs, seconds, minutes;
 import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey, saslMechanismName;
 import ircfiber.default_network : DEFAULT_FIBER_HOST;
-import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken;
+import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken,
+    isProxyRoute;
 import ircfiber.irc.routing_policy_store : loadEffectiveRoutingPolicy;
 import ircfiber.metadata : USER_METADATA_KEYS, CHANNEL_METADATA_KEYS, PROFILE_KEYS, isValidMetadataValue;
 import ircfiber.db.lastseen : LastSeenRepository, heartbeatEchoJson;
@@ -450,7 +451,7 @@ import ircfiber.irc.webirc_suppress : suppressWebircSwapFor, webircSwapSuppresse
 /// classifies on — a forged 172.30.0.9 would land in the engine's own
 /// connect class, 127.0.0.1 in `localhost`. A private address is never a
 /// legitimate browser origin here, so the session keeps the engine's IP.
-import ircfiber.netaddr : isPublicUnicast;
+import ircfiber.netaddr : canonicalHost, isPublicUnicast;
 
 // Per-host circuit breaker: see ircfiber.irc.host_breaker.
 import ircfiber.irc.host_breaker : recordHostFailure, recordHostSuccess, canConnectToHost, hostCooldownRemaining;
@@ -637,6 +638,12 @@ private RouteKind[] requireRoutingOrder(string host, const RoutingPreferences ro
     if (effective.order.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked");
     return effective.order;
+}
+
+/// `order` for a user this host has banned during a live session
+/// (`bannedInSession`): the last resort, always listed last, is not for them.
+private RouteKind[] withoutLastResort(RouteKind[] order, bool bannedInSession) {
+    return bannedInSession && order.length && order[$ - 1] == RouteKind.digitalocean ? order[0 .. $ - 1] : order;
 }
 
 private void requirePermittedRoute(string host, const RoutingPreferences routing, RouteKind kind) {
@@ -826,8 +833,8 @@ private void flushPendingQuarantines() nothrow {
         try {
             q = store.quarantine(p.exit, p.reason, now);
         } catch (Exception e) {
-            try logWarn("VPN exit %s: correlated-loss quarantine still not persisted (new dials blocked): %s",
-                p.exit.label, e.msg);
+            try logWarn("%s: correlated-loss quarantine still not persisted (new dials blocked): %s",
+                exitName(p.exit.label), e.msg);
             catch (Exception) {}
             continue;
         }
@@ -952,6 +959,9 @@ private enum HOST_EGRESS_BAN_MS = 12 * 60 * 60 * 1000L; // 12 h
 // Shorter host-ban used when a ban is inferred from repeated TLS closes
 // rather than read from an ERROR line (see the reconnect loop).
 private enum TLS_CLOSED_ROTATE_BAN_MS = 15 * 60 * 1000L; // 15 min
+/// How long a ban during a live session keeps the user off the last-resort
+/// exit on that host. IRC does not say when a ban ends, so this outlasts most.
+private enum SESSION_BAN_SECS = 30 * 24 * 60 * 60L;
 private enum EGRESS_LOSS_MAX_AGE_MS = 120_000L;
 private enum EGRESS_LOSS_WINDOW_MS = 90_000L;
 private enum EGRESS_QUARANTINE_MS = 300_000L;
@@ -1095,6 +1105,8 @@ string nativeIpv6Prefix(HolderClient holder) {
 }
 
 /// Pool metadata, not labels/controllability, defines provider capability.
+/// The last resort is left out: it never decides which engine can serve a
+/// network, and a reader from before it existed would discard the whole list.
 string[] supportedRoutingRoutes(HolderClient holder, out string ipv6Prefix) {
     ipv6Prefix = nativeIpv6Prefix(holder);
     string[] routes;
@@ -1103,7 +1115,7 @@ string[] supportedRoutingRoutes(HolderClient holder, out string ipv6Prefix) {
     withPoolLock({
         foreach (ref p; mullvadPool) {
             const token = routeToken(p.provider);
-            if (!routes.canFind(token)) routes ~= token;
+            if (p.provider != RouteKind.digitalocean && !routes.canFind(token)) routes ~= token;
         }
     });
     routes ~= "direct";
@@ -1128,8 +1140,7 @@ private string restoredHeldRoute(const ref HolderEntry entry, const ref SessionS
     });
     if (provider.length) return provider;
     // New META can preserve a removed pool entry's explicit provider.
-    return meta.egressLabel == label && (meta.activeRoute == "mullvad" || meta.activeRoute == "nordvpn")
-        ? meta.activeRoute : "";
+    return meta.egressLabel == label && isProxyRoute(meta.activeRoute) ? meta.activeRoute : "";
 }
 
 private string mullvadLabelFromHost(string h) {
@@ -1197,8 +1208,12 @@ private void loadMullvadPoolUnlocked() {
     import core.stdc.stdlib : getenv;
     import core.stdc.string : strlen;
     // Providers are independent: a static-only deployment must still
-    // load its NordVPN exits when no Mullvad sidecars are configured.
-    scope(exit) loadNordvpnPoolUnlocked();
+    // load its static exits when no Mullvad sidecars are configured.
+    scope(exit) {
+        loadNordvpnPoolUnlocked();
+        // Never the NordVPN login: it would reach a server that is not Nord's.
+        appendStaticPool(RouteKind.digitalocean, envRaw("IRCFIBER_DIGITALOCEAN_POOL"));
+    }
     auto envp = getenv(toStringz("IRCFIBER_MULLVAD_POOL"));
     if (envp is null) {
         logWarn("Mullvad pool: IRCFIBER_MULLVAD_POOL not set (getenv null)");
@@ -1241,27 +1256,12 @@ private void loadMullvadPoolUnlocked() {
     logInfo("Mullvad pool loaded: %d slots", cast(int) mullvadPool.length);
 }
 
-// Reads IRCFIBER_NORDVPN_POOL directly via getenv. Grammar:
-// socks5://<label>:<username>:<password>@<host>:<port>[#<countryCode>,<country>,<city>]
-// (per-entry credentials) or socks5://<label>@<host>:<port>[#...] (credential-less
-// — filled from the shared IRCFIBER_NORDVPN_USERNAME/_PASSWORD env pair, or the
-// admin-settable Redis override via gEgressRedis when either half of the
-// env pair is empty). label is mandatory (no safe way to derive one from a
-// shared public NordVPN hostname the way mullvadLabelFromHost() does for
-// Mullvad). The optional `#...` suffix is this static entry's fixed exit
-// location — unlike a Mullvad slot, a static entry is never retargeted
-// and has no live status to query, so without this its EgressSlotView
-// carries an empty city/country forever and NetworkForm/admin pages fall
-// back to printing the raw label instead of "Stockholm, Sweden" the way
-// Mullvad slots display. Must match the gateway's parser
-// (site/backend/source/ircfiber/egress.d::parseNordvpnPool).
+// Reads IRCFIBER_NORDVPN_POOL. Credential-less entries are filled from the
+// shared IRCFIBER_NORDVPN_USERNAME/_PASSWORD env pair, or the admin-settable
+// Redis override via gEgressRedis when either half of the env pair is empty.
 // Caller holds gMullvadLock (called only from loadMullvadPoolUnlocked).
 private void loadNordvpnPoolUnlocked() {
-    import core.stdc.stdlib : getenv;
-    import core.stdc.string : strlen;
-    auto envp = getenv(toStringz("IRCFIBER_NORDVPN_POOL"));
-    if (envp is null) return;
-    auto raw = envp[0 .. strlen(envp)].idup;
+    const raw = envRaw("IRCFIBER_NORDVPN_POOL");
     if (raw.length == 0) return;
     string sharedUser = envRaw("IRCFIBER_NORDVPN_USERNAME");
     string sharedPass = envRaw("IRCFIBER_NORDVPN_PASSWORD");
@@ -1276,6 +1276,24 @@ private void loadNordvpnPoolUnlocked() {
             }
         } catch (Exception e) { logWarn("NordVPN pool: shared credential read failed: %s", e.msg); }
     }
+    appendStaticPool(RouteKind.nordvpn, raw, sharedUser, sharedPass);
+}
+
+// Appends one provider's static exits. Grammar:
+// socks5://<label>:<username>:<password>@<host>:<port>[#<countryCode>|<country>|<city>]
+// (per-entry credentials) or socks5://<label>@<host>:<port>[#...] (the shared
+// pair, or no login when that is empty). label is mandatory (no safe way to
+// derive one from a shared public NordVPN hostname the way
+// mullvadLabelFromHost() does for Mullvad). The optional `#...` suffix is this
+// static entry's fixed exit location — unlike a Mullvad slot, a static entry
+// is never retargeted and has no live status to query, so without this its
+// EgressSlotView carries an empty city/country forever and NetworkForm/admin
+// pages fall back to printing the raw label instead of "Stockholm, Sweden"
+// the way Mullvad slots display. Must match the gateway's parser
+// (site/backend/source/ircfiber/egress.d::parseStaticPool).
+// Caller holds gMullvadLock.
+private void appendStaticPool(RouteKind provider, string raw, string sharedUser = "", string sharedPass = "") {
+    const pool = providerName(provider) ~ " pool";
     foreach (idx, entry; raw.split(",")) {
         auto e = entry.strip();
         if (e.length == 0) continue;
@@ -1296,7 +1314,7 @@ private void loadNordvpnPoolUnlocked() {
             e = e[0 .. hash];
         }
         auto at = e.indexOf("@");
-        if (at < 0) { logWarn("NordVPN pool: entry %d missing label@ — skipped", idx); continue; }
+        if (at < 0) { logWarn("%s: entry %d missing label@ — skipped", pool, idx); continue; }
         auto userinfo = e[0 .. at].split(":");
         e = e[at+1 .. $];
         string label, username, password;
@@ -1309,24 +1327,24 @@ private void loadNordvpnPoolUnlocked() {
             username = userinfo[1].strip();
             password = userinfo[2].strip();
             if (username.length == 0 || password.length == 0) {
-                logWarn("NordVPN pool: entry needs label:username:password — skipped (host=%s)", e); continue;
+                logWarn("%s: entry needs label:username:password — skipped (host=%s)", pool, e); continue;
             }
         } else {
-            logWarn("NordVPN pool: entry %d malformed userinfo — skipped", idx); continue;
+            logWarn("%s: entry %d malformed userinfo — skipped", pool, idx); continue;
         }
-        if (label.length == 0) { logWarn("NordVPN pool: empty label — skipped"); continue; }
+        if (label.length == 0) { logWarn("%s: empty label — skipped", pool); continue; }
         auto colon = e.lastIndexOf(":");
         string host; ushort port = 1080;
         if (colon >= 0) { host = e[0 .. colon].strip(); try { port = e[colon+1 .. $].strip().to!ushort; } catch (Exception) {} }
         else host = e;
-        if (host.length == 0) { logWarn("NordVPN pool: empty host for label=%s — skipped", label); continue; }
+        if (host.length == 0) { logWarn("%s: empty host for label=%s — skipped", pool, label); continue; }
         MullvadProxy np;
         np.host = host; np.port = port; np.label = label; np.state = "ready";
-        np.provider = RouteKind.nordvpn;
+        np.provider = provider;
         np.username = username; np.password = password;
         np.exitCountryCode = countryCode; np.exitCountry = country; np.exitCity = city;
         mullvadPool ~= np;
-        logInfo("NordVPN pool: %s:%d (label=%s, %s) — credentials redacted from logs", host, port, label,
+        logInfo("%s: %s:%d (label=%s, %s) — credentials redacted from logs", pool, host, port, label,
             city.length > 0 ? city ~ ", " ~ country : "no location configured");
     }
 }
@@ -1347,18 +1365,41 @@ private MullvadProxy*[] getHealthyProxiesLocked() {
     return healthy;
 }
 
+/// Display name of a proxied route's provider.
+private string providerName(RouteKind provider) pure nothrow @safe @nogc {
+    switch (provider) {
+        case RouteKind.mullvad: return "Mullvad";
+        case RouteKind.nordvpn: return "NordVPN";
+        case RouteKind.digitalocean: return "DigitalOcean";
+        default: return "VPN";
+    }
+}
+
 /// Provider display comes only from configured pool metadata. A removed or
 /// unknown slot remains unknown; retargetability does not identify a provider.
-private string egressProviderName(string label) {
+private string egressProviderName(string label) nothrow {
     string name = "VPN";
     withPoolLock({
         foreach (ref pr; mullvadPool) if (pr.label == label) {
-            if (pr.provider == RouteKind.mullvad) name = "Mullvad";
-            else if (pr.provider == RouteKind.nordvpn) name = "NordVPN";
+            name = providerName(pr.provider);
             break;
         }
     });
     return name;
+}
+
+/// "VPN exit nord-us-nyc", or "DigitalOcean exit do-us-sfo": the last resort
+/// is a server address, not a VPN.
+private string exitName(string label) nothrow {
+    return (egressProviderName(label) == "DigitalOcean" ? "DigitalOcean" : "VPN") ~ " exit " ~ label;
+}
+
+/// Provider name on the holder's DIAL. The holder gives `nordvpn` its shared
+/// seats, dials every other proxy plainly, and accepts no name but these two.
+/// Replacing it would reconnect every network, so the last resort travels as
+/// the plain kind; the dial's label still names the real exit.
+private string holderProvider(RouteKind provider) pure nothrow @safe @nogc {
+    return provider == RouteKind.nordvpn ? "nordvpn" : "mullvad";
 }
 
 @("egress provider identity is independent of labels and retargetability")
@@ -1418,7 +1459,7 @@ private void announceEgressQuarantine(string label, size_t distinct, long cooldo
         const minutes = cooldownMs <= 0 ? 0 : (cooldownMs + 59_999) / 60_000;
         auto event = Json([
             "type": Json("notice"), "ts": Json(nowMs), "actor": Json("engine"),
-            "text": Json("VPN exit " ~ label ~ " quarantined: excluded from new connections after established"
+            "text": Json(exitName(label) ~ " quarantined: excluded from new connections after established"
                 ~ " sessions on " ~ distinct.to!string ~ " distinct IRC hosts lost their sockets within 90 seconds"
                 ~ " (a correlation signal, not proof of an exit fault). " ~ minutes.to!string
                 ~ "-minute minimum cooldown, then one verified recovery session must stay registered for"
@@ -1440,7 +1481,7 @@ private void announceEgressRecovery(string label, long nowMs) nothrow {
         auto event = Json([
             "type": Json("notice"), "ts": Json(nowMs), "actor": Json("engine"),
             "kind": Json("egress_recovery"),
-            "text": Json("VPN exit " ~ label ~ " recovered: registered for at least "
+            "text": Json(exitName(label) ~ " recovered: registered for at least "
                 ~ (EGRESS_TRIAL_SUSTAIN_MS / 1000).to!string
                 ~ " seconds and answered a post-window keepalive; admission reopened."
                 ~ " Existing sessions were left running."),
@@ -1547,7 +1588,7 @@ private void recordMullvadFailure(string label) {
             pr.failCount++;
             if (pr.failCount >= 3) {
                 pr.deadUntilMs = Clock.currTime.toUnixTime!long * 1000 + 30_000;
-                logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", pr.controlSocket.length > 0 ? "Mullvad" : "NordVPN", label, pr.host, pr.port);
+                logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", providerName(pr.provider), label, pr.host, pr.port);
             }
             break;
         }
@@ -1557,7 +1598,7 @@ private void recordMullvadFailure(string label) {
         pr.failCount++;
         if (pr.failCount >= 3) {
             pr.deadUntilMs = Clock.currTime.toUnixTime!long * 1000 + 30_000;
-            logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", pr.controlSocket.length > 0 ? "Mullvad" : "NordVPN", label, pr.host, pr.port);
+            logWarn("%s proxy %s (%s:%d) marked dead for 30s after 3 fails", providerName(pr.provider), label, pr.host, pr.port);
         }
         break;
     }
@@ -1738,16 +1779,18 @@ enum DIRECT_EGRESS_LABEL = "direct";
 ///
 /// `mayRetarget` is false when the route is only avoided by one network: it
 /// stays healthy for the host, so the picker does not retarget a free slot.
+/// `bannedInSession` rules out the last resort (see withoutLastResort).
 private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, bool unauthenticated = false,
                                          RoutingPreferences routing = RoutingPreferences.init,
-                                         string nativeSource = "", bool mayRetarget = true) {
-    auto order = configuredRoutingOrder(hostLower, routing);
+                                         string nativeSource = "", bool mayRetarget = true,
+                                         bool bannedInSession = false) {
+    auto order = withoutLastResort(configuredRoutingOrder(hostLower, routing), bannedInSession);
     if (order.length == 0) return false;
     loadMullvadPool();
     // Read once outside the pool lock: an excluded exit is not an
     // alternative that can justify immediately retrying a ban/SASL gate.
     const admissions = poolAdmissions(order);
-    order = configuredRoutingOrder(hostLower, routing);
+    order = withoutLastResort(configuredRoutingOrder(hostLower, routing), bannedInSession);
     const now = nowMsSafe();
     bool admissible(string label) {
         auto a = label in admissions;
@@ -2448,9 +2491,8 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     auto proxy = candidate.proxy;
     if (proxy !is null && proxy.provider != candidate.kind)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", "concrete proxy provider changed");
-    const providerName = proxy !is null && proxy.provider == RouteKind.mullvad ? "Mullvad" : "NordVPN";
-    if (proxy !is null) logInfo("%s egress %s (%s:%d) for %s:%d", providerName, proxy.label, proxy.host, proxy.port, host, port);
-    const egressLabel = proxy !is null ? providerName ~ " exit " ~ proxy.label : routeToken(candidate.kind);
+    if (proxy !is null) logInfo("%s egress %s (%s:%d) for %s:%d", providerName(proxy.provider), proxy.label, proxy.host, proxy.port, host, port);
+    const egressLabel = proxy !is null ? providerName(proxy.provider) ~ " exit " ~ proxy.label : routeToken(candidate.kind);
     if (holder is null) throw new HolderUnavailableException("no connection holder configured");
 
     DialRequest req;
@@ -2463,7 +2505,7 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     if (proxy !is null) {
         req.hasProxy = true;
         req.proxy = DialProxy(proxy.host, proxy.port, proxy.username, proxy.password);
-        req.proxy.provider = routeToken(proxy.provider);
+        req.proxy.provider = holderProvider(proxy.provider);
     }
     req.addressFamily = candidate.kind == RouteKind.ipv6 ? "ipv6" : "any";
     req.bindIp6 = candidate.sourceAddress;
@@ -2514,7 +2556,11 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
         // No holder DIAL occurred: no transport/exit failure accounting.
         throw e;
     } catch (Exception e) {
-        if (scoreFailures && countsAgainstExitHealth(e)) recordMullvadFailure(proxy.label);
+        // The last resort mostly dials hosts no other route could reach, so its
+        // failures are about the host. Marking it dead would lock out the
+        // networks that depend on it, with no other exit to use instead.
+        if (scoreFailures && candidate.kind != RouteKind.digitalocean && countsAgainstExitHealth(e))
+            recordMullvadFailure(proxy.label);
         const tookMs = Clock.currTime.toUnixTime!long * 1000 - startMs;
         report(wrapped, "attempt_fail", target ~ " via " ~ egressLabel ~ ": "
             ~ shortConnectError(e.msg) ~ " (" ~ (tookMs / 1000).to!string ~ "s).");
@@ -2827,7 +2873,7 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
                                            string avoidLabel, out EgressUsed used, out DialResult dr,
                                            scope bool delegate() mayDial = null,
                                            scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null,
-                                           const(long[string]) refused = null) {
+                                           const(long[string]) refused = null, bool bannedInSession = false) {
     TCPConnection dialOne(RouteCandidate candidate, out DialResult r) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped before dial");
         return happyEyeballsConnectWithProxy(holder, tag, host, port, tlsMode, candidate, routing, progress, r, ownedDial);
@@ -2835,7 +2881,7 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
     const nativeSource = ipv6BindAddr.length && requireRoutingOrder(host, routing).canFind(RouteKind.ipv6)
         && nativeIpv6Prefix(holder).length ? ipv6BindAddr : "";
     return connectThroughEgressPlan(&dialOne, tag.networkId, host, port, tlsMode, routing,
-        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused);
+        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused, bannedInSession);
 }
 
 /// Concrete identity of one candidate route, as the route memory keys it.
@@ -2863,18 +2909,19 @@ private void noteRouteOutcome(string endpointKey, string hostLower, MullvadProxy
 
 /// The egress policy loop behind `happyEyeballsConnect`. `dial` performs one
 /// holder dial; it is the seam unit tests replace the holder transport with.
-/// `refused` is this network's own `refusedRoutes`.
+/// `refused` is this network's own `refusedRoutes`; `bannedInSession` rules out
+/// the last resort (see withoutLastResort).
 private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string networkId, string host, ushort port,
                                                string tlsMode, RoutingPreferences routing, bool unauthenticated,
                                                string ipv6BindAddr, ConnectProgress progress,
                                                string avoidLabel, out EgressUsed used, out DialResult dr,
                                                scope bool delegate() mayDial = null,
-                                               const(long[string]) refused = null) {
+                                               const(long[string]) refused = null, bool bannedInSession = false) {
     import std.string : toLower;
     auto hostLower = host.toLower();
-    auto order = requireRoutingOrder(hostLower, routing);
+    auto order = withoutLastResort(requireRoutingOrder(hostLower, routing), bannedInSession);
     auto healthyForHost = getHealthyProxiesForHost(hostLower);
-    order = requireRoutingOrder(hostLower, routing);
+    order = withoutLastResort(requireRoutingOrder(hostLower, routing), bannedInSession);
     const orderNowMs = unixMsNow();
     const endpointKey = routeEndpointKey(hostLower, port, tlsMode.toLower());
     // Filter the complete permitted provider set before pin resolution,
@@ -3045,7 +3092,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                 failures ~= proxy.label ~ " [admission]: " ~ adm.blockedState;
                 if (lastErr is null)
                     lastErr = new RoutingPolicyBlockedException("routing_policy_blocked",
-                        "VPN exit " ~ proxy.label ~ " is not admitting new connections ("
+                        exitName(proxy.label) ~ " is not admitting new connections ("
                         ~ adm.blockedState ~ ")" ~ (vpnOnly ? " — not falling back to direct" : ""));
                 logJsonMap("info", "connection", "Egress dial refused by admission",
                     ["host": hostLower, "label": proxy.label, "admission": adm.blockedState,
@@ -3056,7 +3103,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             if (trialToken.length) {
                 logJsonMap("info", "connection", "Egress recovery trial claimed",
                     ["host": hostLower, "label": proxy.label, "event": "egress_trial_claimed"]);
-                report(progress, "info", "VPN exit " ~ proxy.label ~ " finished its quarantine cooldown; this "
+                report(progress, "info", exitName(proxy.label) ~ " finished its quarantine cooldown; this "
                     ~ "connection is its single recovery trial and must stay registered for 60s before the "
                     ~ "exit takes new connections again.");
             }
@@ -3312,6 +3359,8 @@ version (EgressPlanRegressionHarness) {
 
         /// The connecting network's own refusals, as its client keeps them.
         long[string] refused;
+        /// The connecting network's host banned its user during a live session.
+        bool bannedInSession;
 
         /// One connect; returns the routes dialed, in order. The Mullvad
         /// rotation restarts at its first slot every call.
@@ -3322,7 +3371,7 @@ version (EgressPlanRegressionHarness) {
             candidates = null;
             DialResult dr;
             try connectThroughEgressPlan(&fakeDial, "network-a", host, port, tls, routing, unauthenticated,
-                ipv6, null, avoid, used, dr, mayDial, refused);
+                ipv6, null, avoid, used, dr, mayDial, refused, bannedInSession);
             catch (Exception e) failed = e;
             return dialed;
         }
@@ -3576,6 +3625,124 @@ Ircv3Check[] serverHangupRouteChecks() {
         Ircv3Check("refusals last while the server address stays the same", keptForHost && clearedForNewHost),
         Ircv3Check("an attempt whose dial never went through blames no exit", c.refusedRoutes.length == 0)
     ];
+}
+
+/// The DigitalOcean last resort: dialed after everything else, and never for a
+/// user the host banned during a live session. `redis` is a disposable store
+/// for the durable half of that rule; null skips only those checks.
+version (FiberMlsWireHarness)
+Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
+    import core.sys.posix.stdlib : setenv, unsetenv;
+    enum host = "refusing.example.org";
+    enum label = "do-us-sfo";
+    const everyRoute = [RouteKind.mullvad, RouteKind.nordvpn, RouteKind.direct, RouteKind.digitalocean];
+    auto routing = testRouting(everyRoute.dup);
+    auto h = EgressPlanHarness.open(null);
+    scope(exit) h.close();
+    Ircv3Check[] checks;
+
+    // The pool line the deploy roles render, next to a configured NordVPN login.
+    const env = [
+        "IRCFIBER_DIGITALOCEAN_POOL": "socks5://do-us-sfo@192.0.2.61:1055#us|United States|San Francisco",
+        "IRCFIBER_NORDVPN_POOL": "socks5://nord-se@10.64.0.3:1080", "IRCFIBER_MULLVAD_POOL": "",
+        "IRCFIBER_NORDVPN_USERNAME": "nord-user", "IRCFIBER_NORDVPN_PASSWORD": "nord-pass"];
+    foreach (name, value; env) setenv(name.toStringz, value.toStringz, 1);
+    mullvadPoolLoaded = false;
+    loadMullvadPool();
+    foreach (name, _; env) unsetenv(name.toStringz);
+    auto loaded = mullvadPool;
+    checks ~= Ircv3Check("the last resort loads with its place and never gets NordVPN's login",
+        loaded.length == 2 && loaded[0].username == "nord-user" && loaded[1].label == label
+        && loaded[1].provider == RouteKind.digitalocean && loaded[1].host == "192.0.2.61"
+        && loaded[1].port == 1055 && !loaded[1].username.length && !loaded[1].password.length
+        && loaded[1].exitCity == "San Francisco");
+    mullvadPool = EgressPlanHarness.standardPool() ~ loaded[$ - 1];
+
+    string prefix;
+    HolderEntry held;
+    SessionSnapshot meta;
+    held.tag.egressLabel = label;
+    checks ~= Ircv3Check("engines do not advertise it, and a held session keeps its name",
+        supportedRoutingRoutes(null, prefix) == ["mullvad", "nordvpn", "direct"]
+        && restoredHeldRoute(held, meta) == "digitalocean");
+
+    h.failWith = ["de": "tls", "ch": "tls", "nord-se": "tls", "direct": "tcp"];
+    const inOrder = h.connect(host, routing);
+    checks ~= Ircv3Check("it is dialed only after every other permitted route failed",
+        inOrder == ["de", "ch", "nord-se", "direct", label] && h.used.kind == RouteKind.digitalocean
+        && h.used.label == label);
+    h.failWith = null;
+    checks ~= Ircv3Check("a working route is never passed over for it", h.connect(host, routing) == ["de"]);
+
+    // The dial itself: what the holder is told, and what a failure costs.
+    DialRequest sent;
+    DialResult refuse(DialRequest req, DialProgress, RouteKind, string) {
+        sent = req;
+        throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1");
+    }
+    auto holder = new HolderClient("fixture", "tcp://127.0.0.1:1");
+    foreach (name; ["nord-se", label]) foreach (i; 0 .. 3) {
+        auto p = h.proxy(name);
+        DialResult dr;
+        try happyEyeballsConnectWithProxy(holder, DialTag.init, host, 6697, "implicit",
+            RouteCandidate(p.provider, p, "", slotBanKey(p)), routing, null, dr, &refuse);
+        catch (DialFailedException) {}
+    }
+    checks ~= Ircv3Check("the holder gets a provider name it accepts, the real label and no login",
+        sent.hasProxy && sent.proxy.provider == "mullvad" && sent.tag.egressLabel == label
+        && sent.proxy.host == "192.0.2.61" && !sent.proxy.username.length && !sent.proxy.password.length);
+    checks ~= Ircv3Check("unreachable hosts take other exits out of service, never the last one",
+        h.proxy("nord-se").deadUntilMs > 0 && h.proxy(label).deadUntilMs == 0);
+    h.proxy("nord-se").deadUntilMs = h.proxy("nord-se").failCount = 0;
+
+    foreach (key; ["de-ber", "ch-zrh", "slot:nord-se"]) banEgressForHost(host, key);
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    PersistentIRCClient client(string owner, string at = host) {
+        NetworkConfig cfg;
+        cfg.id = randomUUID();
+        cfg.name = "Last resort fixture";
+        cfg.host = at;
+        cfg.routing = routing;
+        return new PersistentIRCClient(cfg, events, redis, "", parseUUID(owner));
+    }
+    enum mine = "550e8400-e29b-41d4-a716-446655440010", theirs = "550e8400-e29b-41d4-a716-446655440011";
+    auto me = client(mine);
+    me.activeRoute = "direct";
+    me.applyRegistrationRefusal("You are banned from this server");
+    h.bannedInSession = me.bannedInSession();
+    checks ~= Ircv3Check("addresses refused at sign-on lead to it right away",
+        me.throttledUntil == 0 && h.connect(host, routing) == [label]);
+
+    me.observed001AtMs = unixMsNow();
+    me.handleServerError("Closing Link: me[192.0.2.1] (K-Lined: spam)");
+    h.bannedInSession = me.bannedInSession();
+    checks ~= Ircv3Check("a ban during a live session closes it to that user, who waits instead",
+        h.bannedInSession && h.connect(host, routing).length == 0 && h.failed !is null
+        && me.throttledUntil > unixMsNow());
+    hostEgressBanUntil = null;
+    h.failWith = ["de": "tls", "ch": "tls", "nord-se": "tls", "direct": "tcp"];
+    checks ~= Ircv3Check("that user still moves between every other route",
+        h.connect(host, routing) == ["de", "ch", "nord-se", "direct"]);
+
+    if (redis !is null) {
+        const ttl = redis.getDb().ttl(me.sessionBanKey());
+        checks ~= Ircv3Check("Reconnect, an engine swap and a re-added network find the ban",
+            client(mine).bannedInSession() && client(mine, "REFUSING.example.org.").bannedInSession()
+            && ttl > SESSION_BAN_SECS - 60 && ttl <= SESSION_BAN_SECS);
+        checks ~= Ircv3Check("it is held against that user on that host only",
+            !client(theirs).bannedInSession() && !client(mine, "elsewhere.example.org").bannedInSession());
+        redis.getDb().del(me.sessionBanKey());
+        auto cutOff = client(theirs);
+        cutOff.redis = new RedisStorage("127.0.0.1", 1);
+        cutOff.redis.connect();
+        checks ~= Ircv3Check("an unreadable record counts as a ban", cutOff.bannedInSession());
+    }
+    auto moved = me.config;
+    moved.host = "elsewhere.example.org";
+    me.updateConfig(moved);
+    checks ~= Ircv3Check("a different server starts clean", !me.sessionBan);
+    return checks;
 }
 
 @("native routes: configured tier beats remembered VPN, fallback never carries the reservation")
@@ -6435,6 +6602,9 @@ final class PersistentIRCClient {
         /// host shares: a hang-up can be about this network's own settings
         /// (plain text on a TLS port, a wrong password).
         long[string]        refusedRoutes;
+        /// This host banned the user during a live session of this client; the
+        /// durable record is RedisKeys.egressSessionBan.
+        bool                sessionBan;
         /// Full proxy host that won (e.g. "tailscale-mullvad-de:1055").
         string              activeEgressHost;
         /// Resolved Tailnet IP of the active proxy (e.g. "100.117.47.8").
@@ -7491,6 +7661,7 @@ final class PersistentIRCClient {
             case "ipv6": kind = RouteKind.ipv6; break;
             case "mullvad": kind = RouteKind.mullvad; break;
             case "nordvpn": kind = RouteKind.nordvpn; break;
+            case "digitalocean": kind = RouteKind.digitalocean; break;
             default: blocked("invalid frozen maintenance provider"); return;
         }
         if (kind == RouteKind.ipv6 && (nativeIpv6.length == 0
@@ -7630,6 +7801,7 @@ final class PersistentIRCClient {
             case "ipv6": candidate.kind = RouteKind.ipv6; candidate.sourceAddress = frozenNativeIpv6; break;
             case "mullvad": candidate.kind = RouteKind.mullvad; break;
             case "nordvpn": candidate.kind = RouteKind.nordvpn; break;
+            case "digitalocean": candidate.kind = RouteKind.digitalocean; break;
             default: throw new RoutingPolicyBlockedException("maintenance_affinity_blocked", "unknown frozen provider");
         }
         if (frozenSlot.length) withPoolLock({
@@ -7668,7 +7840,7 @@ final class PersistentIRCClient {
             foreach (ref proxy; mullvadPool) if (proxy.label == req.tag.egressLabel) {
                 ready = proxy.state == "ready" && proxy.host == req.proxy.host
                     && proxy.port == req.proxy.port
-                    && routeToken(proxy.provider) == req.proxy.provider;
+                    && holderProvider(proxy.provider) == req.proxy.provider;
                 endpoint = exitRef(&proxy);
                 break;
             }
@@ -9176,11 +9348,11 @@ final class PersistentIRCClient {
         if (egressTrialToken.length == 0) return;
         const r = renewTrial(egressTrialExit, egressTrialToken);
         if (r == "ok") {
-            emitLog("info", "Registered via VPN exit " ~ egressTrialExit.label ~ " during its recovery trial; "
+            emitLog("info", "Registered via " ~ exitName(egressTrialExit.label) ~ " during its recovery trial; "
                 ~ "the exit takes new connections again only if this session stays registered for "
                 ~ (EGRESS_TRIAL_SUSTAIN_MS / 1000).to!string ~ "s and then answers a keepalive PING.");
         } else if (r == "stale") {
-            emitLog("info", "The recovery trial of VPN exit " ~ egressTrialExit.label
+            emitLog("info", "The recovery trial of " ~ exitName(egressTrialExit.label)
                 ~ " was cancelled or expired; this session continues but does not count as a trial.");
             clearEgressTrial();
         }
@@ -9206,7 +9378,7 @@ final class PersistentIRCClient {
         const label = egressTrialExit.label;
         const r = settleTrial(egressTrialExit, egressTrialToken, EgressTrialOutcome.success, "");
         if (r == "ok") {
-            emitLog("info", "VPN exit " ~ label ~ " passed its recovery trial (registered "
+            emitLog("info", exitName(label) ~ " passed its recovery trial (registered "
                 ~ (EGRESS_TRIAL_SUSTAIN_MS / 1000).to!string ~ "s, keepalive answered) and takes new connections again.");
             announceEgressRecovery(label, nowMsSafe());
             clearEgressTrial();
@@ -9456,7 +9628,7 @@ final class PersistentIRCClient {
         const oldServices = effectiveServices();
         const previouslyDisabled = config.disabledChannels;
         syncUserFlood(unixMsNow());
-        if (cfg.host != config.host) refusedRoutes = null;
+        if (cfg.host != config.host) { refusedRoutes = null; sessionBan = false; }
         config = cfg;
         syncUserFlood(unixMsNow());
         markMetaDirty();
@@ -9512,7 +9684,29 @@ final class PersistentIRCClient {
     private bool hasAllowedAlternative(string banKey, bool unauthenticated = false, bool mayRetarget = true) {
         const source = nativeIpv6Prefix(holder).length ? resolveIpv6Bind() : "";
         return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source,
-            mayRetarget);
+            mayRetarget, bannedInSession());
+    }
+
+    private string sessionBanKey() const {
+        return RedisKeys.egressSessionBan(ownerId.toString(), canonicalHost(config.host));
+    }
+
+    /// Has this host banned the user during a live session? Then the last
+    /// resort is not theirs to use, however they got here: Reconnect, an engine
+    /// swap and a re-added network all find the record. Unreadable means yes.
+    private bool bannedInSession() {
+        if (sessionBan || redis is null) return sessionBan;
+        try return redis.getDb().exists(sessionBanKey());
+        catch (Exception) return true;
+    }
+
+    private void rememberSessionBan(string text) {
+        sessionBan = true;
+        logJsonMap("warn", "connection", "Banned during a live session — last-resort exit withheld",
+            ["network": config.name, "host": config.host, "message": text, "event": "egress_session_ban"]);
+        if (redis is null) return;
+        try redis.getDb().setEX(sessionBanKey(), SESSION_BAN_SECS, text);
+        catch (Exception e) logWarn("Session ban for %s not persisted: %s", config.name, e.msg);
     }
 
     /// Avoid a route that dialed but did not register, for the inferred-ban
@@ -10564,7 +10758,7 @@ final class PersistentIRCClient {
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
                     config.routing, config.sasl == SASLMechanism.none,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
-                    &mayDial, &ownedDial, refusedRoutes);
+                    &mayDial, &ownedDial, refusedRoutes, bannedInSession());
             }
             holderConnId = dr.id;
             routeDialed = true;
@@ -12045,8 +12239,11 @@ private void processEvents() {
     ///   - nothing else to try (empty pool, everything banned, or the user
     ///     pinned the banned route) → keep the 30-minute window as before.
     /// Every branch tells the user what happened in the _server buffer.
+    /// A ban after the welcome is about the user, not only the address, so it
+    /// also closes the last resort to them.
     private void applyBanPolicy(string text, bool mayPark = false) {
         import std.string : toLower;
+        if (observed001AtMs > 0) rememberSessionBan(text);
         // The swap that painted us with a banned address must not be
         // repeated: a fiber session dying while asserting clientIp means
         // that address is unsafe to assert until the ban is long gone
