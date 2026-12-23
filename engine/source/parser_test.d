@@ -467,6 +467,7 @@ void runBatchTests() {
 /// buffer without bound.
 void runLineBoundTests() {
     import std.array : replicate;
+    import std.string : leftJustify;
     bool threw(const(char)[] partial) {
         try { enforceLineBound(partial); return false; }
         catch (Exception) return true;
@@ -474,6 +475,33 @@ void runLineBoundTests() {
     check!("line bound: normal partial line accepted")(!threw("PRIVMSG #c :hel"));
     check!("line bound: at cap accepted")(!threw("a".replicate(MAX_UNTERMINATED_LINE_BYTES)));
     check!("line bound: past cap rejected")(threw("a".replicate(MAX_UNTERMINATED_LINE_BYTES + 1)));
+
+    // LINELEN counts a line without its tags, so one that fills it arrives
+    // longer than 8 KiB: nothing of its end may be lost.
+    auto cfg = mkConfig();
+    const rest = ":alice!~alice@user.ircfiber.example PRIVMSG #room :";
+    const filled = "!MLS1:0a1b:1/2:".leftJustify(8190 - rest.length, 'A');
+    const tags = "@time=2026-12-23T07:00:00.000Z;msgid=0123456789abcdef;account=alice;"
+        ~ "label=5b0c1c53-5f0e-4f5f-8f43-0d7c8e1f7a21 ";
+    foreach (head; [tags, "@+x=".leftJustify(8190, 'y') ~ " "]) {
+        auto e = parseIRCLinePublic(head ~ rest ~ filled, cfg);
+        check!("line bound: tags don't shorten a full line")(e.text == filled,
+            e.text.length.to!string ~ " of " ~ filled.length.to!string);
+        check!("line bound: tags of a full line parsed")(e.channel == "#room"
+            && (e.getTag("msgid") == "0123456789abcdef" || e.getTag("+x").length == 8186));
+    }
+    foreach (head; ["", tags]) {
+        auto e = parseIRCLinePublic(head ~ rest ~ "B".replicate(60_000), cfg);
+        check!("line bound: the rest is still capped at 8 KiB")(e.text.length == 8192 - rest.length,
+            e.text.length.to!string);
+    }
+    {
+        // No space ever ends the tags, or it comes far past their limit.
+        auto e = parseIRCLinePublic("@" ~ "a".replicate(60_000), cfg);
+        check!("line bound: endless tags stay bounded")(e.command.length <= 8192, e.command.length.to!string);
+        e = parseIRCLinePublic("@" ~ "a".replicate(60_000) ~ " " ~ rest ~ "hi", cfg);
+        check!("line bound: oversized tags stay bounded")(e.command.length <= 8192 + 8191, e.command.length.to!string);
+    }
 }
 
 /// Step-1 wire vectors: verbs fold post-parse, runs of spaces collapse,
