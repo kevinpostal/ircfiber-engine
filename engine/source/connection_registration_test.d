@@ -13,7 +13,7 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     memberNeedsRealname, channelNeedsRealnameWho, MAX_WHO_ENRICH_ATTEMPTS,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
-    ircv3ProtocolChecks, silentTransportRouteChecks, serverHangupRouteChecks, slowdownWireChecks, membershipRecoveryWireChecks,
+    ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, slowdownWireChecks, membershipRecoveryWireChecks,
     holderCertificateRegistrationChecks, selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
 import ircfiber.engine.session_snapshot : historySnapshotRegressionChecks;
 import ircfiber.engine.processor : historyCheckpointRegressionChecks, channelIntentRegressionChecks;
@@ -387,6 +387,7 @@ void main() {
     string[] ircv3Wire;
     foreach (check; ircv3ProtocolChecks(ircv3Wire)) ok(check.name, check.passed);
     foreach (line; ircv3Wire) stderr.writeln("    wire> ", line);
+    foreach (check; recoveryRouteChecks()) ok(check.name, check.passed);
     foreach (check; silentTransportRouteChecks()) ok(check.name, check.passed);
     foreach (check; serverHangupRouteChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.tls] holder capability and registration gate");

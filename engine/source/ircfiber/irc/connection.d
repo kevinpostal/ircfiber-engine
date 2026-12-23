@@ -2522,16 +2522,27 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     }
 }
 
-/// Does this dial failure say the exit is unhealthy for every host (the
-/// 3-strike global circuit breaker)? A TLS/STARTTLS failure proves the exit
-/// carried TCP to the IRC host, so it is that host rejecting the exit —
-/// learned per endpoint by the route memory, never a global penalty. A
-/// holder-side failure never reached the exit at all.
+/// Match only the holder's typed RFC 1928 CONNECT replies, not arbitrary
+/// server text. A destination rule, unreachable network/host or refused port
+/// is evidence about this route, not the exit's ability to serve other hosts.
+private bool destinationRefused(DialFailedException failure) nothrow {
+    if (failure.phase != "socks5") return false;
+    switch (failure.msg) {
+        case "SOCKS5 CONNECT failed rep=2", "SOCKS5 CONNECT failed rep=3",
+             "SOCKS5 CONNECT failed rep=4", "SOCKS5 CONNECT failed rep=5": return true;
+        default: return false;
+    }
+}
+
+/// Apply the same evidence standard to the three-strike breaker and a
+/// recovery trial. TLS reached the destination; a holder refusal never
+/// exercised the exit. Neither justifies a pool-wide penalty.
 private bool countsAgainstExitHealth(Exception e) nothrow {
     if (cast(HolderUnavailableException) e) return false;
     if (cast(HolderErrorException) e) return false;
     if (auto d = cast(DialFailedException) e)
-        return d.phase != "tls" && d.phase != "starttls" && d.phase != "holder";
+        return d.phase != "tls" && d.phase != "starttls" && d.phase != "holder"
+            && d.phase != "blocked" && d.phase != "bad_request" && !destinationRefused(d);
     return true;
 }
 
@@ -3014,11 +3025,15 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     string[] failures;
     bool terminalDnsTcpOnly = true;
     bool nordBlocked;
+    bool destinationFailed;
     foreach (candidate; toTry) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped during routing");
         auto proxy = candidate.proxy;
         const kind = candidate.kind;
         if (kind == RouteKind.nordvpn && nordBlocked) continue;
+        // Do not spend more recovery trials on a destination already refused
+        // in this pass. This never enables another route.
+        if (candidate.recovery && destinationFailed) continue;
         if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
         // Atomic re-check right before the dial: a drain or quarantine that
         // landed after planning still stops it, and only a recovery-tier
@@ -3107,15 +3122,18 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             lastErr = e;
             logWarn("happyEyeballsConnect via %s failed for %s:%d: %s, trying next egress",
                 candidate.hostBanKey, host, port, e.msg);
-            // A trial dial that reached the exit and failed reopens the
-            // circuit with the next cooldown; a holder-side refusal never
-            // exercised the exit and only releases the claim.
-            if (trialToken.length) {
-                const holderSide = cast(HolderErrorException) e !is null || dialFailurePhase(e) == "holder";
-                settleTrial(exitRef(proxy), trialToken,
-                    holderSide ? EgressTrialOutcome.abort : EgressTrialOutcome.failure,
-                    "recovery trial dial failed [" ~ dialFailurePhase(e) ~ "]");
+            if (auto failed = cast(DialFailedException) e) {
+                // The provider's login may be shared across the entire tier.
+                // A refusal is not permission to try it against every label.
+                if (kind == RouteKind.nordvpn && failed.phase == "socks5"
+                        && failed.msg == "SOCKS5 proxy rejected username/password")
+                    nordBlocked = true;
+                if (destinationRefused(failed)) destinationFailed = true;
             }
+            if (trialToken.length)
+                settleTrial(exitRef(proxy), trialToken,
+                    countsAgainstExitHealth(e) ? EgressTrialOutcome.failure : EgressTrialOutcome.abort,
+                    "recovery trial dial failed [" ~ dialFailurePhase(e) ~ "]");
             // Recorded before the ban checks below: a ban forgets the
             // route's memos, so no stale cooling entry outlives it.
             if (isRouteDialFailure(e))
@@ -3370,6 +3388,71 @@ unittest {
     assert(cast(NordCapacityException) h.failed !is null);
     assert(h.admission.verdicts == ["nord-se:abort"]);
     assert(h.admission.openTrials.length == 0);
+}
+
+version (FiberMlsWireHarness)
+Ircv3Check[] recoveryRouteChecks() {
+    auto pool = EgressPlanHarness.standardPool();
+    auto second = pool[2];
+    second.label = "nord-us";
+    second.host = "10.64.0.4";
+    auto h = EgressPlanHarness.open([pool[2], second]);
+    scope(exit) h.close();
+    foreach (p; [pool[2], second]) {
+        h.admission.set(p.label, "recovering");
+        h.admission.admitReplies[p.label] = EgressDialAdmit(true, "trial:" ~ p.label, "");
+    }
+    enum host = "recovery.example.org";
+    const vpnOnly = [RouteKind.nordvpn];
+    Ircv3Check[] checks;
+    string reason;
+    h.onDial = (MullvadProxy* p) { throw new DialFailedException("socks5", reason); };
+    foreach (rep; ["2", "3", "4", "5"]) {
+        reason = "SOCKS5 CONNECT failed rep=" ~ rep;
+        h.admission.verdicts = null;
+        auto routes = h.connect(host, testRouting(vpnOnly.dup));
+        checks ~= Ircv3Check("SOCKS CONNECT " ~ rep ~ " cools only the route, not the pool",
+            routes.length == 1 && h.failed !is null && !countsAgainstExitHealth(h.failed)
+            && h.admission.verdicts == [routes[0] ~ ":abort"] && !h.admission.openTrials.length
+            && h.standing(host, routes[0]) == RouteStanding.cooling
+            && h.standing("other.example.org", routes[0]) == RouteStanding.neutral);
+    }
+    reason = "SOCKS5 proxy rejected username/password";
+    h.admission.verdicts = null;
+    auto routes = h.connect(host, testRouting(vpnOnly.dup));
+    checks ~= Ircv3Check("one refused login fails just its trial and stops the Nord tier without direct fallback",
+        routes.length == 1 && h.failed !is null && h.admission.verdicts == [routes[0] ~ ":failure"]
+        && !h.admission.openTrials.length);
+    h.admission.set("nord-us", "draining");
+    foreach (failure; [new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1"),
+                       new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=40"),
+                       new DialFailedException("tcp", "SOCKS5 CONNECT failed rep=4"),
+                       new DialFailedException("tls", "handshake failed"),
+                       new DialFailedException("starttls", "STARTTLS rejected")]) {
+        h.onDial = (MullvadProxy* p) { throw failure; };
+        h.admission.verdicts = null;
+        auto tried = h.connect(host, testRouting(vpnOnly.dup));
+        const afterTunnel = failure.phase == "tls" || failure.phase == "starttls";
+        checks ~= Ircv3Check("trial attribution: " ~ failure.phase ~ " " ~ failure.msg,
+            tried == ["nord-se"] && !h.admission.openTrials.length
+            && h.admission.verdicts == [afterTunnel ? "nord-se:abort" : "nord-se:failure"]);
+    }
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    auto client = new PersistentIRCClient(NetworkConfig.init, events);
+    foreach (refusal; [true, false]) {
+        client.egressTrialToken = "trial:nord-se";
+        client.egressTrialExit = exitRef(h.proxy("nord-se"));
+        h.admission.openTrials[client.egressTrialToken] = "nord-se";
+        h.admission.verdicts = null;
+        if (refusal) client.applyRegistrationRefusal("464");
+        client.settleEgressTrialOnEnd(0, false);
+        checks ~= Ircv3Check(refusal ? "an explicit server refusal is not a global exit failure"
+                                    : "a later silent drop still fails its own trial",
+            !h.admission.openTrials.length
+            && h.admission.verdicts == [refusal ? "nord-se:abort" : "nord-se:failure"]);
+    }
+    return checks;
 }
 
 version (FiberMlsWireHarness)
@@ -6375,7 +6458,7 @@ final class PersistentIRCClient {
         /// Renewed at registration; succeeds only through
         /// `completeEgressTrialOnPong` (a PING sent after the sustain window,
         /// answered); any other end is `settleEgressTrialOnEnd` (failure, or
-        /// abort on an engine stop). Survives a hot swap via the session
+        /// abort on a stop or registration refusal). Survives a hot swap via the session
         /// snapshot. The admission store fences every outcome.
         string              egressTrialToken;
         EgressEndpointRef   egressTrialExit;
@@ -6383,6 +6466,7 @@ final class PersistentIRCClient {
         /// window while this engine owns the trial; 0 = none yet. Only its
         /// matching PONG proves the session is alive end to end.
         long                egressTrialProbeSentMs;
+        bool                egressTrialRefused;
         /// Remote IP the Happy Eyeballs race actually connected to (e.g.
         /// "2001:6b0:e:2a18::120" for an AAAA winner). The family of this
         /// address is the only reliable "did we use IPv6" signal — the
@@ -9081,6 +9165,7 @@ final class PersistentIRCClient {
         egressTrialToken = "";
         egressTrialExit = EgressEndpointRef.init;
         egressTrialProbeSentMs = 0;
+        egressTrialRefused = false;
     }
 
     /// The trial session registered: start the store's sustain clock (first
@@ -9138,14 +9223,15 @@ final class PersistentIRCClient {
     /// Settles a trial that did not complete while its session lived: the
     /// session ended (or was superseded) without an answered post-window
     /// probe, so the exit is not proven — uptime alone never heals it. An
-    /// engine stop releases the claim without penalty; anything else is a
-    /// failed trial (next cooldown). Never called for a hot-swap detach.
+    /// engine stop or explicit registration refusal releases the claim
+    /// without penalty. A silent loss still fails the trial.
     private void settleEgressTrialOnEnd(long uptimeMs, bool stopping) nothrow {
         if (egressTrialToken.length == 0) return;
         const token = egressTrialToken;
         const exit = egressTrialExit;
+        const refused = egressTrialRefused;
         clearEgressTrial();
-        if (stopping) {
+        if (stopping || refused) {
             settleTrial(exit, token, EgressTrialOutcome.abort, "");
             return;
         }
@@ -10796,6 +10882,7 @@ final class PersistentIRCClient {
             || (event.command == "FAIL" && params.length >= 2
                 && params[0] == "*" && params[1] == "ACCOUNT_REQUIRED");
         if (!required || !isServerPrefix(event)) return;
+        if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
         if (maintenanceActive()) {
             const detail = event.text.length ? event.text : event.command ~ " ACCOUNT_REQUIRED";
             applyRegistrationRefusal(detail);
@@ -11411,6 +11498,7 @@ final class PersistentIRCClient {
                         case "902": // ERR_NICKLOCKED — the account is locked/suspended
                         case "904": // ERR_SASLFAIL
                         case "905": // ERR_SASLTOOLONG
+                            if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
                             externalRefusalAtMs = unixMsNow();
                             externalRefusalReason = !evt.text.length ? evt.command
                                 : evt.text.length > 2048 ? evt.text[0 .. 2048].idup : evt.text;
@@ -11879,6 +11967,7 @@ private void processEvents() {
     /// bans connections that do not log in — then bans, then throttles. May
     /// throw SaslParkedException (applySaslGatePolicy, applyBanPolicy).
     private void applyRegistrationRefusal(string text) {
+        if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
         lastErrorText = text;
         externalRefusalAtMs = unixMsNow();
         externalRefusalReason = text.length > 2048 ? text[0 .. 2048].idup : text;
