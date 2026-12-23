@@ -959,6 +959,16 @@ private enum HOST_EGRESS_BAN_MS = 12 * 60 * 60 * 1000L; // 12 h
 // Shorter host-ban used when a ban is inferred from repeated TLS closes
 // rather than read from an ERROR line (see the reconnect loop).
 private enum TLS_CLOSED_ROTATE_BAN_MS = 15 * 60 * 1000L; // 15 min
+
+/// Forgets a network's own refusals once they are as old as a ban the server
+/// spelled out. They must outlast the retry delay, which grows to an hour:
+/// forgotten sooner, every attempt starts over at the first exit and the last
+/// resort is never reached.
+private void dropOldRefusals(ref long[string] refused, long nowMs) {
+    foreach (key; refused.keys)
+        if (nowMs - refused[key] >= HOST_EGRESS_BAN_MS) refused.remove(key);
+}
+
 /// How long a ban during a live session keeps the user off the last-resort
 /// exit on that host. IRC does not say when a ban ends, so this outlasts most.
 private enum SESSION_BAN_SECS = 30 * 24 * 60 * 60L;
@@ -3724,6 +3734,32 @@ Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
     h.failWith = ["de": "tls", "ch": "tls", "nord-se": "tls", "direct": "tcp"];
     checks ~= Ircv3Check("that user still moves between every other route",
         h.connect(host, routing) == ["de", "ch", "nord-se", "direct"]);
+
+    // A server that hangs up on or ignores every sign-on without a reason, at
+    // the pace retries slow to: one address per attempt, an hour apart.
+    h.failWith = null;
+    h.bannedInSession = false;
+    gRouteMemory = RouteMemory.init;
+    auto stuck = client(theirs);
+    string[] walked;
+    foreach (attempt; 0 .. 5) {
+        walked ~= h.connect(host, routing);
+        stuck.routeDialed = true;
+        stuck.activeEgressLocationId = h.used.locationId;
+        stuck.avoidFailedRegistrationRoute(attempt == 2 ? "Registration timeout: 001 not received"
+            : "Server closed the connection during registration", false);
+        foreach (ref at; stuck.refusedRoutes) at -= 60 * 60 * 1000L;
+        hostEgressBanUntil = null; // host-wide bans for silence last 15 minutes
+        dropOldRefusals(stuck.refusedRoutes, unixMsNow());
+        h.refused = stuck.refusedRoutes;
+    }
+    checks ~= Ircv3Check("hourly retries work through every address and end at it",
+        walked == ["de", "ch", "nord-se", "direct", label]);
+    foreach (ref at; stuck.refusedRoutes) at -= HOST_EGRESS_BAN_MS;
+    dropOldRefusals(stuck.refusedRoutes, unixMsNow());
+    h.refused = stuck.refusedRoutes;
+    checks ~= Ircv3Check("half a day later the other addresses get their turn again first",
+        h.refused.length == 0 && h.connect(host, routing) != [label]);
 
     if (redis !is null) {
         const ttl = redis.getDb().ttl(me.sessionBanKey());
@@ -6597,10 +6633,10 @@ final class PersistentIRCClient {
         /// This client's temporary preference after one established exit loss.
         string              avoidEgressLabel;
         long                avoidUntilMs;
-        /// When this network's server last hung up on a registration, by
-        /// egress key. Not in hostEgressBanUntil, which every network on the
-        /// host shares: a hang-up can be about this network's own settings
-        /// (plain text on a TLS port, a wrong password).
+        /// When this network's server last hung up on or ignored a
+        /// registration, by egress key. Not in hostEgressBanUntil, which every
+        /// network on the host shares: a hang-up can be about this network's
+        /// own settings (plain text on a TLS port, a wrong password).
         long[string]        refusedRoutes;
         /// This host banned the user during a live session of this client; the
         /// durable record is RedisKeys.egressSessionBan.
@@ -9709,10 +9745,10 @@ final class PersistentIRCClient {
         catch (Exception e) logWarn("Session ban for %s not persisted: %s", config.name, e.msg);
     }
 
-    /// Avoid a route that dialed but did not register, for the inferred-ban
-    /// window and only when another permitted route can serve it. A route
-    /// that went silent is avoided for every network on the host; one the
-    /// server hung up on only for this network (see refusedRoutes).
+    /// Avoid a route that dialed but did not register, when another permitted
+    /// route can serve this network (see dropOldRefusals). A route that went
+    /// silent is also avoided by every network on the host, for the shorter
+    /// inferred-ban window.
     private void avoidFailedRegistrationRoute(string failure, bool hadServerError) {
         if (isShutdownRequested || detachedForHotSwap || hadServerError || !routeDialed) return;
         const lower = failure.toLower();
@@ -9722,8 +9758,8 @@ final class PersistentIRCClient {
                 || lower.canFind("transport dead") || lower.canFind("transport not alive"))) return;
         const key = activeEgressKey();
         if (!hasAllowedAlternative(key, config.sasl == SASLMechanism.none, !hungUp)) return;
-        if (hungUp) refusedRoutes[key] = unixMsNow();
-        else banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
+        refusedRoutes[key] = unixMsNow();
+        if (!hungUp) banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
         routingFallbackReason = key ~ " [pre-registration transport]: " ~ failure;
         throttledUntil = 0;
         emitLog("info", config.host ~ " did not let us in via " ~ egressVia()
@@ -10750,8 +10786,7 @@ final class PersistentIRCClient {
             auto tag = DialTag(config.id.toString(), ownerId.toString(), config.name, "");
             const now = unixMsNow();
             if (now >= avoidUntilMs) { avoidEgressLabel = ""; avoidUntilMs = 0; }
-            foreach (key; refusedRoutes.keys)
-                if (now - refusedRoutes[key] >= TLS_CLOSED_ROTATE_BAN_MS) refusedRoutes.remove(key);
+            dropOldRefusals(refusedRoutes, now);
             if (maintenanceActive()) {
                 connection = dialFrozenRoute(holder, tag, tlsMode, &onDialEvent, used, dr, &ownedDial);
             } else {
