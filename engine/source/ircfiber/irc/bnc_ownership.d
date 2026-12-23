@@ -10,7 +10,8 @@ import std.string : split, join, indexOf, startsWith, strip, stripLeft;
 import std.algorithm : sort;
 import std.conv : to;
 
-/// UUID routing, never a downstream label. The deadline is fixed at acceptance.
+/// UUID routing, never a downstream label. The deadline is fixed at acceptance;
+/// only the rows of a legacy reply extend it.
 struct BncCommandOwner {
     string session, binding, request;
     long deadlineMs;
@@ -87,12 +88,20 @@ private struct LegacyPrivateOp {
 }
 /// Targets of failed private work that never saw its terminator: late
 /// replies stay swallowed (never fanned out to any client) until the
-/// terminator arrives or the physical socket goes away, and same-target
-/// reissues are refused explicitly while attribution is ambiguous.
+/// terminator arrives, the physical socket goes away or the reply has been
+/// silent for LEGACY_QUARANTINE_MS. Reissues are refused explicitly while
+/// attribution is ambiguous. Some servers never finish a reply, and every
+/// other query of the network waits for this one.
 private struct LegacyQuarantine {
     string command;
     string[] folds;
+    long untilMs;
 }
+private enum long LEGACY_QUARANTINE_MS = 60_000;
+/// Each row gives its query this long for the next one, up to a total. A
+/// LIST of a large network takes longer than a request normally may.
+private enum long LEGACY_ROW_MS = 30_000;
+private enum long LEGACY_READ_MAX_MS = 5 * 60_000;
 private struct MonitorLease {
     string binding;
     long revision, expiresAtMs, seq;
@@ -402,6 +411,11 @@ final class BncEngineState {
 
     bool legacyReading() const nothrow { return legacyActiveOp.length || legacyQuarantine.length; }
 
+    private bool quarantined(long nowMs) {
+        if (legacyQuarantine.length && nowMs >= legacyQuarantine[0].untilMs) legacyQuarantine = null;
+        return legacyQuarantine.length != 0;
+    }
+
     /// Register one legacy private query. Admission only: the caller
     /// queues the wire on the paced lane, and drain emits it via
     /// gatePacedEntry + writeLegacyOwned through the single shared gate.
@@ -488,7 +502,7 @@ final class BncEngineState {
         } else if (command == "LIST") {
             target = args.length ? args.split(",")[0] : "";
         }
-        if (legacyQuarantine.length) {
+        if (quarantined(nowMs)) {
             reject(owner, "TRY_AGAIN",
                 "Upstream is still answering a previous private query; try again shortly",
                 operation, epoch);
@@ -507,8 +521,9 @@ final class BncEngineState {
     /// confusable slot, 2 drops a terminal leftover (its failure was
     /// already published) so it never reaches a new socket.
     int gatePacedEntry(string line, bool owned, string wireLabel, long nowMs) {
+        const late = quarantined(nowMs);
         if (!owned || !wireLabel.length) {
-            if (legacyReading && legacyCommandOf(line).length) return legacyQuarantine.length ? 2 : 1;
+            if (legacyReading && legacyCommandOf(line).length) return late ? 2 : 1;
             return 0;
         }
         auto op = wireLabel in legacyOps;
@@ -518,7 +533,7 @@ final class BncEngineState {
             retainedWrites.remove(wireLabel);
             return 2;
         }
-        if (legacyActiveOp.length || legacyQuarantine.length) return 1;
+        if (legacyActiveOp.length || late) return 1;
         if (h.confusableInflight !is null && h.confusableInflight()) return 1;
         return 0;
     }
@@ -585,11 +600,11 @@ final class BncEngineState {
         // With no active op a matching late reply is quarantined work, not
         // an unowned answer: swallow it so neither the requester nor any
         // other device sees it. Anything else flows through untouched.
-        if (legacyQuarantine.length) return quarantineSwallows(e);
+        if (quarantined(nowMs)) return quarantineSwallows(e, nowMs);
         if (!legacyActiveOp.length) return false;
         if (legacyOps[legacyActiveOp].owner.deadlineMs <= nowMs) {
             expireLegacy(nowMs);
-            return legacyQuarantine.length && quarantineSwallows(e);
+            return legacyQuarantine.length && quarantineSwallows(e, nowMs);
         }
         auto op = legacyActiveOp in legacyOps;
         if (op is null || !op.sent || op.terminal) {
@@ -603,11 +618,14 @@ final class BncEngineState {
         line(tmp, e);
         e.bncSession = op.owner.session; e.bncBinding = op.owner.binding; e.bncRequest = op.owner.request;
         op.seq = tmp.seq;
+        const alive = nowMs + LEGACY_ROW_MS, last = op.sentAtMs + LEGACY_READ_MAX_MS;
+        if (alive > op.owner.deadlineMs) op.owner.deadlineMs = alive < last ? alive : last;
         if (terminalNow) completeLegacyOp(*op);
         return true;
     }
 
     void expireLegacy(long nowMs) {
+        quarantined(nowMs);
         foreach (key; legacyOrder) {
             auto op = key in legacyOps;
             if (op is null || op.terminal) continue;
@@ -666,7 +684,7 @@ final class BncEngineState {
         // its targets until the terminator arrives or the socket goes away.
         // Queued leftovers never left, so they stay only for the gate drop.
         if (op.sent) {
-            legacyQuarantine ~= LegacyQuarantine(op.command, legacyFolds(op));
+            legacyQuarantine ~= LegacyQuarantine(op.command, legacyFolds(op), nowMs + LEGACY_QUARANTINE_MS);
             legacyOps.remove(op.operation);
         }
     }
@@ -684,7 +702,7 @@ final class BncEngineState {
     /// requester nor any other device sees them. A matching terminator
     /// settles that target and lifts its quarantine; anything else flows
     /// through untouched so engine sweeps keep their state.
-    private bool quarantineSwallows(ref IRCRawEvent e) {
+    private bool quarantineSwallows(ref IRCRawEvent e, long nowMs) {
         // A single unresolved stream owns the slot until the terminator.
         // Reuse the live matcher, including multi-target advancement.
         auto q = &legacyQuarantine[0];
@@ -695,7 +713,10 @@ final class BncEngineState {
         bool terminal;
         if (!legacyCaptures(op, e, terminal)) return false;
         if (terminal) legacyQuarantine = null;
-        else if (op.targets.length + 1 < q.folds.length) q.folds = legacyFolds(op);
+        else {
+            q.untilMs = nowMs + LEGACY_QUARANTINE_MS;
+            if (op.targets.length + 1 < q.folds.length) q.folds = legacyFolds(op);
+        }
         return true;
     }
 
@@ -1418,7 +1439,7 @@ final class BncEngineState {
         auto legacyQuarantineJson = Json.emptyArray;
         foreach (q; legacyQuarantine) {
             auto v = Json.emptyObject;
-            v["command"] = q.command; v["folds"] = strings(q.folds);
+            v["command"] = q.command; v["folds"] = strings(q.folds); v["untilMs"] = q.untilMs;
             legacyQuarantineJson ~= v;
         }
         j["legacyQuarantine"] = legacyQuarantineJson;
@@ -1563,7 +1584,7 @@ final class BncEngineState {
                     auto folds = stringArray(v["folds"]);
                     if (!isLegacyCommand(v["command"].get!string) || !folds.length || folds.length > LEGACY_MAX_TARGETS)
                         throw new Exception("invalid BNC legacy quarantine");
-                    legacyQuarantine ~= LegacyQuarantine(v["command"].get!string, folds);
+                    legacyQuarantine ~= LegacyQuarantine(v["command"].get!string, folds, v["untilMs"].get!long);
                 }
             }
         }
@@ -1902,6 +1923,46 @@ void runBncOwnershipProtocolChecks() {
     assert(lstate.observeLegacyResponse(event("315", ["me", "#q"]), 70_005));
     assert(replies[$ - 1]["kind"].get!string == "complete"
         && replies[$ - 1]["operation"].get!string == lopB);
+    // A reply that never ends holds other queries only until it has been
+    // silent for a minute. Rows still arriving extend that.
+    {
+        auto sstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+        string id() { return "bnc-" ~ randomUUID().toString(); }
+        auto sowner = newLegacyOwner(30_000);
+        const sop = id();
+        assert(sstate.enqueueLegacy(sowner, sop, "LIST", lepoch, 1));
+        assert(sstate.writeLegacyOwned("LIST", sowner, 1, lepoch, sop) == sop);
+        sstate.expireOperations(30_001);
+        assert(!sstate.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 80_000));
+        assert(sstate.gatePacedEntry("WHO #a", false, "", 80_000) == 2);
+        assert(sstate.observeLegacyResponse(event("322", ["me", "#late", "3", "topic"]), 80_000));
+        assert(!sstate.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 139_999));
+        auto adoptedList = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+        adoptedList.restore(sstate.snapshot());
+        assert(!adoptedList.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 139_999));
+        assert(adoptedList.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 140_000));
+        assert(sstate.gatePacedEntry("WHO #a", false, "", 140_000) == 0);
+        assert(!sstate.observeLegacyResponse(event("322", ["me", "#later", "3", "topic"]), 140_001));
+        assert(sstate.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 140_002));
+    }
+    // Rows keep a long reply alive past its first deadline, up to a total.
+    {
+        import std.algorithm : all;
+        auto rstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+        auto rowner = newLegacyOwner(30_000);
+        const rop = "bnc-" ~ randomUUID().toString();
+        assert(rstate.enqueueLegacy(rowner, rop, "LIST", lepoch, 1));
+        assert(rstate.writeLegacyOwned("LIST", rowner, 1, lepoch, rop) == rop);
+        auto row() { return event("322", ["me", "#many", "3", "topic"]); }
+        const before = replies.length;
+        for (long at = 29_000; at < 300_000; at += 29_000) {
+            assert(rstate.observeLegacyResponse(row(), at));
+            rstate.expireOperations(at + 28_000 < 300_000 ? at + 28_000 : 300_000);
+        }
+        assert(replies[before .. $].all!(r => r["kind"].get!string == "line"), "a reply in progress is not cut off");
+        rstate.expireOperations(300_001);
+        assert(replies[$ - 1]["code"].get!string == "RESPONSE_TIMEOUT", "an endless reply ends after five minutes");
+    }
     // A physical disconnect clears quarantines: the new socket cannot
     // deliver the old replies, so the same target is admittable again.
     auto nstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
