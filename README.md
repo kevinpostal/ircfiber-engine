@@ -1,28 +1,14 @@
-# ircfiber-engine — IRC Daemon
+# IRC Fiber · Connection engine
 
-**D daemon that holds IRC TCP/TLS for IRC Fiber.** Always-on, rejoins, replays via `CHATHISTORY`. Portfolio analog for **Celery workers + Python daemons** at scale.
+The engine holds IRC connections open while clients are offline. It handles network registration, rejoins channels after a disconnect, and requests missed messages with `CHATHISTORY` on networks that support it.
 
-<p align="center">
-  <a href="https://github.com/ircfiber/infrastructure">
-    <img src="https://github.com/ircfiber/infrastructure/releases/download/v0.3.0-demo/irc-fiber-final-minimal.gif" width="800" alt="IRC Fiber demo — #zod typing" />
-  </a>
-</p>
+[Build locally](#quick-start) · [Testing](#testing) · [Contributing](https://github.com/ircfiber/.github/blob/main/CONTRIBUTING.md) · [Security](https://github.com/ircfiber/.github/blob/main/SECURITY.md)
 
-![D LDC 1.41](https://img.shields.io/badge/D-LDC%201.41-8B0000)
-![vibe.d](https://img.shields.io/badge/vibe.d-0.10-8B0000)
-![Redis](https://img.shields.io/badge/Redis-7-DC382D)
-![Ansible](https://img.shields.io/badge/Ansible-decoupled-E00)
-[![Hits](https://hits.dwyl.com/ircfiber/engine.svg)](https://hits.dwyl.com/ircfiber/engine)
-
-<p align="center"><a href="https://skillicons.dev"><img src="https://skillicons.dev/icons?i=d,redis,py&perline=5" alt="Skills" /></a></p>
-
-## Why this matters for hiring
-
-At **Rabl** I ran `Celery` + `RabbitMQ` (10K+ jobs/day) and at **National Services Group** I fixed memory leaks via profiling/caching. This daemon is the same — but for IRC:
+## Overview
 
 * **Holds connections:** `engine/source/ircfiber/irc/{connection,manager,parser}.d` — per-network `ConnectionServer`, `SASL`/`CAP`/`CHATHISTORY`, exponential backoff, `TLS` soft-reconnect.
-* **Sharded + resilient:** `ServerRegistry` shards networks across `engine` hosts, `EngineJanitor` TTL (Redis `EXPIRE 600s`), `NetworkStateSnapshot` survives `docker restart` / host reboot — same patterns as `Celery` + `Redis` + `Mongo` I shipped.
-* **Ops:** `Containerfile.engine` (`base` → `builder-common` → `builder-engine` → `runtime-engine`) **never compiles `frontend/`/`backend/`** — `make ship-engine` (ircfiber-infra) builds on the prod host and hot-swaps `ircfiber-engine-*` only, gateway stays up.
+* **Sharded + resilient:** `ServerRegistry` shards networks across `engine` hosts, `EngineJanitor` TTL (Redis `EXPIRE 600s`), `NetworkStateSnapshot` survives `docker restart` / host reboot.
+* **Ops:** `Containerfile.engine` (`base` → `builder-common` → `builder-engine` → `runtime-engine`) **never compiles `frontend/`/`backend/`** — `make ship-engine` (from the infrastructure checkout) builds on the prod host and hot-swaps `ircfiber-engine-*` only, gateway stays up.
 
 Server ban/throttle classification ignores IRC colour/style codes and letter
 spacing, including Super Nets' decorated `ENTER THE VOID` refusal. A rejected
@@ -72,23 +58,26 @@ Crash adoption merges committed Redis cursors with unresolved holder-META intent
 a complete pre-gap seed must not erase a stalled failed-storage page's retry.
 Unresolvable timestamp-only boundaries remain explicitly stalled.
 
-Part of [ircfiber/infrastructure](https://github.com/ircfiber/infrastructure) superproject.
-
 ## Quick start
+
+Use Git, the LDC compiler, and DUB. Clone with submodules to include the pinned [shared library](https://github.com/ircfiber/common).
 
 ```bash
 git clone --recurse-submodules https://github.com/ircfiber/engine.git
 cd engine
-./scripts/generate-version.sh
-dub --root=common build && dub --root=engine build
-./engine/irc-fiber-engine --config config/dev.conf
+dub build --root=engine --config=engine --compiler=ldc2
+dub build --root=engine :holder --compiler=ldc2
 ```
+
+For component-specific build instructions and test requirements, see the [engine development guide](engine/README.md).
 
 ### Docker
 
+The Compose service is named `ircfiber-engine`. Inspect its resolved configuration and follow its logs from the repository root:
+
 ```bash
-docker compose up -d  # Containerfile.engine --target runtime-engine
-docker compose logs -f engine
+docker compose config --services
+docker compose logs -f ircfiber-engine
 ```
 
 ## Structure
@@ -100,23 +89,16 @@ engine/
  common/                                  # pinned common git submodule
  backend/dub.sdl + dub.selections.json           # stub for dub validation
  Containerfile.engine + Makefile.engine + docker-compose.yml
- (deploys: `make ship-engine` from ircfiber-infra — site/deploy/playbooks/engine-deploy.yml)
 ```
 
 ## Configuration
 
-```bash
-cp ../site/deploy/inventories/production/group_vars/vault.example.yml ../site/deploy/inventories/production/group_vars/vault.yml
-op inject -i vault.example.yml -o vault.yml  # 1Password, or Codespaces secret
-ansible-vault edit ../site/deploy/inventories/production/group_vars/vault.yml
-```
-
-No hardcoded `ircfiber_admin_password` — via `vault_ircfiber_admin_password`.
+Start with [the development configuration](config/dev.conf) and the service definitions in [docker-compose.yml](docker-compose.yml). Keep credentials outside version control. Production deployment is separate from building or testing the engine locally.
 
 ## Deployment
 
 ```bash
-make -C .. ship-engine        # from ircfiber-infra: build on the prod host, deploy by image id
+make -C .. ship-engine        # from the infrastructure checkout: build on the prod host, deploy by image id
 # hot-swaps the engine container only (IRC sockets held by the holder; gateway untouched)
 ```
 
@@ -129,9 +111,9 @@ Durable archive ingress uses `/var/lib/ircfiber/archive` by default. Mount persi
 ## Testing
 
 ```bash
-dub --root=engine test && dub --root=common test
-# common/ is a submodule of ircfiber/common; bump the gitlink to update it
-python3 -m pytest tests/irc_parity -v  # against mock ircd
+dub run --root=engine --config=architecture-test
+dub run --root=engine --config=startup-test
+dub test --root=common
 ```
 
 ### Scrollback retention and reaction history regression
@@ -362,9 +344,8 @@ remain mandatory.
 
 ## Links
 
-* Superproject: [ircfiber/infrastructure](https://github.com/ircfiber/infrastructure)
-* Site: [ircfiber/site](https://github.com/ircfiber/site)
-* Common: [ircfiber/common](https://github.com/ircfiber/common)
+* [Shared D library](https://github.com/ircfiber/common)
+* IRC Fiber: [downloads](https://ircfiber.com/downloads) · [support](https://ircfiber.com/support)
 
 ## License
 
