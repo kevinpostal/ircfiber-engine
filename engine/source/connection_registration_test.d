@@ -13,7 +13,8 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     memberNeedsRealname, channelNeedsRealnameWho, MAX_WHO_ENRICH_ATTEMPTS,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
-    ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, slowdownWireChecks, membershipRecoveryWireChecks,
+    ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, lastResortRouteChecks,
+    slowdownWireChecks, membershipRecoveryWireChecks,
     holderCertificateRegistrationChecks, selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
 import ircfiber.engine.session_snapshot : historySnapshotRegressionChecks;
 import ircfiber.engine.processor : historyCheckpointRegressionChecks, channelIntentRegressionChecks;
@@ -390,6 +391,9 @@ void main() {
     foreach (check; recoveryRouteChecks()) ok(check.name, check.passed);
     foreach (check; silentTransportRouteChecks()) ok(check.name, check.passed);
     foreach (check; serverHangupRouteChecks()) ok(check.name, check.passed);
+    stderr.writeln("\n[connection.last-resort] DigitalOcean after every other route, never after a live-session ban");
+    import ircfiber.testing.isolated_db : isolatedTestRedis;
+    foreach (check; lastResortRouteChecks(isolatedTestRedis("last-resort session bans"))) ok(check.name, check.passed);
     stderr.writeln("\n[connection.tls] holder capability and registration gate");
     foreach (check; holderCertificateRegistrationChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.self-away] last-client away policy and wire behavior");

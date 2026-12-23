@@ -23,6 +23,7 @@ import vibe.data.json : Json;
 
 import ircfiber.models.network : NetworkConfig, TLSMode;
 import ircfiber.irc.bnc_ownership : BncPendingWrite, BncCommandOwner;
+import ircfiber.irc.routing_policy : isProxyRoute;
 
 /// Schema tag every snapshot carries; `fromJSON` rejects anything else.
 enum SESSION_SNAPSHOT_SCHEMA = "IRCFv1";
@@ -1034,8 +1035,7 @@ SessionSnapshot fromJSON(Json j) {
 
     s.egressLabel = str(j["egressLabel"]);
     s.activeRoute = str(j["activeRoute"]);
-    if (s.activeRoute != "ipv6" && s.activeRoute != "mullvad"
-            && s.activeRoute != "nordvpn" && s.activeRoute != "direct") s.activeRoute = "";
+    if (s.activeRoute != "ipv6" && s.activeRoute != "direct" && !isProxyRoute(s.activeRoute)) s.activeRoute = "";
     s.routingFallbackReason = str(j["routingFallbackReason"]);
     s.egressHost = str(j["egressHost"]);
     s.egressIp = str(j["egressIp"]);

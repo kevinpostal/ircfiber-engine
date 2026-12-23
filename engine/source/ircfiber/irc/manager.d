@@ -12,6 +12,7 @@ import ircfiber.models.network : Network, NetworkConfig, TLSMode;
 import ircfiber.irc.connection : PersistentIRCClient, HistoryRequestResult, ClientMemoryCounters,
     DEFAULT_QUIT_REASON;
 import ircfiber.irc.bnc_ownership : BncCommandOwner;
+import ircfiber.irc.routing_policy : isProxyRoute;
 import ircfiber.storage.redis : RedisStorage;
 import ircfiber.holder_client : HolderClient, HolderEntry, AttachResult;
 import ircfiber.engine.session_snapshot : SessionSnapshot;
@@ -231,7 +232,7 @@ private bool validateMaintenanceProjection(Json projection, string operation, st
                     || (provider == "ipv6" && !native.length)
                     || identity != "direct|" ~ native)
                 throw new Exception("inconsistent maintenance direct/native route");
-        } else if (provider == "mullvad" || provider == "nordvpn") {
+        } else if (isProxyRoute(provider)) {
             const parts = identity.split("|");
             if (!slot.length || !exit.length || native.length || parts.length != 5
                     || parts[0] != "vpn" || parts[1] != slot || !parts[2].length
