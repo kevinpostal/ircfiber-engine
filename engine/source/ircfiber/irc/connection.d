@@ -16859,7 +16859,75 @@ private void processEvents() {
             awayEmptySettled = true;
     }
 
+    private bool isDalnet() const {
+        if (ircNamesEqual(isupportMap.get("NETWORK", ""), "DALnet", "ascii")) return true;
+        // The initial NickServ login can precede 005. Never trust the display name.
+        const host = config.host.endsWith(".") ? config.host[0 .. $ - 1] : config.host;
+        enum suffix = ".dal.net";
+        return ircNamesEqual(host, "dal.net", "ascii")
+            || (host.length >= suffix.length && ircNamesEqual(host[$ - suffix.length .. $], suffix, "ascii"));
+    }
+
+    private static string dalnetRecipient(string nick) {
+        if (ircNamesEqual(nick, "ChanServ", "ascii")) return "ChanServ@services.dal.net";
+        if (ircNamesEqual(nick, "NickServ", "ascii")) return "NickServ@services.dal.net";
+        return nick;
+    }
+
+    private static string dalnetTarget(string target) {
+        if (!target.canFind(',')) return dalnetRecipient(target);
+        import std.array : appender;
+        import std.algorithm : splitter;
+        auto result = appender!string();
+        size_t start, pos;
+        foreach (nick; target.splitter(',')) {
+            const recipient = dalnetRecipient(nick);
+            if (recipient !is nick) {
+                result.put(target[start .. pos]);
+                result.put(recipient);
+                start = pos + nick.length;
+            }
+            pos += nick.length + 1;
+        }
+        if (!start) return target;
+        result.put(target[start .. $]);
+        return result.data;
+    }
+
+    // Older clients expand /cs and /ns to bare PRIVMSGs. Only replace the
+    // recipient on the wire, never service pins, tags, text or local query keys.
+    private static string dalnetServiceLine(string line) {
+        static string token(ref string rest) {
+            const end = rest.indexOf(' ');
+            const word = end < 0 ? rest : rest[0 .. end];
+            rest = rest[word.length .. $].stripLeft;
+            return word;
+        }
+        auto rest = line.stripLeft;
+        if (rest.startsWith("@")) token(rest);
+        if (rest.startsWith(":")) token(rest);
+        const start = line.length - rest.length;
+        const verb = token(rest);
+        if (!rest.length) return line;
+        if (ircNamesEqual(verb, "PRIVMSG", "ascii") || ircNamesEqual(verb, "NOTICE", "ascii")
+                || ircNamesEqual(verb, "SQUERY", "ascii")) {
+            const pos = line.length - rest.length;
+            const target = token(rest);
+            const recipient = dalnetTarget(target);
+            if (recipient is target) return line;
+            return line[0 .. pos] ~ recipient ~ line[pos + target.length .. $];
+        }
+        // A raw services alias has no separate target parameter.
+        const service = ircNamesEqual(verb, "CS", "ascii") ? "ChanServ"
+            : ircNamesEqual(verb, "NS", "ascii") ? "NickServ" : verb;
+        const recipient = dalnetRecipient(service);
+        if (recipient is service) return line;
+        if (rest.startsWith(":")) rest = rest[1 .. $];
+        return line[0 .. start] ~ "PRIVMSG " ~ recipient ~ " :" ~ rest;
+    }
+
     private void writeRaw(string line, AwaySource source = AwaySource.manual) {
+        if (isDalnet()) line = dalnetServiceLine(line);
         // A popped paced read can fail before noteRawWrite starts its response
         // deadline. Retire it at the transport boundary on every failed write.
         scope (failure) forgetOptionalRead(line);
@@ -17508,9 +17576,9 @@ private void processEvents() {
             return;
         }
         if (command == "PRIVMSG" && !gateLegacyAuth(() { services.noteManualMessage(target, text); })) return;
-        // A services credential or private memo is never echoed into chat
-        // history by us; the server's own echo is intercepted on arrival.
-        const budget = linePayloadBudget(target, command);
+        // Count the full wire address before splitting or opening a batch.
+        const wireTarget = isDalnet() ? dalnetTarget(target) : target;
+        const budget = linePayloadBudget(wireTarget, command);
         bool[] concat;
         auto lines = splitMessage(text, budget, concat);
         if (lines.length == 0) return;
@@ -17524,7 +17592,7 @@ private void processEvents() {
 
         const prefix = tagPrefix(labeled ? label : "", tags);
         const multiline = lines.length > 1
-            ? tryMultilineBatch(command, target, lines, concat, prefix, owner, wireLabel, expectedEpoch)
+            ? tryMultilineBatch(command, wireTarget, lines, concat, prefix, owner, wireLabel, expectedEpoch)
             : MultilineAdmission.fallback;
         if (multiline == MultilineAdmission.rejected) {
             attemptedOwnedWrite = true;
@@ -17558,13 +17626,14 @@ private void processEvents() {
             size_t child;
             foreach (i, line; lines) {
                 if (!line.length) continue;
-                const wire = (i == 0 || owned ? prefix : "") ~ command ~ " " ~ target ~ " :" ~ line;
+                const wire = (i == 0 || owned ? prefix : "") ~ command ~ " " ~ wireTarget ~ " :" ~ line;
                 if (owned) enqueuePaced(wire, owner, expectedEpoch, childLabels[child++]);
                 else enqueuePaced(wire);
             }
         }
         attemptedOwnedWrite = owned;
 
+        // Keep the local query name, and never echo a service credential or private memo.
         if (!hasCap("echo-message") && !sensitive) {
             foreach (i, line; lines) {
                 if (line.length == 0) continue;
@@ -24064,10 +24133,47 @@ ServicesWireCheck[] servicesLegacyMetaChecks() {
         return metaOk;
     };
 
+    bool onWire(string expected, scope void delegate() send) {
+        const beforeSend = got.length;
+        send();
+        foreach (_; 0 .. 250) {
+            c.drainPacedQueue();
+            if (got.length > beforeSend) break;
+            sleep(1.msecs);
+        }
+        return got.length == beforeSend + 1 && got[beforeSend] == expected;
+    }
+    c.config.name = "DALnet";
+    foreach (host; ["notdal.net", "dal.net.example.org"]) {
+        c.config.host = host;
+        check("no service rewrite for a lookalike host " ~ host, onWire("PRIVMSG ChanServ :HELP",
+            () { c.sendRaw("PRIVMSG ChanServ :HELP", true); }));
+    }
+    c.config.host = "IRC.Dal.Net.";
+    check("DALnet host before 005: legacy /cs and /chanserv expansion",
+        onWire("PRIVMSG ChanServ@services.dal.net :INFO #Help",
+            () { c.sendRaw("PRIVMSG ChanServ :INFO #Help", true); }));
+    check("DALnet query sends address NickServ", onWire("PRIVMSG NickServ@services.dal.net :HELP",
+        () { c.sendMessage("nICKsERV", "HELP"); }));
+    c.config.host = "irc.example.org";
+    c.isupportMap["NETWORK"] = "DaLnEt";
+    foreach (aliasName; ["cs", "ChanServ", "NS", "nickserv"]) {
+        const service = aliasName == "cs" || aliasName == "ChanServ" ? "ChanServ" : "NickServ";
+        check("DALnet NETWORK: raw " ~ aliasName, onWire("PRIVMSG " ~ service ~ "@services.dal.net :HELP",
+            () { c.sendRaw(aliasName ~ " HELP", true); }));
+    }
+    check("DALnet tagged notice preserves other recipients and text",
+        onWire("@label=x NOTICE #a,ChanServ@services.dal.net,me :NickServ  HELP",
+            () { c.sendRaw("@label=x NOTICE #a,chanserv,me :NickServ  HELP", true); }));
+    foreach (line; ["PRIVMSG ChanServ@services.dal.net :HELP", "PRIVMSG NickServ@services.test :INFO me",
+            "PRIVMSG #ChanServ :PRIVMSG NickServ :HELP", "PRIVMSG ChanServ2 :HELP"]) {
+        check("DALnet preserves explicit targets, channels, text and unrelated nicks: " ~ line,
+            onWire(line, () { c.sendRaw(line, true); }));
+    }
     c.sendRaw("PRIVMSG NickServ :IDENTIFY canary1", true);
     sleep(100.msecs);
     check("a manual IDENTIFY's hand-off count is in META before the line reaches the socket",
-        counts == [1] && c.linesOut == linesAtMeta + 1 && wired("canary1"));
+        counts == [1] && c.linesOut == linesAtMeta + 1 && wired("PRIVMSG NickServ@services.dal.net :IDENTIFY canary1"));
     c.sendRaw("PRIVMSG NickServ :INFO me", true);
     check("a non-auth service line needs no META write", counts.length == 1);
 
