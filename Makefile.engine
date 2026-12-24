@@ -938,11 +938,6 @@ prefs-test: ## Test > User-preferences defensive-parse suite (skips if Redis mis
 	@$(DUB) build --config=prefs-test 2>&1 | tail -3
 	@./engine/prefs-test
 
-dedup-test: ## Test > REST scrollback Redis/MongoDB dedup (refresh-on-low-volume-channel regression)
-	@printf '\n%b\n' "$(_BCn)$(K)$(B)  Scrollback dedup tests  $(R)"
-	@$(DUB) build --config=dedup-test 2>&1 | tail -3
-	@./engine/dedup-test
-
 parser-test: ## Test > IRC parser defensive guards + RFC 2812 coverage
 	@printf '\n%b\n' "$(_BCn)$(K)$(B)  Parser defensive-parse tests  $(R)"
 	@$(DUB) build --config=parser-test 2>&1 | tail -3
@@ -1026,13 +1021,6 @@ pacer-test: ## Test > Outbound flood pacer (fake-lag bucket, +f, multiline CAP, 
 	@cd $(dir $(lastword $(MAKEFILE_LIST)))engine/source \
 	  && ldc2 -unittest -main -of=/tmp/ircfiber-pacer-test -run ircfiber/irc/pacer.d
 
-# `session-queue-test` and `dedup-test` are NOT here: their dub configs
-# depend on `irc-fiber-backend path="../backend"`, and in the split
-# workspace `engine/backend/` is a stub (dub.sdl only, no source/) — the
-# real backend lives in the site repo. They fail with
-# `Error: unable to read module 'session'`. Run them from the site repo,
-# not from here.
-#
 # `|| exit 1` on the build only caught build failures; a test binary that
 # reports failures still let the loop pass. Both are fatal now.
 test-fast: pacer-test ## Test > All fast standalone test suites (pacer/prefs/parser/consumer/observability/registration)
