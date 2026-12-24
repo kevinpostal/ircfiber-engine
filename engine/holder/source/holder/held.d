@@ -168,6 +168,9 @@ final class Held {
         tag.userId = req.tag.userId.idup;
         tag.name = req.tag.name.idup;
         tag.egressLabel = req.tag.egressLabel.idup;
+        // Generation only: the sealed envelope is never retained past the
+        // handshake and never appears in entries, listings or snapshots.
+        tag.certificateGeneration = req.tag.certificateGeneration.idup;
         host = req.host.idup;
         port = req.port;
         tlsInfo = outcome.tlsInfo;

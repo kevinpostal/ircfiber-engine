@@ -15,6 +15,19 @@ mixin template BncConnectionMixin() {
         hooks.epoch = () => connectionEpoch;
         hooks.connected = () => state == ConnectionState.connected && !detachedForHotSwap;
         hooks.labeled = () => hasCap("labeled-response");
+        // A confusable read the engine itself emitted but has not answered
+        // yet: unowned optional reads, an in-flight engine LIST, or a recent
+        // WHO probe. Legacy private queries wait on it; it waits on them.
+        hooks.confusableInflight = () {
+            import ircfiber.irc.bnc_ownership : BncEngineState;
+            foreach (line, read; optionalReads)
+                if (read.sentAtMs != 0 && BncEngineState.isLegacyCommand(read.command)) return true;
+            if (channelListInFlight) return true;
+            const nowSecs = unixMsNow() / 1000;
+            foreach (who; pendingWhos)
+                if (nowSecs - who.sentAt < WHO_REPLY_TIMEOUT_SECS) return true;
+            return false;
+        };
         hooks.monitorSupported = () => monitorSupported();
         hooks.monitorLimit = () => monitorLimit();
         hooks.ownNick = () => sessionNick.length ? sessionNick : "*";
@@ -37,12 +50,14 @@ mixin template BncConnectionMixin() {
     public void reconcileMonitorUnion() { bncState().reconcileMonitorUnion(); }
     public bool observeMonitorNumeric(ref IRCRawEvent event) { return bncState().observeMonitorNumeric(event); }
 
-    private bool preflightBncWrite(BncCommandOwner owner, string wireLabel, string epoch) {
+    private bool preflightBncWrite(BncCommandOwner owner, string wireLabel, string epoch, string line = "") {
+        import ircfiber.irc.bnc_ownership : BncEngineState;
+        const legacy = owner.legacy && line.length && BncEngineState.legacyCommandOf(line).length;
         string code, text;
         if (epoch != connectionEpoch) { code = "STALE_EPOCH"; text = "Upstream connection changed"; }
         else if (state != ConnectionState.connected || detachedForHotSwap) {
             code = "UPSTREAM_UNAVAILABLE"; text = "No connected upstream";
-        } else if (!hasCap("labeled-response")) {
+        } else if (!legacy && !hasCap("labeled-response")) {
             code = "LABELED_RESPONSE_UNAVAILABLE"; text = "Upstream does not support labeled responses";
         } else if (owner.deadlineMs <= unixMsNow()) { code = "RESPONSE_TIMEOUT"; text = "Upstream response timed out"; }
         if (!code.length) return true;
@@ -53,7 +68,7 @@ mixin template BncConnectionMixin() {
     public void submitBncRaw(string line, string wireLabel, BncCommandOwner owner,
             string[string] clientTags = null) {
         const epoch = connectionEpoch;
-        if (!preflightBncWrite(owner, wireLabel, epoch)) return;
+        if (!preflightBncWrite(owner, wireLabel, epoch, line)) return;
         // Client-only tags have already been validated by the gateway. In particular,
         // downstream labels never change command recognition or security admission.
         if (line.startsWith("@")) {

@@ -549,7 +549,7 @@ private void executeNetworkControl(ref EngineContext ctx, ControlMessage msg) {
     switch (msg.action) {
         case "addNetwork": case "removeNetwork": case "disconnectNetwork":
         case "reconnectNetwork": case "updateConfig": case "retargetEgress":
-        case "migrateNetwork":
+        case "migrateNetwork": case "bncCertificate":
             break;
         default:
             logWarn("Unknown control action: %s", msg.action);
@@ -869,6 +869,16 @@ private void handleAdmittedControlMessage(ref EngineContext ctx, ControlMessage 
                      "reason": reason, "event": "egress_retarget"]);
             }
             break;
+        case "bncCertificate":
+            // Outbound client-certificate lifecycle. The broker performs the
+            // sealed-store mutation (holder-backed for generate/rewrap,
+            // local-only for revoke/discard) and writes one sanitized ack;
+            // it never starts, wakes, dials or stops a network.
+            if (msg.networkId.length && msg.config.type == Json.Type.object) {
+                import ircfiber.engine.bnc_certificates : handleCertificateControl;
+                handleCertificateControl(ctx, msg);
+            } else logWarn("bncCertificate control requires networkId and object config");
+            break;
         default:
             logWarn("Unknown control action: %s", msg.action);
     }
@@ -904,13 +914,14 @@ private void handleNetworkCommand(ref EngineContext ctx, string networkId, IRCCo
         import ircfiber.irc.bnc_ownership : BncEngineState;
         const actualOwner = ctx.connManager.getOwnerId(nid);
         if (cmd.userId != actualOwner) return;
-        const owner = BncEngineState.ownerOf(cmd);
+        auto owner = BncEngineState.ownerOf(cmd);
         if (cmd.cmd == "raw" || cmd.cmd == "msg") {
             string acceptedEpoch;
             try {
                 auto payload = parseJsonString(cmd.bncPayload);
                 if (payload["epoch"].type == Json.Type.string)
                     acceptedEpoch = payload["epoch"].get!string;
+                owner.legacy = payload["legacy"].type == Json.Type.bool_ && payload["legacy"].get!bool;
             } catch (Exception) {}
             auto client = ctx.connManager.getClient(nid);
             const liveEpoch = client is null ? "" : client.getConnectionEpoch;
@@ -946,6 +957,13 @@ private void handleNetworkCommand(ref EngineContext ctx, string networkId, IRCCo
                 return;
             default: return;
         }
+    }
+    // Chat without response ownership still belongs to the exact live
+    // socket observed by this BNC binding. Never drain it on reconnect.
+    if (cmd.bncPayload.length && (cmd.cmd == "msg" || cmd.cmd == "raw")) {
+        auto client = ctx.connManager.getClient(nid);
+        if (client is null || cmd.userId != ctx.connManager.getOwnerId(nid)
+                || cmd.bncPayload != client.getConnectionEpoch) return;
     }
     switch (cmd.cmd) {
         case "msg":
@@ -1301,6 +1319,8 @@ private NetworkConfig parseNetworkConfig(Json j) {
         import ircfiber.models.network : BncPerformState;
         cfg.bncPerformState = j["bncPerformState"].get!string.to!BncPerformState;
     }
+    import ircfiber.bnc_settings : BncModuleSettings;
+    cfg.bncModules = BncModuleSettings.fromJson(j["bncModules"]);
     import ircfiber.models.network : BNC_CONTROL_NETWORK_FIELDS;
     static foreach (field; BNC_CONTROL_NETWORK_FIELDS) cfg.decodeBncControlField!field(j[field]);
     if (j["serverPass"].type != Json.Type.undefined) cfg.serverPass = j["serverPass"].get!string;

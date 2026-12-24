@@ -14,8 +14,9 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
     ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, lastResortRouteChecks,
-    slowdownWireChecks, membershipRecoveryWireChecks,
-    holderCertificateRegistrationChecks, selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
+    slowdownWireChecks, membershipRecoveryWireChecks, bncAutomationWireChecks,
+    holderCertificateRegistrationChecks, bncClientCertificateChecks,
+    selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
 import ircfiber.engine.session_snapshot : historySnapshotRegressionChecks;
 import ircfiber.engine.processor : historyCheckpointRegressionChecks, channelIntentRegressionChecks;
 import ircfiber.irc.bnc_ownership : runBncOwnershipProtocolChecks;
@@ -99,7 +100,7 @@ private void checkRegistrationUnderSaturation() {
 void checkAwayLeaseScript() {
     import ircfiber.testing.isolated_db : isolatedTestRedis;
     import ircfiber.engine.bootstrap : EngineContext;
-    import ircfiber.engine.state : sampleAwayLease;
+    import ircfiber.engine.state : sampleAwayLease, sampleAwayLeaseCount;
     import ircfiber.redis.protocol : RedisKeys;
     import std.datetime : Clock;
     stderr.writeln("\n[connection.away-lease] sample script verdicts");
@@ -140,6 +141,10 @@ void checkAwayLeaseScript() {
     db.zadd(key, dead, "w:conn-active");
     db.zadd(key, live, "b:session-attached");
     ok("a live bouncer client samples active", sampleAwayLease(ctx, owner) == AwayLeaseState.active);
+    db.zadd(key, live, "w:two");
+    auto sample = sampleAwayLeaseCount(ctx, owner);
+    ok("minimum-client leases count web and BNC once each, not the sentinel", sample.lease == AwayLeaseState.active && sample.live == 2);
+    db.zadd(key, dead, "w:two");
     db.zadd(key, dead, "b:session-attached");
     db.zadd(key, live, "i:conn-idle");
     ok("only idle tabs sample idle", sampleAwayLease(ctx, owner) == AwayLeaseState.idle);
@@ -190,6 +195,9 @@ void main() {
         joinBatches(["#a", "#b", "#c", "#d", "#e", "#f", "#g", "#h", "#i"]).length == 1);
     ok("the batch is comma-joined in order",
         joinBatches(["#zod", "#bowlcut", "#dev"])[0] == "#zod,#bowlcut,#dev");
+    ok("MaxJoins limits a line, never the set of attempted channels",
+        joinBatches(["#a", "#b", "#c"], 400, 2) == ["#a,#b", "#c"]
+        && joinBatches(["#a", "#b", "#c"], 4, 2) == ["#a", "#b", "#c"]);
     ok("empty names never produce a stray comma",
         joinBatches(["#a", "", "#b"])[0] == "#a,#b");
     ok("no channels means no command",
@@ -396,6 +404,8 @@ void main() {
     foreach (check; lastResortRouteChecks(isolatedTestRedis("last-resort session bans"))) ok(check.name, check.passed);
     stderr.writeln("\n[connection.tls] holder capability and registration gate");
     foreach (check; holderCertificateRegistrationChecks()) ok(check.name, check.passed);
+    stderr.writeln("\n[connection.client-certs] identity policy, adoption and rotation");
+    foreach (check; bncClientCertificateChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.self-away] last-client away policy and wire behavior");
     foreach (check; selfAwayPolicyChecks()) ok(check.name, check.passed);
     string[] selfAwayWire;
@@ -410,6 +420,10 @@ void main() {
     string[] capacityWire;
     foreach (check; membershipRecoveryWireChecks(capacityWire)) ok(check.name, check.passed);
     foreach (line; capacityWire) stderr.writeln("    capacity wire> ", line);
+    stderr.writeln("\n[connection.automation] owning-engine channel automation");
+    string[] bncAutomationWire;
+    foreach (check; bncAutomationWireChecks(bncAutomationWire)) ok(check.name, check.passed);
+    foreach (line; bncAutomationWire) stderr.writeln("    automation wire> ", line);
     checkAwayLeaseScript();
     checkRegistrationUnderSaturation();
     historySnapshotRegressionChecks();
@@ -417,7 +431,9 @@ void main() {
     channelIntentRegressionChecks();
     runBncOwnershipProtocolChecks();
     stderr.writeln("\n[", passed, " passed, ", failed, " failed]");
-    if (failed > 0) core.stdc.stdlib.exit(1);
+    // Fixture clients still hold sockets. The runtime's final collection would
+    // close them after the event driver is gone and crash a passing run.
+    core.stdc.stdlib.exit(failed > 0 ? 1 : 0);
 }
 
 import core.stdc.stdlib;

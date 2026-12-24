@@ -198,10 +198,24 @@ private HolderEntry restorationEntry(HolderClient holder, HolderEntry entry) {
 
 /// Refresh on initial/re-registration and heartbeat: an older or unavailable
 /// holder must withdraw native capability rather than retain stale claims.
+int holderCertIdentityVersion(HolderClient holder) {
+    try {
+        if (holder is null) return 0;
+        return holder.certificateCapable() ? 1 : 0;
+    } catch (Exception) return 0;
+}
+
+/// Refresh on initial/re-registration and heartbeat: an older or unavailable
+/// holder must withdraw native capability rather than retain stale claims.
+/// The client-certificate version is separate from every ZNC version: it is
+/// recomputed from the live holder every refresh, never retained across a
+/// holder replacement, and never falls back to a stale capable claim.
 void refreshRoutingCapabilities(ref EngineContext ctx, bool publish = false) {
     import vibe.data.json : Json;
     ctx.localServer.routingPolicyVersion = 1;
     ctx.localServer.zncStatusConfigVersion = 1;
+    ctx.localServer.zncHostedConfigVersion = 1;
+    ctx.localServer.certIdentityVersion = holderCertIdentityVersion(ctx.holder);
     ctx.localServer.supportedRoutes = supportedRoutingRoutes(ctx.holder, ctx.localServer.ipv6Prefix);
     if (!publish) return;
     auto routes = Json.emptyArray;
@@ -210,6 +224,8 @@ void refreshRoutingCapabilities(ref EngineContext ctx, bool publish = false) {
     const key = RedisKeys.server(ctx.localServer.serverId);
     db.hset(key, "routingPolicyVersion", "1");
     db.hset(key, "zncStatusConfigVersion", "1");
+    db.hset(key, "zncHostedConfigVersion", "1");
+    db.hset(key, "certIdentityVersion", ctx.localServer.certIdentityVersion.to!string);
     db.hset(key, "supportedRoutes", routes.toString());
     db.hset(key, "ipv6Prefix", ctx.localServer.ipv6Prefix);
 }
@@ -391,6 +407,8 @@ EngineContext bootstrapEngine() {
     localServer.isHealthy = true;
     localServer.routingPolicyVersion = 1;
     localServer.zncStatusConfigVersion = 1;
+    localServer.zncHostedConfigVersion = 1;
+    localServer.certIdentityVersion = holderCertIdentityVersion(holder);
     localServer.lastHeartbeat = Clock.currTime.toUnixTime!long * 1000;
     localServer.bufferOffset = 0; // Registry will set proper offset
     auto bi = buildInfo();

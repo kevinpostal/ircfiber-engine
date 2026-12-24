@@ -6,14 +6,16 @@ import ircfiber.storage.redis : RedisStorage;
 import vibe.data.json : Json, parseJsonString;
 import vibe.core.core : yield;
 import std.uuid : randomUUID, parseUUID;
-import std.string : split, join, indexOf, startsWith;
+import std.string : split, join, indexOf, startsWith, strip, stripLeft;
 import std.algorithm : sort;
 import std.conv : to;
 
-/// UUID routing, never a downstream label. The deadline is fixed at acceptance.
+/// UUID routing, never a downstream label. The deadline is fixed at acceptance;
+/// only the rows of a legacy reply extend it.
 struct BncCommandOwner {
     string session, binding, request;
     long deadlineMs;
+    bool legacy;
 }
 
 /// Admitted but not emitted paced traffic, retained only with its original socket.
@@ -25,6 +27,9 @@ struct BncPendingWrite {
     long acceptedAtMs;
     /// Ownership of a queued registration AWAY resend only; never inferred from its text.
     string awayResendSource;
+    // Ephemeral effects are cancelled at a socket or settings boundary, never snapshotted.
+    bool fromModule;
+    uint networkRevision, accountRevision;
 }
 
 struct MonitorStatus {
@@ -47,6 +52,11 @@ struct BncEngineHooks {
     void delegate(string) write;
     void delegate(IRCRawEvent) emit;
     void delegate(string) warning;
+    /// True while an untracked confusable read (an emitted but unanswered
+    /// WHO/WHOIS/NAMES/LIST, engine channel list, or recent WHO probe) is
+    /// in flight. Legacy private queries wait on it; unowned confusables
+    /// wait on an active legacy op. Null means none in flight.
+    bool delegate() confusableInflight;
 }
 
 private struct Operation {
@@ -66,6 +76,32 @@ private struct OwnedGroup {
     bool[string] dispatched;
     size_t remaining;
 }
+/// One unlabeled private query on an upstream without labeled-response.
+/// The internal command label is the operation id only and is never
+/// emitted on the legacy wire.
+private struct LegacyPrivateOp {
+    BncCommandOwner owner;
+    string operation, command, target, wire, epoch, dispatchEpoch;
+    string[] targets;
+    long sentAtMs, seq;
+    bool sent, terminal;
+}
+/// Targets of failed private work that never saw its terminator: late
+/// replies stay swallowed (never fanned out to any client) until the
+/// terminator arrives, the physical socket goes away or the reply has been
+/// silent for LEGACY_QUARANTINE_MS. Reissues are refused explicitly while
+/// attribution is ambiguous. Some servers never finish a reply, and every
+/// other query of the network waits for this one.
+private struct LegacyQuarantine {
+    string command;
+    string[] folds;
+    long untilMs;
+}
+private enum long LEGACY_QUARANTINE_MS = 60_000;
+/// Each row gives its query this long for the next one, up to a total. A
+/// LIST of a large network takes longer than a request normally may.
+private enum long LEGACY_ROW_MS = 30_000;
+private enum long LEGACY_READ_MAX_MS = 5 * 60_000;
 private struct MonitorLease {
     string binding;
     long revision, expiresAtMs, seq;
@@ -90,6 +126,10 @@ final class BncEngineState {
     private bool busy;
     private string[] reportedWebRejection;
     private BncPendingWrite[string] retainedWrites;
+    private LegacyPrivateOp[string] legacyOps;
+    private string[] legacyOrder;
+    private string legacyActiveOp;
+    private LegacyQuarantine[] legacyQuarantine;
 
     this(RedisStorage redis, string network, string nid, string uid,
             string serverId, BncEngineHooks hooks) {
@@ -315,6 +355,518 @@ final class BncEngineState {
         return label;
     }
 
+    // ── Legacy (unlabeled) private queries ──────────────────────────
+    // Upstreams without labeled-response cannot tag replies, so the six
+    // confusable queries (WHO, WHOIS, WHOWAS, NAMES, LIST, USERHOST) from
+    // every issuer share one wire slot: at most one is emitted while
+    // another confusable read is in flight, and unowned confusables wait
+    // while a private one is outstanding. Matching replies route
+    // privately to the originating session and binding; nothing leaks to
+    // another client, and private replies never mutate authoritative
+    // engine state (the engine's own sweeps maintain roster/identity).
+
+    private enum LEGACY_MAX_OPS = 64;
+    private enum LEGACY_MAX_TARGETS = 64;
+
+    static bool isLegacyCommand(string command) {
+        import std.uni : toUpper;
+        switch (command.toUpper()) {
+            case "WHO": case "WHOIS": case "WHOWAS":
+            case "NAMES": case "LIST": case "USERHOST": return true;
+            default: return false;
+        }
+    }
+
+    private static string stripWireTags(string wire) {
+        if (!wire.startsWith("@")) return wire;
+        const space = wire.indexOf(' ');
+        if (space < 0) return "";
+        return wire[space + 1 .. $].stripLeft();
+    }
+
+    static string legacyCommandOf(string wire) {
+        import std.uni : toUpper;
+        auto stripped = stripWireTags(wire);
+        const space = stripped.indexOf(' ');
+        const command = space < 0 ? stripped : stripped[0 .. space];
+        return isLegacyCommand(command) ? command.toUpper() : "";
+    }
+
+    private static bool wireHasBncLabel(string wire) {
+        if (!wire.startsWith("@")) return false;
+        const space = wire.indexOf(' ');
+        if (space < 0) return false;
+        foreach (tag; wire[1 .. space].split(";"))
+            if (tag.startsWith("label=bnc-")) return true;
+        return false;
+    }
+
+    private string foldLegacy(string s) {
+        return h.fold is null ? s : h.fold(s);
+    }
+
+    bool isLegacyOperation(string operation) {
+        return (operation in legacyOps) !is null;
+    }
+
+    bool legacyReading() const nothrow { return legacyActiveOp.length || legacyQuarantine.length; }
+
+    private bool quarantined(long nowMs) {
+        if (legacyQuarantine.length && nowMs >= legacyQuarantine[0].untilMs) legacyQuarantine = null;
+        return legacyQuarantine.length != 0;
+    }
+
+    /// Register one legacy private query. Admission only: the caller
+    /// queues the wire on the paced lane, and drain emits it via
+    /// gatePacedEntry + writeLegacyOwned through the single shared gate.
+    bool enqueueLegacy(BncCommandOwner owner, string operation, string wire,
+            string epoch, long nowMs) {
+        if (!validOwner(owner) || !operation.startsWith("bnc-") || !uuid(operation[4 .. $])) {
+            reject(owner, "INVALID_COMMAND", "Invalid private operation", operation, epoch);
+            return false;
+        }
+        if (operation in legacyOps) return true; // already admitted; paced entry still draining
+        const stripped = stripWireTags(wire).strip();
+        const command = legacyCommandOf(stripped);
+        if (!command.length || wireHasBncLabel(wire)) {
+            reject(owner, "INVALID_COMMAND", "Invalid private query", operation, epoch);
+            return false;
+        }
+        if (!epoch.length || epoch != h.epoch()) {
+            reject(owner, "STALE_EPOCH", "Upstream connection changed", operation, epoch);
+            return false;
+        }
+        if (owner.deadlineMs <= nowMs) {
+            reject(owner, "RESPONSE_TIMEOUT", "Upstream response timed out", operation, epoch);
+            return false;
+        }
+        if (!h.connected()) {
+            reject(owner, "UPSTREAM_UNAVAILABLE", "No connected upstream", operation, epoch);
+            return false;
+        }
+        if (h.labeled()) {
+            reject(owner, "LABELED_RESPONSE_UNAVAILABLE",
+                "Upstream supports labeled responses", operation, epoch);
+            return false;
+        }
+        if (legacyOps.length >= LEGACY_MAX_OPS) {
+            reject(owner, "TOO_MANY_PENDING", "Too many outstanding private requests", operation, epoch);
+            return false;
+        }
+        const space = stripped.indexOf(' ');
+        const args = space < 0 ? "" : stripped[space + 1 .. $].strip();
+        string target = "*";
+        string[] targets;
+        if (command == "WHOIS") {
+            // Optional server prefix: the target is the last token, comma-separated.
+            auto parts = args.split();
+            const last = parts.length ? parts[$ - 1] : "";
+            foreach (nick; last.split(",")) if (nick.length) targets ~= nick;
+            if (!targets.length || targets.length > LEGACY_MAX_TARGETS) {
+                reject(owner, "INVALID_COMMAND", "Invalid private query", operation, epoch);
+                return false;
+            }
+            target = targets[0]; targets = targets[1 .. $];
+        } else if (command == "WHOWAS") {
+            // Unlike WHOIS the nick is the FIRST argument: `WHOWAS nick [count [server]]`.
+            auto parts = args.split();
+            const first = parts.length ? parts[0] : "";
+            foreach (nick; first.split(",")) if (nick.length) targets ~= nick;
+            if (!targets.length || targets.length > LEGACY_MAX_TARGETS) {
+                reject(owner, "INVALID_COMMAND", "Invalid private query", operation, epoch);
+                return false;
+            }
+            target = targets[0]; targets = targets[1 .. $];
+        } else if (command == "USERHOST") {
+            foreach (nick; args.split()) if (nick.length) targets ~= nick;
+            if (!targets.length || targets.length > LEGACY_MAX_TARGETS) {
+                reject(owner, "INVALID_COMMAND", "Invalid private query", operation, epoch);
+                return false;
+            }
+            target = targets[0]; targets = targets[1 .. $];
+        } else if (command == "NAMES") {
+            // A bare NAMES fans out per visible channel with no single
+            // terminator to attribute: refuse explicitly, never swallow.
+            if (!args.length) {
+                reject(owner, "INVALID_COMMAND", "Invalid private query", operation, epoch);
+                return false;
+            }
+            foreach (chan; args.split(",")) if (chan.length) targets ~= chan;
+            if (!targets.length || targets.length > LEGACY_MAX_TARGETS) {
+                reject(owner, "INVALID_COMMAND", "Invalid private query", operation, epoch);
+                return false;
+            }
+            target = targets[0]; targets = targets[1 .. $];
+        } else if (command == "WHO") {
+            if (args.length) target = args.split()[0];
+        } else if (command == "LIST") {
+            target = args.length ? args.split(",")[0] : "";
+        }
+        if (quarantined(nowMs)) {
+            reject(owner, "TRY_AGAIN",
+                "Upstream is still answering a previous private query; try again shortly",
+                operation, epoch);
+            return false;
+        }
+        LegacyPrivateOp op;
+        op.owner = owner; op.operation = operation; op.command = command;
+        op.target = target; op.targets = targets; op.wire = stripped;
+        op.epoch = epoch;
+        legacyOps[operation] = op;
+        legacyOrder ~= operation;
+        return true;
+    }
+
+    /// Gate one paced entry BEFORE it leaves: 0 emits, 1 waits for the
+    /// confusable slot, 2 drops a terminal leftover (its failure was
+    /// already published) so it never reaches a new socket.
+    int gatePacedEntry(string line, bool owned, string wireLabel, long nowMs) {
+        const late = quarantined(nowMs);
+        if (!owned || !wireLabel.length) {
+            if (legacyReading && legacyCommandOf(line).length) return late ? 2 : 1;
+            return 0;
+        }
+        auto op = wireLabel in legacyOps;
+        if (op is null) return 0; // labeled path owns its own admission
+        if (op.terminal) {
+            legacyOps.remove(wireLabel);
+            retainedWrites.remove(wireLabel);
+            return 2;
+        }
+        if (legacyActiveOp.length || late) return 1;
+        if (h.confusableInflight !is null && h.confusableInflight()) return 1;
+        return 0;
+    }
+
+    /// Emit one gated legacy query with NO wire label. Returns the
+    /// operation id, or "" after publishing the failure. A second
+    /// concurrent emission is refused without emitting: the gate owns
+    /// serialization, this is only the fail-closed backstop.
+    string writeLegacyOwned(string wire, BncCommandOwner owner, long nowMs,
+            string expectedEpoch, string operation) {
+        auto op = operation in legacyOps;
+        if (op is null || op.owner != owner || op.terminal) return "";
+        if (legacyActiveOp.length) {
+            failLegacyOp(*op, "INVALID_RESPONSE", "Malformed upstream response batch", nowMs);
+            return "";
+        }
+        if (expectedEpoch != h.epoch()) {
+            bool retained = false;
+            if (auto saved = operation in retainedWrites)
+                retained = saved.line == wire && saved.owner == owner && saved.epoch == expectedEpoch;
+            if (!retained) {
+                failLegacyOp(*op, "STALE_EPOCH", "Upstream connection changed", nowMs);
+                return "";
+            }
+            retainedWrites.remove(operation);
+        }
+        if (owner.deadlineMs <= nowMs) {
+            failLegacyOp(*op, "RESPONSE_TIMEOUT", "Upstream response timed out", nowMs);
+            return "";
+        }
+        if (!h.connected() || !h.epoch().length) {
+            failLegacyOp(*op, "UPSTREAM_UNAVAILABLE", "No connected upstream", nowMs);
+            return "";
+        }
+        if (h.labeled()) {
+            failLegacyOp(*op, "LABELED_RESPONSE_UNAVAILABLE",
+                "Upstream supports labeled responses", nowMs);
+            return "";
+        }
+        op.sent = true; op.sentAtMs = nowMs; op.dispatchEpoch = h.epoch();
+        legacyActiveOp = operation;
+        try h.write(wire);
+        catch (Exception) {
+            failLegacyOp(*op, "UPSTREAM_UNAVAILABLE", "No connected upstream", nowMs);
+            return "";
+        }
+        return operation;
+    }
+
+    /// True only for the stripped wire of the currently emitted legacy
+    /// query, so the transport boundary can keep it out of WHO/LIST
+    /// tracking while the reply path below still attributes it privately.
+    bool isLegacyWire(string commandLine) {
+        if (!legacyActiveOp.length) return false;
+        auto op = legacyActiveOp in legacyOps;
+        return op !is null && op.sent && !op.terminal && op.wire == commandLine;
+    }
+
+    /// Match one inbound line against the active legacy op. True means
+    /// privately consumed: forwarded via the standard private envelope
+    /// and never fanned out. With no active op only quarantined late
+    /// replies are swallowed; anything else flows through untouched.
+    bool observeLegacyResponse()(auto ref IRCRawEvent e, long nowMs) {
+        // With no active op a matching late reply is quarantined work, not
+        // an unowned answer: swallow it so neither the requester nor any
+        // other device sees it. Anything else flows through untouched.
+        if (quarantined(nowMs)) return quarantineSwallows(e, nowMs);
+        if (!legacyActiveOp.length) return false;
+        if (legacyOps[legacyActiveOp].owner.deadlineMs <= nowMs) {
+            expireLegacy(nowMs);
+            return legacyQuarantine.length && quarantineSwallows(e, nowMs);
+        }
+        auto op = legacyActiveOp in legacyOps;
+        if (op is null || !op.sent || op.terminal) {
+            legacyActiveOp = "";
+            return false;
+        }
+        bool terminalNow;
+        if (!legacyCaptures(*op, e, terminalNow)) return false;
+        Operation tmp;
+        tmp.owner = op.owner; tmp.id = op.operation; tmp.epoch = op.epoch; tmp.seq = op.seq;
+        line(tmp, e);
+        e.bncSession = op.owner.session; e.bncBinding = op.owner.binding; e.bncRequest = op.owner.request;
+        op.seq = tmp.seq;
+        const alive = nowMs + LEGACY_ROW_MS, last = op.sentAtMs + LEGACY_READ_MAX_MS;
+        if (alive > op.owner.deadlineMs) op.owner.deadlineMs = alive < last ? alive : last;
+        if (terminalNow) completeLegacyOp(*op);
+        return true;
+    }
+
+    void expireLegacy(long nowMs) {
+        quarantined(nowMs);
+        foreach (key; legacyOrder) {
+            auto op = key in legacyOps;
+            if (op is null || op.terminal) continue;
+            if (op.owner.deadlineMs <= nowMs)
+                failLegacyOp(*op, "RESPONSE_TIMEOUT", "Upstream response timed out", nowMs);
+            else if (!h.connected() || (op.sent && op.dispatchEpoch != h.epoch()))
+                failLegacyOp(*op, "UPSTREAM_UNAVAILABLE", "No connected upstream", nowMs);
+            else if (h.labeled())
+                failLegacyOp(*op, "LABELED_RESPONSE_UNAVAILABLE",
+                    "Upstream supports labeled responses", nowMs);
+        }
+        size_t kept;
+        foreach (key; legacyOrder) if (key in legacyOps) legacyOrder[kept++] = key;
+        legacyOrder.length = kept;
+    }
+
+    void failLegacyAll(string code, string text, long nowMs) {
+        foreach (key; legacyOrder) {
+            auto op = key in legacyOps;
+            if (op is null || op.terminal) continue;
+            Operation tmp;
+            tmp.owner = op.owner; tmp.id = op.operation; tmp.epoch = op.epoch; tmp.seq = op.seq;
+            fail(tmp, code, text);
+            op.terminal = true;
+        }
+        if (legacyActiveOp.length) legacyActiveOp = "";
+        // The socket is gone and the paced lane is filtered on reset, so
+        // no terminal leftover can reference these operations afterwards.
+        // A new physical socket cannot deliver the old replies either, so
+        // the quarantine goes with it; retained adoption instead restores
+        // quarantine from the snapshot.
+        foreach (key; legacyOps.keys) legacyOps.remove(key);
+        legacyOrder = null;
+        legacyQuarantine = null;
+    }
+
+    /// The paced lane was full after admission: publish the failure and
+    /// release the slot for a query that never left.
+    void failLegacyQueued(string operation, string code, string text) {
+        auto op = operation in legacyOps;
+        if (op is null || op.terminal || op.sent) return;
+        Operation tmp;
+        tmp.owner = op.owner; tmp.id = op.operation; tmp.epoch = op.epoch; tmp.seq = op.seq;
+        fail(tmp, code, text);
+        legacyOps.remove(operation);
+    }
+
+    private void failLegacyOp(ref LegacyPrivateOp op, string code, string text, long nowMs) {
+        if (op.terminal) return;
+        Operation tmp;
+        tmp.owner = op.owner; tmp.id = op.operation; tmp.epoch = op.epoch; tmp.seq = op.seq;
+        fail(tmp, code, text);
+        op.seq = tmp.seq; op.terminal = true;
+        if (legacyActiveOp == op.operation) legacyActiveOp = "";
+        // Only work that reached the wire can still be answered late: hold
+        // its targets until the terminator arrives or the socket goes away.
+        // Queued leftovers never left, so they stay only for the gate drop.
+        if (op.sent) {
+            legacyQuarantine ~= LegacyQuarantine(op.command, legacyFolds(op), nowMs + LEGACY_QUARANTINE_MS);
+            legacyOps.remove(op.operation);
+        }
+    }
+
+    private void completeLegacyOp(ref LegacyPrivateOp op) {
+        Operation tmp;
+        tmp.owner = op.owner; tmp.id = op.operation; tmp.epoch = op.epoch; tmp.seq = op.seq;
+        complete(tmp);
+        op.terminal = true;
+        if (legacyActiveOp == op.operation) legacyActiveOp = "";
+        legacyOps.remove(op.operation);
+    }
+
+    /// Swallow late replies of failed (quarantined) work so neither the
+    /// requester nor any other device sees them. A matching terminator
+    /// settles that target and lifts its quarantine; anything else flows
+    /// through untouched so engine sweeps keep their state.
+    private bool quarantineSwallows(ref IRCRawEvent e, long nowMs) {
+        // A single unresolved stream owns the slot until the terminator.
+        // Reuse the live matcher, including multi-target advancement.
+        auto q = &legacyQuarantine[0];
+        LegacyPrivateOp op;
+        op.command = q.command;
+        op.target = q.folds[0];
+        op.targets = q.folds[1 .. $];
+        bool terminal;
+        if (!legacyCaptures(op, e, terminal)) return false;
+        if (terminal) legacyQuarantine = null;
+        else {
+            q.untilMs = nowMs + LEGACY_QUARANTINE_MS;
+            if (op.targets.length + 1 < q.folds.length) q.folds = legacyFolds(op);
+        }
+        return true;
+    }
+
+    private string[] legacyFolds(ref LegacyPrivateOp op) {
+        string[] folds = [foldLegacy(op.target)];
+        foreach (t; op.targets) folds ~= foldLegacy(t);
+        return folds;
+    }
+
+    private bool legacyTargetHit(ref LegacyPrivateOp op, string v) {
+        if (!v.length) return false;
+        const f = foldLegacy(v);
+        if (f == foldLegacy(op.target)) return true;
+        foreach (t; op.targets) if (f == foldLegacy(t)) return true;
+        return false;
+    }
+
+    private void legacyConsumeTarget(ref LegacyPrivateOp op, string raw) {
+        const f = foldLegacy(raw);
+        if (f == foldLegacy(op.target)) {
+            if (op.targets.length) {
+                op.target = op.targets[0];
+                op.targets = op.targets[1 .. $];
+            } else op.target = "";
+            return;
+        }
+        size_t keep;
+        foreach (t; op.targets)
+            if (foldLegacy(t) != f) op.targets[keep++] = t;
+        op.targets.length = keep;
+    }
+
+    private bool legacyHasTargets(ref LegacyPrivateOp op) {
+        return op.target.length != 0 || op.targets.length != 0;
+    }
+
+    private bool legacyCaptures(ref LegacyPrivateOp op, ref IRCRawEvent e, out bool terminalNow) {
+        import std.uni : toUpper;
+        // Standard-reply shrouds for a private query stream as lines only.
+        if (e.command == "FAIL" || e.command == "WARN" || e.command == "NOTE") {
+            const outer = e.getParams();
+            if (!outer.length || outer[0].toUpper() != op.command) return false;
+            terminalNow = e.command == "FAIL";
+            return true;
+        }
+        const p = e.getParams();
+        bool commandHit(string v) { return v.toUpper() == op.command; }
+        switch (op.command) {
+            case "WHO":
+                if (e.command == "352" || e.command == "354") {
+                    if (p.length < 6) return false;
+                    return legacyTargetHit(op, p[1]) || legacyTargetHit(op, p[5])
+                        || foldLegacy(op.target) == "*";
+                }
+                if (e.command == "315")
+                    return (terminalNow = p.length > 1 && legacyTargetHit(op, p[1]));
+                if ((e.command == "403" || e.command == "263" || e.command == "421" || e.command == "461")
+                        && p.length > 1 && (legacyTargetHit(op, p[1]) || commandHit(p[1])))
+                    return (terminalNow = true);
+                return false;
+            case "WHOIS":
+                switch (e.command) {
+                    case "311": case "312": case "313": case "317":
+                    case "319": case "320": case "330": case "301": case "671":
+                        return p.length > 1 && legacyTargetHit(op, p[1]);
+                    case "401":
+                        // No such nick is still an answer line; 318 ends it.
+                        return p.length > 1 && legacyTargetHit(op, p[1]);
+                    case "318":
+                        if (p.length > 1 && legacyTargetHit(op, p[1])) {
+                            legacyConsumeTarget(op, p[1]);
+                            terminalNow = !legacyHasTargets(op);
+                            return true;
+                        }
+                        return false;
+                    case "263": case "421": case "461":
+                        if (p.length > 1 && commandHit(p[1])) {
+                            terminalNow = true;
+                            return true;
+                        }
+                        return false;
+                    default: return false;
+                }
+            case "WHOWAS":
+                switch (e.command) {
+                    case "314": case "312":
+                        return p.length > 1 && legacyTargetHit(op, p[1]);
+                    case "406":
+                        return p.length > 1 && legacyTargetHit(op, p[1]);
+                    case "369":
+                        if (p.length > 1 && legacyTargetHit(op, p[1])) {
+                            legacyConsumeTarget(op, p[1]);
+                            terminalNow = !legacyHasTargets(op);
+                            return true;
+                        }
+                        return false;
+                    case "263": case "421": case "461":
+                        if (p.length > 1 && commandHit(p[1])) {
+                            terminalNow = true;
+                            return true;
+                        }
+                        return false;
+                    default: return false;
+                }
+            case "NAMES":
+                if (e.command == "353")
+                    return p.length > 2 && legacyTargetHit(op, p[2]);
+                if (e.command == "366") {
+                    if (p.length < 2) return false;
+                    bool hit;
+                    foreach (chan; p[1].split(","))
+                        if (legacyTargetHit(op, chan)) {
+                            legacyConsumeTarget(op, chan);
+                            hit = true;
+                        }
+                    if (hit) terminalNow = !legacyHasTargets(op);
+                    return hit;
+                }
+                if (e.command == "403" && p.length > 1 && legacyTargetHit(op, p[1])) {
+                    legacyConsumeTarget(op, p[1]);
+                    terminalNow = !legacyHasTargets(op);
+                    return true;
+                }
+                return false;
+            case "LIST":
+                if (e.command == "321" || e.command == "322") return true;
+                if (e.command == "323" || e.command == "416") {
+                    terminalNow = true;
+                    return true;
+                }
+                if ((e.command == "263" || e.command == "421" || e.command == "461")
+                        && p.length > 1 && commandHit(p[1])) {
+                    terminalNow = true;
+                    return true;
+                }
+                return false;
+            case "USERHOST":
+                if (e.command == "302") {
+                    terminalNow = true;
+                    return true;
+                }
+                if (e.command == "461" && p.length > 1 && commandHit(p[1])) {
+                    terminalNow = true;
+                    return true;
+                }
+                return false;
+            default: return false;
+        }
+    }
+
     /// Observe BEFORE semantic early returns, AFTER sensitive services interception.
     /// true means private query/control output: do not fold or broadcast it.
     bool observeResponse(ref IRCRawEvent e, bool historical = false) {
@@ -413,6 +965,7 @@ final class BncEngineState {
     }
 
     void expireOperations(long nowMs) {
+        expireLegacy(nowMs);
         foreach (ref g; groups) if (!g.response.terminal) {
             if (g.response.owner.deadlineMs <= nowMs)
                 fail(g.response, "RESPONSE_TIMEOUT", "Upstream response timed out");
@@ -448,6 +1001,7 @@ final class BncEngineState {
         expireBncMonitorSessions(nowMs);
     }
     void newSocket(long nowMs) {
+        failLegacyAll("UPSTREAM_UNAVAILABLE", "No connected upstream", nowMs);
         foreach (ref g; groups) if (!g.response.terminal)
             fail(g.response, "UPSTREAM_UNAVAILABLE", "No connected upstream");
         foreach (ref op; operations) if (!op.terminal)
@@ -866,6 +1420,29 @@ final class BncEngineState {
             v["operation"] = b.operation; v["quarantined"] = b.quarantined; bs[key] = v;
         }
         j["batches"] = bs;
+        auto legacy = Json.emptyArray;
+        foreach (key; legacyOrder) {
+            auto op = key in legacyOps;
+            if (op is null) continue;
+            auto v = Json.emptyObject;
+            v["sid"] = op.owner.session; v["binding"] = op.owner.binding;
+            v["request"] = op.owner.request; v["deadlineMs"] = op.owner.deadlineMs;
+            v["operation"] = op.operation; v["command"] = op.command;
+            v["target"] = op.target; v["targets"] = strings(op.targets);
+            v["wire"] = op.wire; v["epoch"] = op.epoch;
+            v["sentAtMs"] = op.sentAtMs; v["sent"] = op.sent;
+            v["seq"] = op.seq; v["terminal"] = op.terminal;
+            legacy ~= v;
+        }
+        j["legacy"] = legacy;
+        j["legacyActive"] = legacyActiveOp;
+        auto legacyQuarantineJson = Json.emptyArray;
+        foreach (q; legacyQuarantine) {
+            auto v = Json.emptyObject;
+            v["command"] = q.command; v["folds"] = strings(q.folds); v["untilMs"] = q.untilMs;
+            legacyQuarantineJson ~= v;
+        }
+        j["legacyQuarantine"] = legacyQuarantineJson;
         auto ls = Json.emptyObject;
         foreach (sid, l; leases) { auto v = leaseJson(l); v["seq"] = l.seq; ls[sid] = v; }
         j["leases"] = ls;
@@ -952,6 +1529,65 @@ final class BncEngineState {
                 if (!ancestor.operation.startsWith("bnc-")) batch.parent = "";
         foreach (key; nextBatches.keys)
             if (!nextBatches[key].operation.startsWith("bnc-")) nextBatches.remove(key);
+        if (j["legacy"].type != Json.Type.undefined) {
+            LegacyPrivateOp[string] nextLegacy;
+            string[] nextOrder;
+            foreach (Json v; j["legacy"]) {
+                LegacyPrivateOp op;
+                op.owner = BncCommandOwner(v["sid"].get!string, v["binding"].get!string,
+                    v["request"].get!string, v["deadlineMs"].get!long);
+                if (!validOwner(op.owner)) throw new Exception("invalid BNC legacy owner");
+                op.operation = v["operation"].get!string;
+                if (!op.operation.startsWith("bnc-") || !uuid(op.operation[4 .. $])
+                        || (op.operation in nextLegacy) !is null)
+                    throw new Exception("invalid BNC legacy operation");
+                op.command = v["command"].get!string;
+                if (!isLegacyCommand(op.command)) throw new Exception("invalid BNC legacy command");
+                op.target = v["target"].get!string;
+                op.targets = stringArray(v["targets"]);
+                if (op.targets.length > 64) throw new Exception("invalid BNC legacy targets");
+                op.wire = v["wire"].get!string;
+                if (legacyCommandOf(op.wire) != op.command)
+                    throw new Exception("invalid BNC legacy wire");
+                op.epoch = v["epoch"].get!string;
+                if (!op.epoch.length) throw new Exception("invalid BNC legacy epoch");
+                op.sentAtMs = v["sentAtMs"].get!long;
+                op.sent = v["sent"].get!bool;
+                op.seq = v["seq"].get!long;
+                op.terminal = v["terminal"].get!bool;
+                // Re-fenced to this socket's reading; the accepted epoch is
+                // preserved for matching the private envelopes.
+                op.dispatchEpoch = h.epoch();
+                nextLegacy[op.operation] = op;
+                nextOrder ~= op.operation;
+                if (nextOrder.length > 64) throw new Exception("too many BNC legacy operations");
+            }
+            string active;
+            if (j["legacyActive"].type == Json.Type.string) active = j["legacyActive"].get!string;
+            if (active.length) {
+                auto a = active in nextLegacy;
+                if (a is null || !a.sent || a.terminal)
+                    throw new Exception("invalid BNC legacy active operation");
+            } else {
+                foreach (key, ref op; nextLegacy)
+                    if (op.sent && !op.terminal)
+                        throw new Exception("missing BNC legacy active operation");
+            }
+            legacyOps = nextLegacy;
+            legacyOrder = nextOrder;
+            legacyActiveOp = active;
+            legacyQuarantine = null;
+            if (j["legacyQuarantine"].type != Json.Type.undefined) {
+                foreach (Json v; j["legacyQuarantine"]) {
+                    if (active.length || legacyQuarantine.length)
+                        throw new Exception("too many BNC legacy quarantines");
+                    auto folds = stringArray(v["folds"]);
+                    if (!isLegacyCommand(v["command"].get!string) || !folds.length || folds.length > LEGACY_MAX_TARGETS)
+                        throw new Exception("invalid BNC legacy quarantine");
+                    legacyQuarantine ~= LegacyQuarantine(v["command"].get!string, folds, v["untilMs"].get!long);
+                }
+            }
+        }
         foreach (string sid, Json v; j["leases"]) {
             auto l = decodeLease(v.toString()); l.seq = v["seq"].get!long; leases[sid] = l;
         }
@@ -1112,6 +1748,279 @@ void runBncOwnershipProtocolChecks() {
     failed.reject(owner, "UPSTREAM_UNAVAILABLE", "No connected upstream", failedLabel, epoch);
     assert(replies.length == failedReplies, "existing operation rejection must be exactly once");
     failed.newSocket(2); // A no-MONITOR-backend protocol harness is valid.
+
+    // ── Legacy (unlabeled) private queries ──────────────────────────
+    hooks.labeled = () => false;
+    hooks.write = (string s) { writes ~= s; };
+    hooks.confusableInflight = () => false;
+    BncCommandOwner newLegacyOwner(long deadline) {
+        return BncCommandOwner(randomUUID().toString(), randomUUID().toString(),
+            randomUUID().toString(), deadline);
+    }
+    auto lstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+    auto lowner = newLegacyOwner(60_000);
+    const lepoch = epoch;
+    const lop = "bnc-" ~ randomUUID().toString();
+    const legacyBase = writes.length;
+    assert(lstate.enqueueLegacy(lowner, lop, "WHO #test", lepoch, 1));
+    assert(writes.length == legacyBase, "admission must not write; drain emits");
+    assert(lstate.gatePacedEntry("WHO #test", true, lop, 1) == 0);
+    assert(lstate.writeLegacyOwned("WHO #test", lowner, 1, lepoch, lop) == lop);
+    assert(writes.length == legacyBase + 1 && writes[$ - 1] == "WHO #test",
+        "legacy wires carry no label");
+    assert(lstate.isLegacyWire("WHO #test") && !lstate.isLegacyWire("WHO #other"));
+    // A second confusable query waits while the first is outstanding, and
+    // unowned confusables wait while a private one is active.
+    auto lowner2 = newLegacyOwner(60_000);
+    const lop2 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner2, lop2, "WHOIS bob", lepoch, 1));
+    assert(lstate.gatePacedEntry("WHOIS bob", true, lop2, 1) == 1);
+    assert(lstate.gatePacedEntry("WHO #test", false, "", 1) == 1,
+        "unowned confusables wait on an active private op");
+    assert(lstate.gatePacedEntry("PRIVMSG #test :hi", false, "", 1) == 0);
+    const rbase = replies.length;
+    assert(lstate.observeLegacyResponse(event("352",
+        ["me", "#test", "ident", "host", "server", "nick", "H", "0 Nick"]), 1));
+    assert(replies.length == rbase + 1 && replies[rbase]["kind"].get!string == "line"
+        && replies[rbase]["line"]["command"].get!string == "352"
+        && replies[rbase]["operation"].get!string == lop
+        && replies[rbase]["epoch"].get!string == lepoch);
+    // Another channel's rows are not ours: normal handling keeps them.
+    assert(!lstate.observeLegacyResponse(event("352",
+        ["me", "#other", "u", "h", "s", "n", "H", "0 x"]), 1));
+    assert(lstate.observeLegacyResponse(event("315", ["me", "#test"]), 1));
+    assert(replies[$ - 2]["kind"].get!string == "line"
+        && replies[$ - 2]["line"]["command"].get!string == "315");
+    assert(replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lop);
+    foreach (i, reply; replies[rbase .. $]) assert(reply["seq"].get!long == i + 1);
+    // The queued WHOIS emits once the slot frees; 401 is a line, 318 ends it.
+    assert(lstate.gatePacedEntry("WHOIS bob", true, lop2, 1) == 0);
+    assert(lstate.writeLegacyOwned("WHOIS bob", lowner2, 1, lepoch, lop2) == lop2);
+    const wstart = replies.length;
+    assert(lstate.observeLegacyResponse(event("401", ["me", "bob"]), 1));
+    assert(replies[$ - 1]["kind"].get!string == "line");
+    assert(lstate.observeLegacyResponse(event("311", ["me", "bob", "u", "h", "*", "Bob"]), 1));
+    assert(lstate.observeLegacyResponse(event("318", ["me", "bob"]), 1));
+    assert(replies[$ - 2]["line"]["command"].get!string == "318");
+    assert(replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lop2);
+    assert(replies.length == wstart + 4);
+    // Multi-target WHOIS completes only after every nick's terminator.
+    auto lowner3 = newLegacyOwner(60_000);
+    const lop3 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner3, lop3, "WHOIS alice,bob", lepoch, 1));
+    assert(lstate.writeLegacyOwned("WHOIS alice,bob", lowner3, 1, lepoch, lop3) == lop3);
+    const mstart = replies.length;
+    assert(lstate.observeLegacyResponse(event("401", ["me", "alice"]), 1));
+    assert(lstate.observeLegacyResponse(event("318", ["me", "alice"]), 1));
+    assert(replies.length == mstart + 2 && replies[$ - 1]["kind"].get!string == "line");
+    assert(lstate.observeLegacyResponse(event("311", ["me", "bob", "u", "h", "*", "Bob"]), 1));
+    assert(lstate.observeLegacyResponse(event("318", ["me", "bob"]), 1));
+    assert(replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lop3);
+    // NAMES captures only its own channel; LIST/USERHOST/403 terminate.
+    auto lowner4 = newLegacyOwner(60_000);
+    const lop4 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner4, lop4, "NAMES #test", lepoch, 1));
+    assert(lstate.writeLegacyOwned("NAMES #test", lowner4, 1, lepoch, lop4) == lop4);
+    assert(!lstate.observeLegacyResponse(event("353", ["me", "=", "#other", "a"]), 1));
+    const nstart = replies.length;
+    assert(lstate.observeLegacyResponse(event("353", ["me", "=", "#test", "a b"]), 1));
+    assert(lstate.observeLegacyResponse(event("366", ["me", "#test"]), 1));
+    assert(replies.length == nstart + 3);
+    assert(replies[nstart]["line"]["command"].get!string == "353");
+    assert(replies[nstart + 1]["line"]["command"].get!string == "366");
+    assert(replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lop4);
+    auto lowner5 = newLegacyOwner(60_000);
+    const lop5 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner5, lop5, "LIST", lepoch, 1));
+    assert(lstate.writeLegacyOwned("LIST", lowner5, 1, lepoch, lop5) == lop5);
+    const lstart = replies.length;
+    assert(lstate.observeLegacyResponse(event("321", ["me", "Channel", "Users"]), 1));
+    assert(lstate.observeLegacyResponse(event("322", ["me", "#test", "3", "topic"]), 1));
+    assert(lstate.observeLegacyResponse(event("323", ["me"]), 1));
+    assert(replies.length == lstart + 4 && replies[$ - 1]["kind"].get!string == "complete");
+    auto lowner6 = newLegacyOwner(60_000);
+    const lop6 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner6, lop6, "USERHOST bob", lepoch, 1));
+    assert(lstate.writeLegacyOwned("USERHOST bob", lowner6, 1, lepoch, lop6) == lop6);
+    const ustart = replies.length;
+    assert(lstate.observeLegacyResponse(event("302", ["me", "bob=+u@h"]), 1));
+    assert(replies.length == ustart + 2 && replies[$ - 1]["kind"].get!string == "complete");
+    auto lowner7 = newLegacyOwner(60_000);
+    const lop7 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner7, lop7, "WHO #missing", lepoch, 1));
+    assert(lstate.writeLegacyOwned("WHO #missing", lowner7, 1, lepoch, lop7) == lop7);
+    const fstart = replies.length;
+    assert(lstate.observeLegacyResponse(event("403", ["me", "#missing"]), 1));
+    assert(replies.length == fstart + 2 && replies[$ - 1]["kind"].get!string == "complete"
+        && replies[fstart]["line"]["command"].get!string == "403");
+    // Explicit labels, bare NAMES, malformed operations and labeled
+    // upstreams are refused explicitly, never emitted.
+    const rejStart = replies.length;
+    const rejBase = writes.length;
+    auto lowner8 = newLegacyOwner(60_000);
+    assert(!lstate.enqueueLegacy(lowner8, "bnc-" ~ randomUUID().toString(),
+        "@label=bnc-" ~ randomUUID().toString() ~ " WHO #test", lepoch, 1));
+    assert(!lstate.enqueueLegacy(lowner8, "bnc-" ~ randomUUID().toString(), "NAMES", lepoch, 1));
+    assert(!lstate.enqueueLegacy(lowner8, "not-an-op", "WHO #test", lepoch, 1));
+    assert(replies.length == rejStart + 3 && writes.length == rejBase
+        && replies[rejStart]["kind"].get!string == "error"
+        && replies[rejStart]["code"].get!string == "INVALID_COMMAND");
+    hooks.labeled = () => true;
+    auto lstateLabeled = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+    assert(!lstateLabeled.enqueueLegacy(newLegacyOwner(60_000),
+        "bnc-" ~ randomUUID().toString(), "WHO #test", lepoch, 1));
+    assert(replies[$ - 1]["code"].get!string == "LABELED_RESPONSE_UNAVAILABLE");
+    hooks.labeled = () => false;
+    // A timed-out op quarantines its target: late replies are swallowed so
+    // neither the requester nor any other device sees them, and a
+    // same-target reissue is refused until the late terminator settles it.
+    auto lowner9 = newLegacyOwner(70_000);
+    const lop9 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner9, lop9, "WHOWAS ghost", lepoch, 60_000));
+    assert(lstate.writeLegacyOwned("WHOWAS ghost", lowner9, 60_000, lepoch, lop9) == lop9);
+    const tstart = replies.length;
+    lstate.expireOperations(70_001);
+    assert(replies.length == tstart + 1 && replies[$ - 1]["kind"].get!string == "error"
+        && replies[$ - 1]["code"].get!string == "RESPONSE_TIMEOUT");
+    assert(lstate.observeLegacyResponse(event("314",
+        ["me", "ghost", "u", "h", "*", "Ghost"]), 70_002));
+    assert(replies.length == tstart + 1, "late rows stay invisible to every client");
+    auto lowner10 = newLegacyOwner(200_000);
+    const lop10 = "bnc-" ~ randomUUID().toString();
+    const qstart = replies.length;
+    assert(!lstate.enqueueLegacy(lowner10, lop10, "WHOWAS ghost", lepoch, 72_000));
+    assert(replies.length == qstart + 1 && replies[$ - 1]["kind"].get!string == "error"
+        && replies[$ - 1]["code"].get!string == "TRY_AGAIN");
+    assert(lstate.observeLegacyResponse(event("369", ["me", "ghost"]), 72_001));
+    assert(replies.length == qstart + 1, "the late terminator settles silently");
+    assert(lstate.enqueueLegacy(lowner10, lop10, "WHOWAS ghost", lepoch, 73_000));
+    assert(lstate.gatePacedEntry("WHOWAS ghost", true, lop10, 73_000) == 0);
+    assert(lstate.writeLegacyOwned("WHOWAS ghost", lowner10, 73_000, lepoch, lop10) == lop10);
+    const qdone = replies.length;
+    assert(lstate.observeLegacyResponse(event("369", ["me", "ghost"]), 73_000));
+    assert(replies.length == qdone + 2 && replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lop10);
+    // An already-queued same-target reissue waits for the late stream,
+    // then emits once the terminator settles it.
+    auto lownerA = newLegacyOwner(70_000);
+    const lopA = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lownerA, lopA, "WHO #q", lepoch, 60_000));
+    assert(lstate.writeLegacyOwned("WHO #q", lownerA, 60_000, lepoch, lopA) == lopA);
+    auto lownerB = newLegacyOwner(200_000);
+    const lopB = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lownerB, lopB, "WHO #q", lepoch, 61_000));
+    assert(lstate.gatePacedEntry("WHO #q", true, lopB, 61_000) == 1);
+    lstate.expireOperations(70_001);
+    assert(lstate.gatePacedEntry("WHO #q", true, lopB, 70_002) == 1,
+        "queued reissue holds while the late stream is unresolved");
+    assert(lstate.observeLegacyResponse(event("315", ["me", "#q"]), 70_003));
+    assert(lstate.gatePacedEntry("WHO #q", true, lopB, 70_004) == 0);
+    assert(lstate.writeLegacyOwned("WHO #q", lownerB, 70_004, lepoch, lopB) == lopB);
+    assert(lstate.observeLegacyResponse(event("315", ["me", "#q"]), 70_005));
+    assert(replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lopB);
+    // A reply that never ends holds other queries only until it has been
+    // silent for a minute. Rows still arriving extend that.
+    {
+        auto sstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+        string id() { return "bnc-" ~ randomUUID().toString(); }
+        auto sowner = newLegacyOwner(30_000);
+        const sop = id();
+        assert(sstate.enqueueLegacy(sowner, sop, "LIST", lepoch, 1));
+        assert(sstate.writeLegacyOwned("LIST", sowner, 1, lepoch, sop) == sop);
+        sstate.expireOperations(30_001);
+        assert(!sstate.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 80_000));
+        assert(sstate.gatePacedEntry("WHO #a", false, "", 80_000) == 2);
+        assert(sstate.observeLegacyResponse(event("322", ["me", "#late", "3", "topic"]), 80_000));
+        assert(!sstate.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 139_999));
+        auto adoptedList = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+        adoptedList.restore(sstate.snapshot());
+        assert(!adoptedList.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 139_999));
+        assert(adoptedList.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 140_000));
+        assert(sstate.gatePacedEntry("WHO #a", false, "", 140_000) == 0);
+        assert(!sstate.observeLegacyResponse(event("322", ["me", "#later", "3", "topic"]), 140_001));
+        assert(sstate.enqueueLegacy(newLegacyOwner(300_000), id(), "WHO #a", lepoch, 140_002));
+    }
+    // Rows keep a long reply alive past its first deadline, up to a total.
+    {
+        import std.algorithm : all;
+        auto rstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+        auto rowner = newLegacyOwner(30_000);
+        const rop = "bnc-" ~ randomUUID().toString();
+        assert(rstate.enqueueLegacy(rowner, rop, "LIST", lepoch, 1));
+        assert(rstate.writeLegacyOwned("LIST", rowner, 1, lepoch, rop) == rop);
+        auto row() { return event("322", ["me", "#many", "3", "topic"]); }
+        const before = replies.length;
+        for (long at = 29_000; at < 300_000; at += 29_000) {
+            assert(rstate.observeLegacyResponse(row(), at));
+            rstate.expireOperations(at + 28_000 < 300_000 ? at + 28_000 : 300_000);
+        }
+        assert(replies[before .. $].all!(r => r["kind"].get!string == "line"), "a reply in progress is not cut off");
+        rstate.expireOperations(300_001);
+        assert(replies[$ - 1]["code"].get!string == "RESPONSE_TIMEOUT", "an endless reply ends after five minutes");
+    }
+    // A physical disconnect clears quarantines: the new socket cannot
+    // deliver the old replies, so the same target is admittable again.
+    auto nstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+    auto nowner = newLegacyOwner(500_000);
+    const nop = "bnc-" ~ randomUUID().toString();
+    assert(nstate.enqueueLegacy(nowner, nop, "WHO #gone", lepoch, 90_000));
+    assert(nstate.writeLegacyOwned("WHO #gone", nowner, 90_000, lepoch, nop) == nop);
+    nstate.expireOperations(500_001);
+    assert(!nstate.enqueueLegacy(newLegacyOwner(600_000),
+        "bnc-" ~ randomUUID().toString(), "WHO #gone", lepoch, 500_002));
+    assert(replies[$ - 1]["code"].get!string == "TRY_AGAIN");
+    nstate.newSocket(500_003);
+    assert(nstate.enqueueLegacy(newLegacyOwner(600_000),
+        "bnc-" ~ randomUUID().toString(), "WHO #gone", lepoch, 500_004));
+    // Retained-socket adoption preserves the active op and its accepted
+    // epoch (WHOWAS takes its nick first: `WHOWAS nick [count [server]]`);
+    // the queued op re-emits under that epoch afterwards.
+    auto lowner11 = newLegacyOwner(300_000);
+    const lop11 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner11, lop11, "WHOWAS ghost 2", lepoch, 80_000));
+    assert(lstate.writeLegacyOwned("WHOWAS ghost 2", lowner11, 80_000, lepoch, lop11) == lop11);
+    auto lowner12 = newLegacyOwner(300_000);
+    const lop12 = "bnc-" ~ randomUUID().toString();
+    assert(lstate.enqueueLegacy(lowner12, lop12, "WHO #queued", lepoch, 80_000));
+    const capturedLegacy = lstate.snapshot();
+    const transferLegacyEpoch = lepoch;
+    epoch = "socket-legacy";
+    auto movedLegacy = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+    movedLegacy.restore(capturedLegacy);
+    movedLegacy.restorePendingWrite(BncPendingWrite("WHO #queued", lowner12, transferLegacyEpoch, lop12));
+    assert(movedLegacy.gatePacedEntry("WHO #queued", true, lop12, 80_000) == 1,
+        "active operation keeps the slot across adoption");
+    const hstart = replies.length;
+    assert(movedLegacy.observeLegacyResponse(event("314",
+        ["me", "ghost", "u", "h", "*", "Ghost"]), 80_000));
+    assert(movedLegacy.observeLegacyResponse(event("369", ["me", "ghost"]), 80_000));
+    assert(replies.length == hstart + 3);
+    assert(replies[hstart]["epoch"].get!string == transferLegacyEpoch);
+    assert(replies[$ - 1]["kind"].get!string == "complete"
+        && replies[$ - 1]["operation"].get!string == lop11);
+    assert(movedLegacy.gatePacedEntry("WHO #queued", true, lop12, 80_000) == 0);
+    assert(movedLegacy.writeLegacyOwned("WHO #queued", lowner12, 80_000, transferLegacyEpoch, lop12) == lop12);
+    assert(writes[$ - 1] == "WHO #queued");
+    // The queue is bounded and terminal leftovers drop instead of emitting.
+    auto bstate = new BncEngineState(null, "test", "network", "owner", "engine", hooks);
+    string firstBounded;
+    foreach (i; 0 .. 64) {
+        const id = "bnc-" ~ randomUUID().toString();
+        if (i == 0) firstBounded = id;
+        assert(bstate.enqueueLegacy(newLegacyOwner(500_000), id, "WHO #c" ~ i.to!string, epoch, 90_000));
+    }
+    const bstart = replies.length;
+    assert(!bstate.enqueueLegacy(newLegacyOwner(500_000),
+        "bnc-" ~ randomUUID().toString(), "WHO #full", epoch, 90_000));
+    assert(replies.length == bstart + 1 && replies[$ - 1]["code"].get!string == "TOO_MANY_PENDING");
+    bstate.expireOperations(500_001);
+    assert(bstate.gatePacedEntry("WHO #c0", true, firstBounded, 500_001) == 2);
+    assert(bstate.gatePacedEntry("WHO #c0", true, firstBounded, 500_001) == 0);
 }
 
 /// Real Redis lease/union regression hook for the isolated fixture, not production.

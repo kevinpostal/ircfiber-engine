@@ -18,7 +18,7 @@ import ircfiber.irc.connection : EgressSlotView, egressLocations, egressSlotView
     AwayLeaseState, AwayPolicy, AWAY_IDLE_TEXT;
 import ircfiber.irc.egress_catalog : ExitLocation;
 import ircfiber.db.preferences : PreferencesRepository;
-import ircfiber.redis.away_leases : AWAY_LEASE_SAMPLE_LUA;
+import ircfiber.redis.away_leases : AWAY_LEASE_SAMPLE_LUA, AWAY_LEASE_SAMPLE_VERBOSE_LUA;
 import std.conv : to;
 import std.string : strip;
 import std.uuid : UUID, parseUUID;
@@ -39,6 +39,40 @@ AwayLeaseState sampleAwayLease(ref EngineContext ctx, string owner) {
         case "empty": return AwayLeaseState.empty;
         default: throw new Exception("out-of-contract away-lease verdict: " ~ verdict);
     }
+}
+
+/// Counted lease sample: the verdict plus the live member count backing
+/// minimum-client policies (simple_away MinClients). Same failure contract
+/// as `sampleAwayLease`: throws, and the caller degrades the owner to
+/// unknown for the pass. `live` is -1 only when the verdict itself is
+/// out of contract (never on a valid sample — a valid sample always
+/// carries a count, 0 for unknown/empty).
+struct AwayLeaseSample {
+    AwayLeaseState lease;
+    long live;
+}
+
+AwayLeaseSample sampleAwayLeaseCount(ref EngineContext ctx, string owner) {
+    auto db = ctx.redis.getDb();
+    auto reply = db.eval!string(AWAY_LEASE_SAMPLE_VERBOSE_LUA, [RedisKeys.awayClients(owner)]);
+    if (reply.empty) throw new Exception("empty away-lease sample reply");
+    const row = reply.front.idup;
+    import std.string : indexOf;
+    const space = row.indexOf(' ');
+    if (space <= 0) throw new Exception("missing away-lease count");
+    const verdict = row[0 .. space];
+    const live = row[space + 1 .. $].to!long;
+    if (live < 0) throw new Exception("invalid away-lease count");
+    AwayLeaseSample sample;
+    switch (verdict) {
+        case "unknown": sample.lease = AwayLeaseState.unknown; break;
+        case "active": sample.lease = AwayLeaseState.active; break;
+        case "idle": sample.lease = AwayLeaseState.idle; break;
+        case "empty": sample.lease = AwayLeaseState.empty; break;
+        default: throw new Exception("out-of-contract away-lease verdict: " ~ verdict);
+    }
+    sample.live = live;
+    return sample;
 }
 
 /// One writer per IRC connection: sample each distinct owner's lease once and
@@ -62,11 +96,14 @@ private void sampleAwayLeases(ref EngineContext ctx, Network[] networks) {
         netsByOwner[owner] ~= net.config.id;
     }
     foreach (owner, ids; netsByOwner) {
-        AwayLeaseState lease;
-        try lease = sampleAwayLease(ctx, owner);
-        catch (Exception e) {
+        AwayLeaseState lease = AwayLeaseState.unknown;
+        long live = -1;
+        try {
+            const sample = sampleAwayLeaseCount(ctx, owner);
+            lease = sample.lease;
+            live = sample.live;
+        } catch (Exception e) {
             logWarn("Away lease sample failed, leaving status unchanged: %s", e.msg);
-            lease = AwayLeaseState.unknown;
         }
         // The owner's closed-state policy, loaded at most once per pass and
         // only when a confirmed transition actually needs it — never per
@@ -95,7 +132,7 @@ private void sampleAwayLeases(ref EngineContext ctx, Network[] networks) {
         foreach (id; ids) {
             try {
                 if (auto client = ctx.connManager.getClient(id))
-                    client.applyAwayLeaseSample(owner, lease, nowMs, &getPolicy);
+                    client.applyAwayLeaseSample(owner, lease, nowMs, &getPolicy, live);
             } catch (Exception e) {
                 logWarn("Failed to apply away lease for network %s: %s",
                     id.toString(), e.msg);

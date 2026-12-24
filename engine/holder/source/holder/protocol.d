@@ -28,6 +28,10 @@ enum ERR_NOT_FOUND   = "not_found";
 enum ERR_BUSY        = "busy";
 enum ERR_CLOSED      = "closed";
 enum ERR_TOO_LARGE   = "too_large";
+/// Holder cannot serve the request with its current identity material
+/// (no usable holder-only keyring for client-certificate issuance or
+/// presentation). New verbs only; old peers never see it.
+enum ERR_UNAVAILABLE = "unavailable";
 /// Valid fresh Nord token definitively rejected before any transport starts.
 enum ERR_NORD_NOT_ADMITTED = "nord_not_admitted";
 
@@ -40,6 +44,11 @@ enum ENV_DETACH_BUFFER_BYTES  = "IRCFIBER_HOLDER_DETACH_BUFFER_BYTES";
 enum ENV_DETACH_MAX_SECS      = "IRCFIBER_HOLDER_DETACH_MAX_SECS";
 enum ENV_CLOSED_RETAIN_SECS   = "IRCFIBER_HOLDER_CLOSED_RETAIN_SECS";
 enum ENV_QUIT_MSG             = "IRCFIBER_HOLDER_QUIT_MSG";
+/// Read-only file holding the 64-hex token that authorizes Unix-socket
+/// client-certificate issuance (`CERT_ISSUE`/`CERT_REWRAP`). Absent or
+/// invalid means issuance is disabled. Never mounted on the shared
+/// socket volume; only eligible issuer engines and holders hold it.
+enum ENV_CERT_IPC_TOKEN_FILE  = "IRCFIBER_HOLDER_CERT_IPC_TOKEN_FILE";
 
 // ── Defaults ────────────────────────────────────────────────────────────────
 enum string DEFAULT_ADDR           = "unix:///run/ircfiber/holder.sock";
@@ -107,6 +116,11 @@ struct Tag {
     string name;
     /// Mullvad slot label the engine dialed through; `""` for direct.
     string egressLabel;
+    /// Owner-authorized outbound client-certificate generation bound to
+    /// this connection (`""` when none). Generation only: the sealed
+    /// envelope that authenticates it is never stored or re-emitted on
+    /// any wire response, entry, scan or snapshot.
+    string certificateGeneration = "";
 
     static Tag fromJson(Json j) {
         Tag t;
@@ -114,6 +128,7 @@ struct Tag {
         t.userId = jstr(j, "userId");
         t.name = jstr(j, "name");
         t.egressLabel = jstr(j, "egressLabel");
+        t.certificateGeneration = jstr(j, "certificateGeneration");
         return t;
     }
 
@@ -123,8 +138,20 @@ struct Tag {
         j["userId"] = userId;
         j["name"] = name;
         j["egressLabel"] = egressLabel;
+        if (certificateGeneration.length) j["certificateGeneration"] = certificateGeneration;
         return j;
     }
+}
+
+/// Opaque sealed client-identity envelope shape: base64 alphabet only,
+/// bounded so a corrupt or hostile value cannot bloat the holder.
+bool validCertificateEnvelope(string envelope) @safe pure nothrow @nogc {
+    if (envelope.length == 0 || envelope.length > 32_768) return false;
+    foreach (c; envelope)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9') || c == '+' || c == '/'
+                || c == '=' || c == '-' || c == '_')) return false;
+    return true;
 }
 
 /// SOCKS5 sidecar to dial through.
@@ -154,6 +181,10 @@ struct DialRequest {
     string nordCapacityGeneration;
     string holderInstance;
     string bindIp6;
+    /// Sealed client-identity envelope for `tag.certificateGeneration`.
+    /// Always paired with the generation; rejected on plaintext or
+    /// unverified TLS. Never logged, never retained past the handshake.
+    string certificateEnvelope;
     /// "any" preserves dual-stack Happy Eyeballs; "ipv6" never dials IPv4.
     string addressFamily = "any";
     long connectTimeoutMs = 10_000;
@@ -195,6 +226,7 @@ struct DialRequest {
             r.proxy.password = jstr(p, "password");
             r.proxy.provider = jstr(p, "provider");
         }
+        r.certificateEnvelope = jstr(j, "certificateEnvelope");
         r.nordCapacityToken = jstr(j, "nordCapacityToken");
         r.nordCapacityGeneration = jstr(j, "nordCapacityGeneration");
         r.holderInstance = jstr(j, "holderInstance");
@@ -217,6 +249,21 @@ struct DialRequest {
     /// Also used by in-process callers, so bypassing JSON cannot relax the
     /// native tier's family/bind/proxy contract.
     void validateTransport() const {
+        // Generation-bound identity is all-or-nothing and verified-TLS
+        // only: a lone generation, a lone envelope, or any identity
+        // material on plaintext/unverified transport is fail-closed.
+        const hasGeneration = tag.certificateGeneration.length != 0;
+        const hasEnvelope = certificateEnvelope.length != 0;
+        if (hasGeneration != hasEnvelope)
+            throw new Exception("DIAL: certificate generation and envelope must pair");
+        if (hasEnvelope) {
+            if (tls == "none" || !verifyServerCertificates)
+                throw new Exception("DIAL: client identity requires verified TLS");
+            if (!validHolderInstance(tag.certificateGeneration))
+                throw new Exception("DIAL: malformed certificate generation");
+            if (!validCertificateEnvelope(certificateEnvelope))
+                throw new Exception("DIAL: malformed certificate envelope");
+        }
         if (hasProxy && proxy.provider != "nordvpn" && proxy.provider != "mullvad")
             throw new Exception("DIAL: explicit proxy provider required");
         if (hasProxy && proxy.provider == "nordvpn") {
@@ -279,6 +326,7 @@ struct DialRequest {
             j["nordCapacityGeneration"] = nordCapacityGeneration;
             j["holderInstance"] = holderInstance;
         }
+        if (certificateEnvelope.length) j["certificateEnvelope"] = certificateEnvelope;
         j["bindIp6"] = bindIp6.length ? Json(bindIp6) : Json(null);
         j["addressFamily"] = addressFamily;
         j["connectTimeoutMs"] = connectTimeoutMs;
@@ -990,6 +1038,53 @@ unittest {
     back = DialRequest.fromJson(parseJsonString(r.toJson().toString()));
     assert(back == r);
     assert(r.toJson()["proxy"].type == Json.Type.null_);
+}
+
+@("certificate generation and envelope always pair, verified TLS only") unittest {
+    import std.exception : assertThrown;
+    enum gen = "11111111-2222-4333-8444-555555555555";
+    DialRequest r;
+    r.host = "irc.example.org";
+    r.port = 6697;
+    r.tls = "implicit";
+    r.sni = "irc.example.org";
+    r.verifyServerCertificates = true;
+    // Unpaired in either direction is rejected, via JSON and in-process.
+    r.tag.certificateGeneration = gen;
+    assertThrown(r.validateTransport());
+    assertThrown(r.toJson());
+    r.tag.certificateGeneration = "";
+    r.certificateEnvelope = "aGk=";
+    assertThrown(DialRequest.fromJson(parseJsonString(
+        `{"host":"irc.example.org","port":6697,"tls":"implicit",` ~
+        `"verifyServerCertificates":true,"certificateEnvelope":"aGk="}`)));
+    // Malformed generation or envelope is rejected even when paired.
+    r.tag.certificateGeneration = "not-a-uuid";
+    assertThrown(r.validateTransport());
+    r.tag.certificateGeneration = gen;
+    r.certificateEnvelope = "has spaces";
+    assertThrown(r.validateTransport());
+    r.certificateEnvelope = "";
+    r.tag.certificateGeneration = "";
+    // Paired identity requires verified TLS: plaintext and unverified fail.
+    r.tag.certificateGeneration = gen;
+    r.certificateEnvelope = "aGk=";
+    r.tls = "none";
+    assertThrown(r.validateTransport());
+    r.tls = "implicit";
+    r.verifyServerCertificates = false;
+    assertThrown(r.validateTransport());
+    r.verifyServerCertificates = true;
+    // Paired, verified and well-formed round-trips; the generation rides
+    // in the tag while the envelope stays out of entries and scans.
+    auto back = DialRequest.fromJson(parseJsonString(r.toJson().toString()));
+    assert(back == r);
+    assert(back.tag.certificateGeneration == gen && back.certificateEnvelope == "aGk=");
+    Entry e;
+    e.tag = back.tag;
+    assert(parseJsonString(e.toString())["tag"]["certificateGeneration"].get!string == gen);
+    assert(e.inventoryJson()["tag"].type == Json.Type.undefined);
+    assert(!validCertificateEnvelope("") && validCertificateEnvelope("aGk="));
 }
 
 @("FAILED terminal proof is explicit, never inferred from a TCP phase") unittest {
