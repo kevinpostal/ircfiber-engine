@@ -19052,14 +19052,16 @@ private void processEvents() {
     }
 
 
-    /// Sends a JOIN command. Ensures leading `#` so bare names like `testing`
-    /// never become a PRIVMSG target (auto-join normalization defense).
+    /// Sends a JOIN command with the channel's saved password. Ensures leading
+    /// `#` so bare names like `testing` never become a PRIVMSG target
+    /// (auto-join normalization defense).
     void joinChannel(string channel) {
         channel = channel.strip();
         if (channel.length > 0 && channel[0] != '#' && channel[0] != '&' && channel[0] != '+' && channel[0] != '!')
             channel = "#" ~ channel;
         if (channel.length > 0) channel = channel[0 .. 1] ~ channel[1 .. $].toLower();
-        sendRaw("JOIN " ~ channel);
+        const key = automaticJoinKey(channel);
+        sendRaw("JOIN " ~ channel ~ (key.length && safeAutomaticJoinKey(channel, key) ? " " ~ key : ""));
     }
 
     /// Sends a PART command.
@@ -22776,6 +22778,18 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
             if (event.command == "474") persisted = event.persistChannelIntent;
         results ~= Ircv3Check("unknown raw-JOIN refusal carries internal persistence correlation to the consumer",
             persisted);
+    }
+    {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        cfg.bncChannelKeys["#locked"] = "fixture-key";
+        auto ch = EngineEventChannel.create();
+        auto client = new PersistentIRCClient(cfg, ch);
+        scope (exit) { ++client.joinRetryEpoch; ch.close(); }
+        client.joinChannel("#Locked");
+        client.joinChannel("#open");
+        results ~= Ircv3Check("joining from the website uses the channel's saved password",
+            historyWrites(client) == ["JOIN #locked fixture-key", "JOIN #open"]);
     }
     foreach (numeric; ["474"]) {
         NetworkConfig cfg;
