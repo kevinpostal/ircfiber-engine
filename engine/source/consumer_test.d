@@ -475,6 +475,36 @@ version (RoutingPolicyTest) {
             check!"issuance, rotation and revocation never dial"(ctx.holder.scan(false).length == 0
                 && !loadActiveSealedCertificate(ownerA, netA).found);
         }
+
+        // ── A connection from before the server certificate check ──
+        // Turning the check on only saves the network. The next dial has to
+        // judge the identity by that, not by what the connection loaded.
+        {
+            import core.time : MonoTime, seconds;
+            import ircfiber.engine.event_channel : EngineEventChannel;
+            import ircfiber.holder_client : HolderClient;
+            import ircfiber.irc.connection : PersistentIRCClient;
+            const netOld = randomUUID().toString();
+            const ownerOld = randomUUID().toString();
+            const active = randomUUID().toString();
+            saveNetwork(netOld, ownerOld, TLSMode.enabled, false);
+            storePendingCertificate(ownerOld, netOld, 0, active, fixtureFp, futureMs, fixtureEnv);
+            activateCertificate(ownerOld, netOld, 1, active);
+            auto loaded = ctx.networkRepo.findByIdWithUser(parseUUID(netOld[])).config;
+            enforce(loaded.verifyServerCertificates, "the saved network must check certificates");
+            loaded.verifyServerCertificates = false;
+            auto events = EngineEventChannel.create();
+            scope(exit) events.close();
+            auto client = new PersistentIRCClient(loaded, events, redis, server,
+                parseUUID(ownerOld[]), new HolderClient(server, "tcp://127.0.0.1:1"));
+            client.start();
+            scope(exit) client.stop();
+            const deadline = MonoTime.currTime + 5.seconds;
+            while (!client.getConfig().verifyServerCertificates && MonoTime.currTime < deadline)
+                sleep(20.msecs);
+            check!"an activated identity uses the saved certificate check"(
+                client.getConfig().verifyServerCertificates);
+        }
         writeln("consumer-write-test: certificate broker lifecycle, denials and teardown PASS");
     }
 }
