@@ -14,6 +14,7 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
     ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, lastResortRouteChecks,
+    sharedExitRouteChecks,
     slowdownWireChecks, membershipRecoveryWireChecks, bncAutomationWireChecks,
     holderCertificateRegistrationChecks, bncClientCertificateChecks,
     selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
@@ -424,6 +425,8 @@ void main() {
     string[] bncAutomationWire;
     foreach (check; bncAutomationWireChecks(bncAutomationWire)) ok(check.name, check.passed);
     foreach (line; bncAutomationWire) stderr.writeln("    automation wire> ", line);
+    stderr.writeln("\n[connection.shared-exits] connections per exit address, bans on addresses and waiting for a route");
+    foreach (check; sharedExitRouteChecks()) ok(check.name, check.passed);
     checkAwayLeaseScript();
     checkRegistrationUnderSaturation();
     historySnapshotRegressionChecks();

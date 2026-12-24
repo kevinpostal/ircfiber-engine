@@ -139,6 +139,15 @@ network remains direct-only). An empty order or malformed stored preferences
 starts no dial. `preferredExit` biases an eligible exit within its provider
 tier and cannot enable an omitted provider.
 
+IRC networks ban an address that too many connect from, and everyone on it. So
+once an exit carries three connections to one IRC network, the other permitted
+routes go first, even ahead of a preferred or remembered exit. NordVPN is left
+out of this, because all networks share its ten seats, and the last resort stays
+last. All servers under one domain count together, and so do dials in progress.
+When every route is that full, the emptiest is used. With no permitted route
+left, the user is told once and the network waits until a ban ends, an exit
+returns or its settings change.
+
 `digitalocean` is the last resort: the address of a server IRC Fiber runs,
 behind a private SOCKS5 proxy (`IRCFIBER_DIGITALOCEAN_POOL`). An order may
 list it only last, after another route, and hard-blocking every other route
@@ -146,6 +155,8 @@ blocks the network instead of moving it there. It is dialed once the routes
 before it have failed or refused the sign-on. When a network bans a user
 during a live session, that user is kept off it on that host for 30 days
 (`irc:egress:session-ban:<user>:<host>`); their other routes work as before.
+A ban that blames the address (too many connections, a blocklist, a login it
+requires) is not held against the user.
 Failed dials never mark it dead, and the daily reachability sweep skips it.
 
 After a registered session survives 60 seconds, an upstream socket loss makes
