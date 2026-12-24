@@ -141,10 +141,11 @@ tier and cannot enable an omitted provider.
 
 IRC networks ban an address that too many connect from, and everyone on it. So
 once an exit carries three connections to one IRC network, the other permitted
-routes go first, even ahead of a preferred or remembered exit; the last resort
-stays last. All servers under one domain count together, and so do dials in
-progress. When every route is that full, the emptiest is used. With no permitted
-route left, the user is told once and the network waits until a ban ends, an exit
+routes go first, even ahead of a preferred or remembered exit. NordVPN is left
+out of this, because all networks share its ten seats, and the last resort stays
+last. All servers under one domain count together, and so do dials in progress.
+When every route is that full, the emptiest is used. With no permitted route
+left, the user is told once and the network waits until a ban ends, an exit
 returns or its settings change.
 
 `digitalocean` is the last resort: the address of a server IRC Fiber runs,

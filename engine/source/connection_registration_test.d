@@ -403,8 +403,6 @@ void main() {
     stderr.writeln("\n[connection.last-resort] DigitalOcean after every other route, never after a live-session ban");
     import ircfiber.testing.isolated_db : isolatedTestRedis;
     foreach (check; lastResortRouteChecks(isolatedTestRedis("last-resort session bans"))) ok(check.name, check.passed);
-    stderr.writeln("\n[connection.shared-exits] connections per exit address, bans on addresses and waiting for a route");
-    foreach (check; sharedExitRouteChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.tls] holder capability and registration gate");
     foreach (check; holderCertificateRegistrationChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.client-certs] identity policy, adoption and rotation");
@@ -427,6 +425,8 @@ void main() {
     string[] bncAutomationWire;
     foreach (check; bncAutomationWireChecks(bncAutomationWire)) ok(check.name, check.passed);
     foreach (line; bncAutomationWire) stderr.writeln("    automation wire> ", line);
+    stderr.writeln("\n[connection.shared-exits] connections per exit address, bans on addresses and waiting for a route");
+    foreach (check; sharedExitRouteChecks()) ok(check.name, check.passed);
     checkAwayLeaseScript();
     checkRegistrationUnderSaturation();
     historySnapshotRegressionChecks();

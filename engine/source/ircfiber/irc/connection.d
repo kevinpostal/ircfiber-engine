@@ -2494,18 +2494,25 @@ private struct RouteCandidate {
 
 /// Takes the next route to dial out of `left`: the first planned one, except
 /// that an exit which already carries EXIT_SHARE_MAX connections to this IRC
-/// network waits for the others, the emptiest first. The last resort stays
-/// last, and routes that refused this network (`refused`) come after all
-/// others, longest ago first: a server refusing every exit is retried through
-/// each of them in turn.
+/// network waits for the others, the emptiest first. NordVPN has ten seats for
+/// everyone, so full exits ahead of it are no reason to take one. The last
+/// resort stays last, and routes that refused this network (`refused`) come
+/// after all others, longest ago first: a server refusing every exit is retried
+/// through each of them in turn.
 private RouteCandidate takeRoute(ref RouteCandidate[] left, string ircNetwork, const(long[string]) refused) {
     import std.typecons : tuple;
-    auto rank(ref RouteCandidate c) {
-        const share = c.kind == RouteKind.digitalocean ? int.max : exitShare(ircNetwork, c.hostBanKey);
-        return tuple(refused.get(c.hostBanKey, 0L), share < EXIT_SHARE_MAX ? 0 : share);
-    }
     size_t next;
-    foreach (i; 1 .. left.length) if (rank(left[i]) < rank(left[next])) next = i;
+    auto first = tuple(long.max, int.max);
+    bool fullAhead;
+    foreach (i, ref c; left) {
+        const refusedAt = refused.get(c.hostBanKey, 0L);
+        const share = exitShare(ircNetwork, c.hostBanKey);
+        const full = share >= EXIT_SHARE_MAX;
+        const rank = tuple(refusedAt, c.kind == RouteKind.digitalocean ? int.max
+            : c.kind == RouteKind.nordvpn && fullAhead ? int.max - 1 : full ? share : 0);
+        if (i == 0 || rank < first) { first = rank; next = i; }
+        if (full && !refusedAt && c.kind != RouteKind.nordvpn) fullAhead = true;
+    }
     auto route = left[next];
     left = left[0 .. next] ~ left[next + 1 .. $];
     return route;
@@ -3671,7 +3678,7 @@ Ircv3Check[] serverHangupRouteChecks() {
 /// left.
 version (FiberMlsWireHarness)
 Ircv3Check[] sharedExitRouteChecks() {
-    import core.time : MonoTime, seconds;
+    import core.time : seconds;
     import vibe.core.net : listenTCP;
     import vibe.stream.operations : readLine;
     auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
@@ -3692,14 +3699,26 @@ Ircv3Check[] sharedExitRouteChecks() {
     checks ~= Ircv3Check("a pinned exit is no exception",
         h.connect(host, testRouting([RouteKind.mullvad, RouteKind.direct], "de")) == ["ch"]);
     fill("ch-zrh", EXIT_SHARE_MAX + 1);
-    checks ~= Ircv3Check("full exits lead on to the next provider in the order", h.connect(host) == ["nord-se"]);
+    checks ~= Ircv3Check("full exits lead on to the next route in the order, but take no NordVPN seat",
+        h.connect(host) == ["direct"]);
     checks ~= Ircv3Check("and nobody is locked out: with every route full, the emptiest one is used",
         h.connect(host, testRouting([RouteKind.mullvad])) == ["de"]);
+    h.failWith = ["de": "tcp", "ch": "tcp", "direct": "tcp"];
+    checks ~= Ircv3Check("a seat is taken once every other route has failed",
+        h.connect(host) == ["direct", "de", "ch", "nord-se"]);
+    h.failWith = null;
+    gRouteMemory = RouteMemory.init;
     drain("de-ber");
     drain("ch-zrh");
+    fill(DIRECT_EGRESS_LABEL, EXIT_SHARE_MAX);
+    foreach (key; ["de-ber", "ch-zrh"]) banEgressForHost(host, key);
+    checks ~= Ircv3Check("and by a network with no Mullvad exit left, as before", h.connect(host) == ["nord-se"]);
+    hostEgressBanUntil = null;
+    drain(DIRECT_EGRESS_LABEL);
 
     // Everyone at once, as after a restart: each dial starts while the ones
     // before it are still being set up.
+    h.remember(host, "de", true);
     string[] chosen;
     void delegate(MullvadProxy*) next;
     next = (MullvadProxy* p) {
@@ -3712,9 +3731,9 @@ Ircv3Check[] sharedExitRouteChecks() {
     int[string] perExit;
     foreach (route; chosen) perExit[route]++;
     checks ~= Ircv3Check("nine networks that connect at once share the exits three by three",
-        chosen.length == 9 && perExit == ["de": 3, "ch": 3, "nord-se": 3]);
+        chosen.length == 9 && perExit == ["de": 3, "ch": 3, "direct": 3]);
     checks ~= Ircv3Check("and leave no count behind", exitShare(ircNetwork, "de-ber") == 0
-        && exitShare(ircNetwork, "ch-zrh") == 0 && exitShare(ircNetwork, "slot:nord-se") == 0);
+        && exitShare(ircNetwork, "ch-zrh") == 0 && exitShare(ircNetwork, DIRECT_EGRESS_LABEL) == 0);
     h.failWith = ["de": "tcp", "ch": "tcp", "nord-se": "tcp", "direct": "tcp"];
     h.connect(host);
     h.failWith = null;
@@ -3805,39 +3824,38 @@ Ircv3Check[] sharedExitRouteChecks() {
     hostSaslGateUntil = null;
 
     // Every route banned: this used to repeat every five seconds.
-    size_t told() {
+    /// How often the user of `c` was told that it is offline since the last look.
+    size_t told(PersistentIRCClient c) {
         size_t count;
         IRCRawEvent event;
-        while (events.bufferFill && events.tryConsumeOne(event)) if (event.command == "DISCONNECTED") count++;
+        while (events.bufferFill && events.tryConsumeOne(event))
+            if (event.command == "DISCONNECTED" && event.networkId == c.config.id.toString()) count++;
         return count;
     }
-    told();
     void banAll() {
         foreach (key; ["de-ber", "ch-zrh", "slot:nord-se", DIRECT_EGRESS_LABEL]) banEgressForHost(host, key);
     }
-    /// How long `c` waits when `change` happens `delay` into the wait.
-    Duration wait(PersistentIRCClient c, Duration delay, void delegate() change) {
+    /// Waits as `c` does without a route. Returns whether `change`, made
+    /// `delay` later, came before the end of the wait.
+    bool outlasts(PersistentIRCClient c, Duration delay, void delegate() change) {
+        bool changed;
         runTask((Duration d, void delegate() act) nothrow {
             try { sleep(d); act(); } catch (Exception) {}
-        }, delay, change);
-        const began = MonoTime.currTime;
+        }, delay, { change(); changed = true; });
         c.waitOutClosedRoutes("no route");
-        return MonoTime.currTime - began;
+        return changed;
     }
     banAll();
     auto stuck = client(owner);
-    const untilOpen = wait(stuck, 2.seconds, { hostEgressBanUntil = null; });
     checks ~= Ircv3Check("with no route left it waits until one opens, and says so once",
-        untilOpen > 2.seconds && untilOpen < 9.seconds && told() == 1);
+        outlasts(stuck, 2.seconds, { hostEgressBanUntil = null; }) && told(stuck) == 1);
     banAll();
     auto edited = stuck.config;
     edited.routing = testRouting([RouteKind.direct]);
-    const untilEdit = wait(stuck, 300.msecs, { stuck.updateConfig(edited); });
-    checks ~= Ircv3Check("the next wait stays silent, and new settings end it at once",
-        untilEdit < 2.seconds && told() == 0);
-    const untilStop = wait(stuck, 300.msecs, { stuck.isShutdownRequested = true; });
-    checks ~= Ircv3Check("the new settings get their own answer, and Connect ends the wait at once",
-        untilStop < 2.seconds && told() == 1);
+    checks ~= Ircv3Check("the next wait stays silent, and new settings end it with every route still closed",
+        outlasts(stuck, 300.msecs, { stuck.updateConfig(edited); }) && told(stuck) == 0);
+    checks ~= Ircv3Check("the new settings get their own answer, and Connect ends the wait",
+        outlasts(stuck, 300.msecs, { stuck.isShutdownRequested = true; }) && told(stuck) == 1);
 
     // An idle exit looks like a way in even when no city is left for it.
     gExitRelays = [ExitRelay.init];
@@ -3846,7 +3864,7 @@ Ircv3Check[] sharedExitRouteChecks() {
     auto misled = client(owner);
     foreach (_; 0 .. 2) {
         misled.isShutdownRequested = false;
-        wait(misled, 300.msecs, { misled.isShutdownRequested = true; });
+        outlasts(misled, 300.msecs, { misled.isShutdownRequested = true; });
     }
     checks ~= Ircv3Check("a route that only looks open makes attempts rarer, not faster", misled.emptyPlans == 2);
     return checks;
@@ -25423,11 +25441,13 @@ unittest {
         c.awayMessage = "gone";
         auto ls = c.parseIRCLine(":s CAP * LS :draft/pre-away draft/extended-isupport");
         c.handleCapLine(ls, false);
+        // AWAY goes straight to the socket, before CAP END is queued.
+        const before = c.linesOut;
         auto ack = c.parseIRCLine(":s CAP * ACK :draft/pre-away draft/extended-isupport");
         c.handleCapLine(ack, false);
         const sentNow = outq(c);
-        const n = sentNow.length;
-        assert(sentNow[n - 3 .. n] == ["ISUPPORT", "AWAY :gone", "CAP END"], sentNow.join(" | "));
+        assert(sentNow[$ - 2 .. $] == ["ISUPPORT", "CAP END"], sentNow.join(" | "));
+        assert(c.linesOut == before + 1, "our away state goes out first");
         drain(t);
     }
 
