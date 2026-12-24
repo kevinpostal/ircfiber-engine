@@ -9549,7 +9549,7 @@ final class PersistentIRCClient {
         // server what its effective limit actually is.
         refreshFloodExemption(chan);
         probeChannelFlood(chan);
-        if (!fiberHistorical(event)) applyFirstJoinModes(chan, recoveringGap);
+        if (!replayedLine(event)) applyFirstJoinModes(chan, recoveringGap);
         import std.datetime : Clock;
         const whoNow = Clock.currTime.toUnixTime!long;
         if (chan in channelUsers) {
@@ -13928,9 +13928,8 @@ private void processEvents() {
                         bncAutomationOnSelfJoin(event, chan);
                         captureChannelIntent(event, chan, true);
                         channelState[chan] = "";
-                        if (foldNick(chan) !in confirmedMembership)
-                            if (!fiberHistorical(event))
-                                firstNamesPending[channelIntentKey(chan)] = true;
+                        if (foldNick(chan) !in confirmedMembership && !replayedLine(event))
+                            firstNamesPending[channelIntentKey(chan)] = true;
                         confirmedMembership[foldNick(chan)] = true;
                         // Confirmed: the throttle retry must not re-ask.
                         clearPendingJoin(chan);
@@ -15874,7 +15873,22 @@ private void processEvents() {
     /// netjoin, labeled), a reassembled multiline message, the holder's
     /// attach backlog, or a server-time more than FIBERMLS_FRESH_MS off.
     private bool fiberHistorical(ref IRCRawEvent event) {
-        if (lineFromBacklog || inMultilineMerge || event.getTag("batch").length) return true;
+        return event.getTag("batch").length != 0 || staleLine(event);
+    }
+
+    /// `fiberHistorical`, except that a labeled-response batch only groups the
+    /// replies to a command this connection just sent, so its lines are live.
+    private bool replayedLine(ref IRCRawEvent event) {
+        const reference = event.getTag("batch");
+        if (reference.length) {
+            const batch = reference in openBatches;
+            if (batch is null || batch.historical || batch.type != "labeled-response") return true;
+        }
+        return staleLine(event);
+    }
+
+    private bool staleLine(ref IRCRawEvent event) {
+        if (lineFromBacklog || inMultilineMerge) return true;
         if (event.getTag("time").length) {
             const age = unixMsNow() - event.timestampMs;
             if (age > FIBERMLS_FRESH_MS || age < -FIBERMLS_FRESH_MS) return true;
@@ -22532,6 +22546,18 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         client.processLine(":s 366 me #fresh :End of refreshed NAMES");
         results ~= Ircv3Check("sole operator gets default modes only on the first NAMES after own JOIN",
             first.canFind("MODE #fresh +nt") && count(historyWrites(client), "MODE #fresh +nt") == 1);
+        client.config.bncChannelDefaultModes["#labeled"] = "+nt";
+        client.config.bncChannelDefaultModes["#replayed"] = "+nt";
+        foreach (line; ["@label=app :s BATCH +live labeled-response",
+                "@batch=live :me!u@h JOIN #labeled", "@batch=live :s 353 me = #labeled :@me",
+                "@batch=live :s 366 me #labeled :End of NAMES", ":s BATCH -live",
+                ":s BATCH +old chathistory #replayed",
+                "@batch=old :me!u@h JOIN #replayed", "@batch=old :s 353 me = #replayed :@me",
+                "@batch=old :s 366 me #replayed :End of NAMES", ":s BATCH -old"])
+            client.processLine(line);
+        results ~= Ircv3Check("a labeled JOIN creates its channel with the default modes, replayed history does not",
+            count(historyWrites(client), "MODE #labeled +nt") == 1
+            && !historyWrites(client).canFind("MODE #replayed +nt"));
         client.config.bncChannelDefaultModes["#populated"] = "+nt";
         client.processLine(":me!u@h JOIN #populated");
         client.processLine(":s 353 me = #populated :alice @me");
