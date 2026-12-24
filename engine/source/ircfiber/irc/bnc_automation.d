@@ -67,11 +67,10 @@ mixin template BncChannelAutomation() {
         }
         return false;
     }
-    /// Fired rejoin: kickrejoin delay elapsed. `wasSaved` restores intent.
+    /// Rejoin owed once kickrejoin's delay has passed.
     private struct BncAutoRejoin {
         string chan;
         long dueMs;
-        bool wasSaved;
     }
 
     private enum long BNC_AUTO_TICK_MS = 1_000;       // timer granularity
@@ -230,12 +229,6 @@ mixin template BncChannelAutomation() {
             bncAutoRejoins.remove(key);
             if (bncAutoJoined(r.chan)) continue;
             if (!bncKickRejoinLive(r.chan)) continue;
-            if (r.wasSaved) {
-                removeChannelIntent(config.partedChannels, r.chan);
-                const mapping = casemapping();
-                if (!config.autoJoinChannels.canFind!(c => nicksEqualMapped(c, r.chan, mapping)))
-                    config.autoJoinChannels ~= r.chan;
-            }
             if (!bncAutoSendJoin(r.chan)) {
                 // Queue full: bounded retry, not a spin.
                 r.dueMs = now + BNC_AUTO_REJOIN_FAIL_MS;
@@ -284,6 +277,12 @@ mixin template BncChannelAutomation() {
         // resolves it and a 433 parks us for an hour.
         if (identityStillOwned(want)) return;
         if (enqueueModuleWrite("NICK " ~ want)) bncKeepnickOutstanding = true;
+    }
+
+    /// Whether stickychan is on and lists `chan`.
+    private bool bncAutoKept(string chan) {
+        const ref st = config.bncModules.stickychan;
+        return st.loaded && stickyChannelKept(st, chan, bncAutoMapping());
     }
 
     /// Sticky sweep (ZNC's 60 s StickyChanTimer): rejoin listed channels we
@@ -335,7 +334,7 @@ mixin template BncChannelAutomation() {
     /// pending automation for it is done. Never touch intent lists here;
     /// the core handler owns them.
     private void bncAutomationOnSelfJoin(ref IRCRawEvent event, string chan) {
-        if (fiberHistorical(event)) return;
+        if (replayedLine(event)) return;
         const key = channelIntentKey(chan);
         bncAutoRejoins.remove(key);
         bncAutoCycling.remove(key);
@@ -392,8 +391,20 @@ mixin template BncChannelAutomation() {
         return false;
     }
 
+    /// A removal we are about to undo ourselves does not change what the user
+    /// wants. Restore this channel's lists and store nothing: a connection lost
+    /// before the JOIN still rejoins it, and a refused JOIN retires it as usual.
+    private void bncAutoKeepIntent(ref IRCRawEvent event, string chan) {
+        event.channelIntentCaptured = false;
+        if (!event.channelIntentParted) removeChannelIntent(config.partedChannels, chan);
+        const mapping = casemapping();
+        if (event.channelIntentSaved
+                && !config.autoJoinChannels.canFind!(c => nicksEqualMapped(c, chan, mapping)))
+            config.autoJoinChannels ~= chan;
+    }
+
     /// Self PART echo (live only), after the core handler ran. The cycling
-    /// flag marks automation-internal PARTs and undoes the intent mutation;
+    /// flag marks automation-internal PARTs, which change no saved intent;
     /// explicit PARTs cancel pending rejoins; forced PARTs of sticky
     /// channels rejoin immediately.
     private void bncAutomationOnPart(ref IRCRawEvent event, string chan) {
@@ -402,14 +413,7 @@ mixin template BncChannelAutomation() {
         bncAutoAloneSince.remove(key);
         if (sameNick(event.nick, sessionNick)) {
             if ((key in bncAutoCycling) !is null) {
-                // Cycle PART: restore the saved intent the core handler
-                // just recorded as parted so the queued JOIN lands clean.
-                if (event.channelIntentSaved) {
-                    removeChannelIntent(config.partedChannels, chan);
-                    const mapping = casemapping();
-                    if (!config.autoJoinChannels.canFind!(c => nicksEqualMapped(c, chan, mapping)))
-                        config.autoJoinChannels ~= chan;
-                }
+                bncAutoKeepIntent(event, chan);
                 return;
             }
             if (event.channelIntentExplicit) {
@@ -424,15 +428,10 @@ mixin template BncChannelAutomation() {
             // is independent of the saved auto-join set, so selection keys
             // off the list, not off saved intent. Disabled channels and
             // refused channels never rejoin.
-            const ref st = config.bncModules.stickychan;
             const mapping = casemapping();
-            if (st.loaded && stickyChannelKept(st, chan, bncAutoMapping())
-                    && (key in bncAutoStickyRefused) is null
+            if (bncAutoKept(chan) && (key in bncAutoStickyRefused) is null
                     && !config.disabledChannels.canFind!(c => nicksEqualMapped(c, chan, mapping))) {
-                removeChannelIntent(config.partedChannels, chan);
-                if (event.channelIntentSaved
-                        && !config.autoJoinChannels.canFind!(c => nicksEqualMapped(c, chan, mapping)))
-                    config.autoJoinChannels ~= chan;
+                bncAutoKeepIntent(event, chan);
                 bncAutoSendJoin(chan);
             }
         } else {
@@ -442,23 +441,21 @@ mixin template BncChannelAutomation() {
     }
 
     /// KICK (live only), after the core handler ran. Our own kick schedules
-    /// a delayed rejoin when selected; another member's removal may leave us
-    /// alone and arm the cycle.
+    /// a delayed rejoin when kickrejoin selects the channel, and leaves a
+    /// sticky one to the sweep; another member's removal may leave us alone
+    /// and arm the cycle.
     private void bncAutomationOnKick(ref IRCRawEvent event, string chan, string targetNick) {
         if (fiberHistorical(event)) return;
         const key = channelIntentKey(chan);
         if (sameNick(targetNick, sessionNick)) {
             bncAutoAloneSince.remove(key);
             bncAutoCycling.remove(key);
+            if (event.channelIntentDisabled) return;
             const ref kj = config.bncModules.kickrejoin;
-            if (kj.loaded && !event.channelIntentDisabled
-                    && kickRejoinApplies(kj, chan, bncAutoMapping())) {
-                BncAutoRejoin r;
-                r.chan = chan;
-                r.dueMs = unixMsNow() + cast(long) kj.delaySeconds * 1_000;
-                r.wasSaved = event.channelIntentSaved;
-                bncAutoRejoins[key] = r;
-            }
+            if (kj.loaded && kickRejoinApplies(kj, chan, bncAutoMapping()))
+                bncAutoRejoins[key] = BncAutoRejoin(chan, unixMsNow() + cast(long) kj.delaySeconds * 1_000);
+            else if (!bncAutoKept(chan)) return;
+            bncAutoKeepIntent(event, chan);
         } else {
             // Our own kick of the last member is deliberate: never cycle it.
             if (sameNick(event.nick, sessionNick)) return;
@@ -709,13 +706,7 @@ mixin template BncChannelAutomation() {
         if ((key in bncAutoJoinSent) is null) return;
         bncAutoJoinSent.remove(key);
         bncAutoCycling.remove(key);
-        const ref kj = config.bncModules.kickrejoin;
-        if (kj.loaded && bncKickRejoinLive(target) && (key in bncAutoRejoins) is null) {
-            BncAutoRejoin r;
-            r.chan = normalizeChannelName(target);
-            r.dueMs = unixMsNow() + 60_000;
-            r.wasSaved = true;
-            bncAutoRejoins[key] = r;
-        }
+        if (bncKickRejoinLive(target) && (key in bncAutoRejoins) is null)
+            bncAutoRejoins[key] = BncAutoRejoin(normalizeChannelName(target), unixMsNow() + 60_000);
     }
 }

@@ -9549,7 +9549,7 @@ final class PersistentIRCClient {
         // server what its effective limit actually is.
         refreshFloodExemption(chan);
         probeChannelFlood(chan);
-        if (!fiberHistorical(event)) applyFirstJoinModes(chan, recoveringGap);
+        if (!replayedLine(event)) applyFirstJoinModes(chan, recoveringGap);
         import std.datetime : Clock;
         const whoNow = Clock.currTime.toUnixTime!long;
         if (chan in channelUsers) {
@@ -9629,6 +9629,14 @@ final class PersistentIRCClient {
         foreach (target, key; config.bncChannelKeys)
             if (nicksEqualMapped(target, channel, casemapping())) return key;
         return "";
+    }
+
+    /// `JOIN <one channel>` that somebody asked for, with its saved password.
+    private string withSavedJoinKey(string line) {
+        if (!line.startsWith("JOIN ") || line[5 .. $].canFind!(c => c == ' ' || c == ',')) return line;
+        const channel = line[5 .. $];
+        const key = automaticJoinKey(channel);
+        return key.length && safeAutomaticJoinKey(channel, key) ? line ~ " " ~ key : line;
     }
 
     private bool safeAutomaticJoinKey(string channel, string key) {
@@ -11977,6 +11985,8 @@ final class PersistentIRCClient {
         lastDataReceivedSecs = lastPongReceivedSecs;
         idleEmitted = false;
         beginServicesGeneration();
+        // After the epoch is minted: the lookup stands down when it changes.
+        restoreQueryBuffersFromHistory();
         bncState().newSocket(unixMsNow());
         BncPendingWrite[] ordinaryWrites;
         foreach (entry; pacedQueue)
@@ -12211,9 +12221,10 @@ final class PersistentIRCClient {
         // PASS must be sent before NICK/USER per RFC 1459 §4.1
         if (config.serverPass.length > 0) sendRaw("PASS " ~ config.serverPass);
         sendRaw("NICK " ~ sessionNick);
-        // `config.ident` is the user-chosen IRC username ("ident"); empty —
-        // the default — keeps the historical `USER <nick>` line byte-for-byte.
-        sendRaw("USER " ~ (config.ident.length ? config.ident : sessionNick) ~ " 0 * :" ~ config.realName);
+        // `ident` is the user-chosen IRC username; empty — the default —
+        // keeps the historical `USER <nick>` line byte-for-byte.
+        const identity = registrationIdentity();
+        sendRaw("USER " ~ (identity.ident.length ? identity.ident : sessionNick) ~ " 0 * :" ~ identity.realName);
 
         ubyte[STREAM_BUFFER_SIZE] buf;
         inboundPartial = null;
@@ -12404,7 +12415,6 @@ final class PersistentIRCClient {
                             externalRefusalAtMs = 0;
                             externalRefusalReason = "";
                             releaseRegistrationPermit();
-                            restoreQueryBuffersFromHistory();
                             // Registration NICK has no separate echo: 001 is
                             // its confirmation, not an outstanding /nick.
                             const welcomeParams = evt.getParams();
@@ -12478,12 +12488,12 @@ final class PersistentIRCClient {
                             // reject PRIVMSG with 451, leaving an auth command that
                             // NickServ never sees and can never resolve. Reclaim is
                             // available on the authenticated socket after registration.
-                            if (!alternateNickAttempted && config.altNick.length
-                                    && !sameNick(config.altNick, requestedNick)
-                                    && !sameNick(config.altNick, sessionNick)) {
+                            if (!alternateNickAttempted && identity.altNick.length
+                                    && !sameNick(identity.altNick, requestedNick)
+                                    && !sameNick(identity.altNick, sessionNick)) {
                                 alternateNickAttempted = true;
                                 registrationFallbackAttempts--;
-                                sessionNick = config.altNick;
+                                sessionNick = identity.altNick;
                                 sendRaw("NICK " ~ sessionNick);
                                 break;
                             }
@@ -12809,6 +12819,26 @@ final class PersistentIRCClient {
         sendInitialAutomaticJoins();
         runConnectPerform(prefs);
         if (joinsAwaitingConfirm.length) scheduleJoinConfirmSweep();
+    }
+
+    private struct RegistrationIdentity { string ident, realName, altNick; }
+
+    /// What this network registers with. The account defaults (ZNC's user-level
+    /// Ident, RealName and Altnick) fill in only what the network leaves empty.
+    /// IRC Fiber's own network takes its identity from the account itself.
+    private RegistrationIdentity registrationIdentity() {
+        auto identity = RegistrationIdentity(config.ident, config.realName, config.altNick);
+        if (config.systemManaged || (identity.ident.length && identity.realName.length && identity.altNick.length))
+            return identity;
+        try {
+            const account = loadPerformPreferences();
+            if (!identity.ident.length) identity.ident = account.bncDefaultIdent;
+            if (!identity.realName.length) identity.realName = account.bncDefaultRealName;
+            if (!identity.altNick.length) identity.altNick = account.bncDefaultAltNick;
+        } catch (Exception) {
+            logWarn("Account preferences unavailable; registering %s without identity defaults", config.name);
+        }
+        return identity;
     }
 
     /// Snapshot the owning account's settings once per successful registration.
@@ -13927,9 +13957,8 @@ private void processEvents() {
                         bncAutomationOnSelfJoin(event, chan);
                         captureChannelIntent(event, chan, true);
                         channelState[chan] = "";
-                        if (foldNick(chan) !in confirmedMembership)
-                            if (!fiberHistorical(event))
-                                firstNamesPending[channelIntentKey(chan)] = true;
+                        if (foldNick(chan) !in confirmedMembership && !replayedLine(event))
+                            firstNamesPending[channelIntentKey(chan)] = true;
                         confirmedMembership[foldNick(chan)] = true;
                         // Confirmed: the throttle retry must not re-ask.
                         clearPendingJoin(chan);
@@ -15873,7 +15902,22 @@ private void processEvents() {
     /// netjoin, labeled), a reassembled multiline message, the holder's
     /// attach backlog, or a server-time more than FIBERMLS_FRESH_MS off.
     private bool fiberHistorical(ref IRCRawEvent event) {
-        if (lineFromBacklog || inMultilineMerge || event.getTag("batch").length) return true;
+        return event.getTag("batch").length != 0 || staleLine(event);
+    }
+
+    /// `fiberHistorical`, except that a labeled-response batch only groups the
+    /// replies to a command this connection just sent, so its lines are live.
+    private bool replayedLine(ref IRCRawEvent event) {
+        const reference = event.getTag("batch");
+        if (reference.length) {
+            const batch = reference in openBatches;
+            if (batch is null || batch.historical || batch.type != "labeled-response") return true;
+        }
+        return staleLine(event);
+    }
+
+    private bool staleLine(ref IRCRawEvent event) {
+        if (lineFromBacklog || inMultilineMerge) return true;
         if (event.getTag("time").length) {
             const age = unixMsNow() - event.timestampMs;
             if (age > FIBERMLS_FRESH_MS || age < -FIBERMLS_FRESH_MS) return true;
@@ -17399,7 +17443,7 @@ private void processEvents() {
                         pacedQueue = pacedQueue[1 .. $];
                         continue;
                     }
-                }
+                } else line = withSavedJoinKey(line);
                 // An enrichment admitted before the complaint must not
                 // become a delayed WHOIS storm after it.
                 if (auto read = line in optionalReads) {
@@ -17458,7 +17502,7 @@ private void processEvents() {
             }
 
             pacedQueue = pacedQueue[1 .. $];
-            writingAutomaticJoin = (entry.line in automaticJoinLines) !is null;
+            writingAutomaticJoin = entry.fromModule || (entry.line in automaticJoinLines) !is null;
             scope(exit) writingAutomaticJoin = false;
             automaticJoinLines.remove(entry.line);
             initialAutomaticJoins.remove(entry.line);
@@ -20171,21 +20215,35 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
             ++client.joinRetryEpoch;
             client.connection.close();
         }
+        // What the event processor would store as left, since the last call.
+        string[] storedAsLeft() {
+            string[] left;
+            IRCRawEvent event;
+            while (events.bufferFill && events.tryConsumeOne(event, Duration.zero))
+                if ((event.command == "KICK" || event.command == "PART") && event.channelIntentCaptured)
+                    left ~= event.getParams()[0];
+            return left;
+        }
+        bool saved(string chan) {
+            return client.config.autoJoinChannels.canFind(chan)
+                && !client.config.partedChannels.canFind(chan);
+        }
         bringUp(client);
         check("registration auto-join reaches the wire once",
             occurrences(received, "JOIN #t") == 1);
+        storedAsLeft();
         // Kick → immediate rejoin (delay 0), intent restored.
         client.processLine(":op!u@h KICK #t me :bye"); // direct: no reply expected
+        check("a kick kickrejoin will undo stays saved, before and after a lost connection",
+            saved("#t") && !storedAsLeft().length);
         client.bncAutoTickMs = 0;
         client.bncAutomationTick();
         sleep(150.msecs);
         client.processOutboundQueue();
         sleep(50.msecs);
         check("kick schedules an immediate rejoin", occurrences(received, "JOIN #t") == 2);
-        check("rejoin restores the saved channel",
-            client.config.autoJoinChannels.canFind("#t")
-            && !client.config.partedChannels.canFind("#t"));
         pumpFor(client); // consume the rejoin echo + NAMES
+        check("the rejoined channel is still saved", saved("#t"));
         // `except` wins: kicked again, no rejoin.
         auto cfg2 = client.config;
         cfg2.bncModules.kickrejoin.except = ["#t"];
@@ -20197,6 +20255,7 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         client.processOutboundQueue();
         sleep(50.msecs);
         check("kickrejoin except suppresses the rejoin", occurrences(received, "JOIN #t") == 2);
+        check("a kick nothing will undo is stored as left", storedAsLeft() == ["#t"] && !saved("#t"));
         // Sticky sweep joins the listed channel the engine is out of.
         auto cfg3 = client.config;
         cfg3.bncModules.kickrejoin.except = null;
@@ -20209,6 +20268,21 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         sleep(50.msecs);
         check("sticky sweep joins the listed channel", occurrences(received, "JOIN #s") == 1);
         pumpFor(client);
+        // A kicked sticky channel is not a leave: the next sweep returns to it.
+        auto stickyOnly = client.config;
+        stickyOnly.bncModules.kickrejoin.loaded = false;
+        client.updateConfig(stickyOnly);
+        client.processLine(":op!u@h KICK #s me :bye");
+        check("a kicked sticky channel stays saved", saved("#s") && !storedAsLeft().length);
+        client.bncAutoSweepMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("the sticky sweep rejoins after a kick", occurrences(received, "JOIN #s") == 2);
+        pumpFor(client);
+        client.updateConfig(cfg3);
         // Forced PART of a sticky channel rejoins immediately (live event).
         const joinsBefore = occurrences(received, "JOIN #s");
         client.processLine(":me!u@h PART #s");
@@ -20218,6 +20292,7 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         check("forced part of a sticky channel rejoins at once",
             occurrences(received, "JOIN #s") == joinsBefore + 1);
         pumpFor(client);
+        check("a forced part the sticky list undoes stays saved", saved("#s") && !storedAsLeft().length);
         // Voice grant on matching hostmask while holding op.
         client.processLine(":alice!bob@trusted.example JOIN #s");
         sleep(150.msecs);
@@ -20254,6 +20329,7 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         check("autocycle parts the lone channel", occurrences(received, "PART #s") == partsBefore + 1);
         check("autocycle rejoins at once", occurrences(received, "JOIN #s") == rejoinsBefore + 1);
         pumpFor(client);
+        check("a cycled channel stays saved", saved("#s") && !storedAsLeft().canFind("#s"));
         // Refusal parks the channel: 474 on a sticky join, then silence.
         bannedChan = "#r";
         auto cfg4 = client.config;
@@ -22499,6 +22575,18 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         client.processLine(":s 366 me #fresh :End of refreshed NAMES");
         results ~= Ircv3Check("sole operator gets default modes only on the first NAMES after own JOIN",
             first.canFind("MODE #fresh +nt") && count(historyWrites(client), "MODE #fresh +nt") == 1);
+        client.config.bncChannelDefaultModes["#labeled"] = "+nt";
+        client.config.bncChannelDefaultModes["#replayed"] = "+nt";
+        foreach (line; ["@label=app :s BATCH +live labeled-response",
+                "@batch=live :me!u@h JOIN #labeled", "@batch=live :s 353 me = #labeled :@me",
+                "@batch=live :s 366 me #labeled :End of NAMES", ":s BATCH -live",
+                ":s BATCH +old chathistory #replayed",
+                "@batch=old :me!u@h JOIN #replayed", "@batch=old :s 353 me = #replayed :@me",
+                "@batch=old :s 366 me #replayed :End of NAMES", ":s BATCH -old"])
+            client.processLine(line);
+        results ~= Ircv3Check("a labeled JOIN creates its channel with the default modes, replayed history does not",
+            count(historyWrites(client), "MODE #labeled +nt") == 1
+            && !historyWrites(client).canFind("MODE #replayed +nt"));
         client.config.bncChannelDefaultModes["#populated"] = "+nt";
         client.processLine(":me!u@h JOIN #populated");
         client.processLine(":s 353 me = #populated :alice @me");
@@ -22696,6 +22784,21 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
             if (event.command == "474") persisted = event.persistChannelIntent;
         results ~= Ircv3Check("unknown raw-JOIN refusal carries internal persistence correlation to the consumer",
             persisted);
+    }
+    {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        cfg.bncChannelKeys["#locked"] = "fixture-key";
+        auto ch = EngineEventChannel.create();
+        auto client = new PersistentIRCClient(cfg, ch);
+        scope (exit) { ++client.joinRetryEpoch; ch.close(); }
+        client.joinChannel("#Locked");
+        client.joinChannel("#open");
+        client.sendRaw("JOIN #locked", true);
+        client.sendRaw("JOIN #locked typed-key", true);
+        results ~= Ircv3Check("a requested JOIN uses the channel's saved password, a typed one wins",
+            historyWrites(client) == ["JOIN #locked fixture-key", "JOIN #open",
+                "JOIN #locked fixture-key", "JOIN #locked typed-key"]);
     }
     foreach (numeric; ["474"]) {
         NetworkConfig cfg;
@@ -24814,7 +24917,7 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     }
     scope (exit) cleanup();
     /// The real registration read loop, then attemptConnectionImpl's
-    /// RPL_WELCOME tail for the services generation.
+    /// tail for the services generation and the private-chat lookup.
     void register() {
         c.connection = connectTCP("127.0.0.1", listener.bindAddress.port);
         // Match a fresh holder DIAL/attemptConnectionImpl boundary, rather
@@ -24825,6 +24928,7 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
         c.connectedAtMs = unixMsNow();
         c.state = ConnectionState.connected;
         c.beginServicesGeneration();
+        c.restoreQueryBuffersFromHistory();
         drain();
     }
 
@@ -24953,7 +25057,8 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
                 hookTimes ~= gotAt[i];
             }
         }
-        check(name, hooks == expected && performReads == readsBefore + 1 && correctPerformOwner);
+        // One read for the identity defaults, one for the connect hooks.
+        check(name, hooks == expected && performReads == readsBefore + 2 && correctPerformOwner);
         if (wait)
             check("legacy WAIT pauses between the account and network connect scripts",
                 hookTimes.length == 2 && hookTimes[1] - hookTimes[0] >= 900);
@@ -24988,6 +25093,29 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
             && got[altStart .. $].canFind("NICK fixture-alt")
             && !got[altStart .. $].canFind("NICK me_"));
     }
+
+    // The account's identity fills in only what the network leaves empty.
+    failPerformPrefs = false;
+    foreach (own; [false, true]) {
+        closeSocket(accepted - 1);
+        c.resetConnectionTelemetry();
+        alternateRefusal = "433";
+        performPrefs.bncDefaultIdent = "acct";
+        performPrefs.bncDefaultRealName = "Account Name";
+        performPrefs.bncDefaultAltNick = "account-alt";
+        c.config.ident = own ? "mine" : "";
+        c.config.realName = own ? "My Name" : "";
+        c.config.altNick = own ? "fixture-alt" : "";
+        const identityStart = got.length;
+        register();
+        const sent = got[identityStart .. $];
+        check(own ? "a network's own identity wins over the account defaults"
+                : "a network without its own identity registers with the account defaults",
+            sent.canFind(own ? "USER mine 0 * :My Name" : "USER acct 0 * :Account Name")
+            && c.sessionNick == (own ? "fixture-alt" : "account-alt"));
+    }
+    performPrefs = UserPreferences.init;
+    c.config.ident = c.config.realName = "";
 
     // Nick collision with both SASL and a saved NickServ password. The
     // fallback nick is not itself registered to the authenticated account.
@@ -25041,6 +25169,11 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     c.sendRaw("PING :optional-bucket-exempt");
     check("protocol-critical direct writes do not consume the optional user bucket",
         c.bncFloodCredit == beforeProtocol && c.pacedQueue.length == 1);
+    c.joinChannel("#key-before");
+    const askedSnapshot = c.snapshotSession(true);
+    check("a requested JOIN that has to wait is queued without the channel's password",
+        askedSnapshot.bncPendingWrites.canFind!(entry => entry.line == "JOIN #key-before")
+        && !askedSnapshot.bncPendingWrites.canFind!(entry => entry.line.canFind("scratch-")));
     auto failed = new PersistentIRCClient(c.config, ch);
     failed.state = ConnectionState.connected;
     failed.syncUserFlood(unixMsNow());
