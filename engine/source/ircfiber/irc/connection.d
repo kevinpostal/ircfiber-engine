@@ -54,7 +54,7 @@ import ircfiber.network_write_gate : NetworkWriter, runNetworkWrite,
     NetworkWriteUnavailableException, retainNetworkWriteUncertainty;
 import ircfiber.irc.reconnect : ExponentialBackoff;
 import ircfiber.irc.sasl : buildSaslPlainPayload, ScramSha256Client;
-import ircfiber.irc.ban_classify : isBanError, isThrottleError;
+import ircfiber.irc.ban_classify : isBanError, isConnectionLimit, isThrottleError;
 import ircfiber.storage.buffer : sanitizeUtf8;
 import ircfiber.engine.session_snapshot : SessionSnapshot, ServerFeaturesSnapshot,
     SESSION_SNAPSHOT_SCHEMA, MAX_JOIN_CAPACITY_DENIALS, toJSON;
@@ -461,7 +461,11 @@ import ircfiber.netaddr : canonicalHost, isPublicUnicast;
 
 // Per-host circuit breaker: see ircfiber.irc.host_breaker.
 import ircfiber.irc.host_breaker : recordHostFailure, recordHostSuccess, canConnectToHost, hostCooldownRemaining;
-import ircfiber.irc.exit_share : EXIT_SHARE_MAX, enterExit, exitShare, ircNetworkOf, leaveExit;
+import ircfiber.irc.exit_share : enterExit, exitShare, limitedNetwork, leaveExit, tryEnterExit;
+import ircfiber.irc.connection_limits : budgetExit, defaultExitLimit, ircNetworkOf, protectedNetwork;
+import ircfiber.irc.connection_admission : ConnectionLease, claimConnection, stillAdmitted, releaseConnection, recordRefusal;
+import ircfiber.irc.connection_usage : ConnectionUsage;
+import ircfiber.irc.registered_ident : IdentBinding, hasIrcRegistration;
 private shared static this() {
     try { if (gMullvadLock is null) gMullvadLock = new Object(); } catch (Throwable) {}
 }
@@ -615,7 +619,10 @@ private class RoutingPolicyBlockedException : Exception {
     string code;
     this(string code, string detail = "") {
         this.code = code;
-        super(code == "routing_policy_unavailable" || code == "invalid_stored_routing"
+        super(code == "connection_limit" || code == "exit_full"
+            ? (detail.length ? detail : "Waiting for a free connection on this IRC network. We’ll retry automatically.")
+            : code == "session_ban" ? "This IRC network banned your connection. Contact the network before reconnecting."
+            : code == "routing_policy_unavailable" || code == "invalid_stored_routing"
             ? code : "Routing policy permits no available route" ~ detail);
     }
 }
@@ -639,12 +646,6 @@ private RouteKind[] requireRoutingOrder(string host, const RoutingPreferences ro
     if (effective.order.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked");
     return effective.order;
-}
-
-/// `order` for a user this host has banned during a live session
-/// (`bannedInSession`): the last resort, always listed last, is not for them.
-private RouteKind[] withoutLastResort(RouteKind[] order, bool bannedInSession) {
-    return bannedInSession && order.length && order[$ - 1] == RouteKind.digitalocean ? order[0 .. $ - 1] : order;
 }
 
 private void requirePermittedRoute(string host, const RoutingPreferences routing, RouteKind kind) {
@@ -970,8 +971,7 @@ private void dropOldRefusals(ref long[string] refused, long nowMs) {
         if (nowMs - refused[key] >= HOST_EGRESS_BAN_MS) refused.remove(key);
 }
 
-/// How long a ban during a live session keeps the user off the last-resort
-/// exit on that host. IRC does not say when a ban ends, so this outlasts most.
+/// A personal ban applies to every route and server on the IRC network.
 private enum SESSION_BAN_SECS = 30 * 24 * 60 * 60L;
 private enum EGRESS_LOSS_MAX_AGE_MS = 120_000L;
 private enum EGRESS_LOSS_WINDOW_MS = 90_000L;
@@ -1790,18 +1790,20 @@ enum DIRECT_EGRESS_LABEL = "direct";
 ///
 /// `mayRetarget` is false when the route is only avoided by one network: it
 /// stays healthy for the host, so the picker does not retarget a free slot.
-/// `bannedInSession` rules out the last resort (see withoutLastResort).
+/// A live-session ban is not a reason to try another exit.
 private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, bool unauthenticated = false,
                                          RoutingPreferences routing = RoutingPreferences.init,
                                          string nativeSource = "", bool mayRetarget = true,
                                          bool bannedInSession = false) {
-    auto order = withoutLastResort(configuredRoutingOrder(hostLower, routing), bannedInSession);
+    if (bannedInSession) return false;
+    const network = limitedNetwork(hostLower);
+    auto order = configuredRoutingOrder(hostLower, routing);
     if (order.length == 0) return false;
     loadMullvadPool();
     // Read once outside the pool lock: an excluded exit is not an
     // alternative that can justify immediately retrying a ban/SASL gate.
     const admissions = poolAdmissions(order);
-    order = withoutLastResort(configuredRoutingOrder(hostLower, routing), bannedInSession);
+    order = configuredRoutingOrder(hostLower, routing);
     const now = nowMsSafe();
     bool admissible(string label) {
         auto a = label in admissions;
@@ -1814,11 +1816,14 @@ private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, boo
         const nativeKey = "ipv6:" ~ nativeSource;
         if (nativeSource.length && order.canFind(RouteKind.ipv6) && nativeKey != bannedKey
                 && !isEgressBannedForHost(hostLower, nativeKey)
+                && exitShare(network, nativeKey) < defaultExitLimit
                 && !(skipGated && isEgressSaslGatedLocked(hostLower, nativeKey))) return true;
         foreach (p; getHealthyProxiesForHostLocked(hostLower)) {
             if (!order.canFind(p.provider)) continue;
             if (!admissible(p.label)) continue;
             const key = slotBanKey(p);
+            if (p.provider == RouteKind.digitalocean || exitShare(network,
+                    budgetExit(key, p.provider == RouteKind.nordvpn)) >= defaultExitLimit) continue;
             if (key != bannedKey && !(skipGated && isEgressSaslGatedLocked(hostLower, key))) return true;
         }
         // A free controllable slot is an alternative in itself: it can be
@@ -1830,6 +1835,7 @@ private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, boo
                     return true;
         }
         return order.canFind(RouteKind.direct) && bannedKey != DIRECT_EGRESS_LABEL && !isEgressBannedForHost(hostLower, DIRECT_EGRESS_LABEL)
+            && exitShare(network, DIRECT_EGRESS_LABEL) < defaultExitLimit
             && !(skipGated && isEgressSaslGatedLocked(hostLower, DIRECT_EGRESS_LABEL));
     }
     if (gMullvadLock !is null) synchronized (gMullvadLock) return check();
@@ -2486,26 +2492,19 @@ private struct RouteCandidate {
     string trialToken;
 }
 
-/// Takes the next route to dial out of `left`: the first planned one, except
-/// that an exit which already carries EXIT_SHARE_MAX connections to this IRC
-/// network waits for the others, the emptiest first. NordVPN has ten seats for
-/// everyone, so full exits ahead of it are no reason to take one. The last
-/// resort stays last, and routes that refused this network (`refused`) come
-/// after all others, longest ago first: a server refusing every exit is retried
-/// through each of them in turn.
-private RouteCandidate takeRoute(ref RouteCandidate[] left, string ircNetwork, const(long[string]) refused) {
+/// Preserve policy order within a tier. Prefer an approved direct route on
+/// inherited settings only. A capacity shortage must not consume a scarce
+/// Nord seat ahead of another permitted, free route.
+private RouteCandidate takeRoute(ref RouteCandidate[] left, bool fullAhead, bool registered,
+                                 const(long[string]) refused) {
     import std.typecons : tuple;
     size_t next;
     auto first = tuple(long.max, int.max);
-    bool fullAhead;
     foreach (i, ref c; left) {
-        const refusedAt = refused.get(c.hostBanKey, 0L);
-        const share = exitShare(ircNetwork, c.hostBanKey);
-        const full = share >= EXIT_SHARE_MAX;
-        const rank = tuple(refusedAt, c.kind == RouteKind.digitalocean ? int.max
-            : c.kind == RouteKind.nordvpn && fullAhead ? int.max - 1 : full ? share : 0);
+        const rank = tuple(refused.get(c.hostBanKey, 0L),
+            c.kind == RouteKind.digitalocean ? 2 : c.kind == RouteKind.nordvpn && fullAhead ? 1
+            : c.kind == RouteKind.direct && registered ? -1 : 0);
         if (i == 0 || rank < first) { first = rank; next = i; }
-        if (full && !refusedAt && c.kind != RouteKind.nordvpn) fullAhead = true;
     }
     auto route = left[next];
     left = left[0 .. next] ~ left[next + 1 .. $];
@@ -2946,8 +2945,7 @@ private void noteRouteOutcome(string endpointKey, string hostLower, MullvadProxy
 
 /// The egress policy loop behind `happyEyeballsConnect`. `dial` performs one
 /// holder dial; it is the seam unit tests replace the holder transport with.
-/// `refused` is this network's own `refusedRoutes`; `bannedInSession` rules out
-/// the last resort (see withoutLastResort).
+/// `refused` records silent registration failures. Explicit bans stop the plan.
 private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string networkId, string host, ushort port,
                                                string tlsMode, RoutingPreferences routing, bool unauthenticated,
                                                string ipv6BindAddr, ConnectProgress progress,
@@ -2956,9 +2954,10 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                                                const(long[string]) refused = null, bool bannedInSession = false) {
     import std.string : toLower;
     auto hostLower = host.toLower();
-    auto order = withoutLastResort(requireRoutingOrder(hostLower, routing), bannedInSession);
+    if (bannedInSession) throw new RoutingPolicyBlockedException("session_ban");
+    requireRoutingOrder(hostLower, routing);
     auto healthyForHost = getHealthyProxiesForHost(hostLower);
-    order = withoutLastResort(requireRoutingOrder(hostLower, routing), bannedInSession);
+    auto order = requireRoutingOrder(hostLower, routing);
     const orderNowMs = unixMsNow();
     const endpointKey = routeEndpointKey(hostLower, port, tlsMode.toLower());
     // Filter the complete permitted provider set before pin resolution,
@@ -3105,15 +3104,24 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     bool terminalDnsTcpOnly = true;
     bool nordBlocked;
     bool destinationFailed;
-    const ircNetwork = ircNetworkOf(hostLower);
+    const ircNetwork = limitedNetwork(hostLower);
+    const registered = routing.inherit && !routing.preferredExit.length && hasIrcRegistration(hostLower);
+    bool capacityHit;
+    bool transportFailed;
     // Routes that demand SASL come after everything else.
     while (toTry.length + gatedLast.length) {
         // Chosen for each dial and counted at once: networks that connect at
         // the same moment see each other and spread out.
-        auto candidate = toTry.length ? takeRoute(toTry, ircNetwork, refused)
-                                      : takeRoute(gatedLast, ircNetwork, refused);
-        enterExit(ircNetwork, candidate.hostBanKey);
-        scope(exit) leaveExit(ircNetwork, candidate.hostBanKey);
+        auto candidate = toTry.length ? takeRoute(toTry, capacityHit, registered, refused)
+                                      : takeRoute(gatedLast, capacityHit, registered, refused);
+        if (candidate.kind == RouteKind.digitalocean &&
+                (!transportFailed || capacityHit || nordBlocked || refused.length)) continue;
+        const budget = budgetExit(candidate.hostBanKey, candidate.kind == RouteKind.nordvpn);
+        if (!tryEnterExit(ircNetwork, budget)) {
+            capacityHit = true;
+            continue;
+        }
+        scope(exit) leaveExit(ircNetwork, budget);
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped during routing");
         auto proxy = candidate.proxy;
         const kind = candidate.kind;
@@ -3199,6 +3207,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             terminalDnsTcpOnly = false;
             if (trialToken.length)
                 settleTrial(exitRef(proxy), trialToken, EgressTrialOutcome.abort, "");
+            if (e.code == "exit_full") { capacityHit = true; continue; }
             if (e.code != "routing_policy_blocked") throw e;
             // Another explicitly permitted tier may remain. No route/health
             // evidence is recorded for a policy refusal.
@@ -3231,30 +3240,15 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             if (e.msg.canFind("TLS handshake timed out")) {
                 banEgressForHost(host, candidate.hostBanKey);
             }
-            // OpenSSL "wrong version number" (0A00010B) right after tcp_open
-            // means the bytes we got back were not a TLS record at all — a
-            // G/K/Z-lined address answered in plaintext (ERROR :Closing
-            // Link: ... (Z-Lined): ...) and our TLS client never got far
-            // enough to read it as text, just far enough to fail the
-            // record-type parse. Confirmed live against this exact failure
-            // (irc.supernets.org Z-lines Mullvad's IPv6 ranges with "ENTER
-            // THE VOID"): every one of us/de/ch read back the plaintext 465
-            // + NOTICE + ERROR, which OpenSSL reports only as this error
-            // code. The reconnect-loop's "tunnel closed" inference
-            // (consecutiveTlsClosed, 15 min) never sees it — different
-            // wording — so without this the engine retried all 3 banned
-            // exits on every single (re)connect before falling through to
-            // NordVPN. Treat it as confirmed as a spelled-out Z-line
-            // (applyBanPolicy's full HOST_EGRESS_BAN_MS), not the shorter
-            // inferred ban: we are reading the same server-side rejection,
-            // just through a different code path.
-            if (e.msg.canFind("wrong version number")) {
-                banEgressForHost(host, candidate.hostBanKey);
-            }
+            // Plaintext on a TLS port can be an IRC refusal, not a transport
+            // outage. Never walk the remaining addresses to get past it.
+            if (e.msg.canFind("wrong version number")) throw e;
+            if (isRouteDialFailure(e)) transportFailed = true;
             continue;
         }
     }
     used = EgressUsed.init;
+    if (capacityHit) throw new RoutingPolicyBlockedException("connection_limit");
     // Every candidate failed once: say which phase each one died in (a TLS
     // EOF on every route reads very differently from TCP refusals). The
     // route memory only learned failures here, nothing is claimed to work.
@@ -3667,6 +3661,175 @@ Ircv3Check[] serverHangupRouteChecks() {
     ];
 }
 
+/// Run the production planner and lease boundary against a loopback-only
+/// IRC peer that refuses the fourth concurrent connection or a second login
+/// by the same owner. No DNS lookups or public IRC connections in this test.
+version (FiberMlsWireHarness)
+Ircv3Check[] connectionBudgetChecks(RedisStorage redis) {
+    import vibe.core.net : listenTCP;
+    import vibe.core.task : Task;
+    import vibe.stream.operations : readLine;
+    import vibe.data.json : parseJsonString;
+    import ircfiber.testing.isolated_db : isolatedTestRedis;
+    if (redis is null) return null;
+    auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
+    scope(exit) h.close();
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    auto replacement = isolatedTestRedis("connection budget takeover");
+    scope(exit) replacement.close();
+    enum size = 40;
+    enum sid = "limits-fixture";
+    Ircv3Check[] checks;
+    int live, peak, refused, served;
+    bool[string] online;
+    auto server = listenTCP(0, (TCPConnection peer) {
+        try {
+            const nick = (cast(const(char)[]) peer.readLine(128, "\n")).strip.idup;
+            if (!nick.startsWith("NICK ")) return;
+            const user = (cast(const(char)[]) peer.readLine(128, "\n")).strip.idup;
+            if (!user.startsWith("USER ") || user in online || live >= 3) {
+                refused++;
+                peer.write("ERROR :Connection limit exceeded\r\n");
+                return;
+            }
+            online[user] = true;
+            live++;
+            served++;
+            if (live > peak) peak = live;
+            scope(exit) { online.remove(user); live--; }
+            peer.write(":test 001 " ~ nick[5 .. $] ~ " :Welcome\r\n");
+            peer.flush();
+            peer.readLine(128, "\n");
+        } catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) server.stopListening();
+    PersistentIRCClient[size] clients;
+    TCPConnection[size] sockets;
+    bool[size] finished;
+    string[size] errors;
+    foreach (i; 0 .. size) {
+        NetworkConfig cfg;
+        cfg.id = randomUUID();
+        cfg.name = "budget-" ~ i.to!string;
+        cfg.host = i % 2 ? "irc.undernet.org" : "zorro.us.ix.undernet.org";
+        clients[i] = new PersistentIRCClient(cfg, events, redis, sid, randomUUID());
+    }
+    scope(exit) {
+        foreach (i, client; clients) {
+            if (sockets[i].connected) sockets[i].close();
+            client.resetConnectionTelemetry();
+        }
+        redis.getDb().del(RedisKeys.egressLimits(sid));
+    }
+    void attempt(size_t i) {
+        auto c = clients[i];
+        TCPConnection dial(RouteCandidate route, out DialResult result) {
+            DialRequest req;
+            req.host = c.config.host;
+            c.reserveConnection(req, route.kind);
+            c.validateConnectionLease();
+            auto conn = connectTCP("127.0.0.1", server.bindAddress.port);
+            conn.write("NICK " ~ c.config.name ~ "\r\nUSER " ~ c.ownerId.toString() ~ " 0 * :test\r\n");
+            conn.flush();
+            if (!(cast(const(char)[]) conn.readLine(256, "\n")).canFind(" 001 "))
+                throw new Exception("unexpected refusal from loopback server");
+            return conn;
+        }
+        EgressUsed used;
+        DialResult result;
+        try {
+            sockets[i] = connectThroughEgressPlan(&dial, c.config.id.toString(), c.config.host, 6667, "none",
+                testRouting([RouteKind.direct]), true, "", null, "", used, result);
+            c.activeEgressLocationId = used.locationId;
+            c.countExit();
+            c.capacityWaitSince = 0;
+        } catch (RoutingPolicyBlockedException e) {
+            if (e.code != "connection_limit") throw e;
+            if (!c.capacityWaitSince) c.capacityWaitSince = unixMsNow();
+        }
+    }
+    void burst() {
+        Task[] tasks;
+        foreach (i; 0 .. size) if (!finished[i] && !sockets[i].connected)
+            tasks ~= runTask((size_t n) nothrow {
+                try attempt(n); catch (Exception e) { errors[n] = e.msg; }
+            }, i);
+        foreach (task; tasks) task.join();
+        foreach (error; errors) if (error.length) throw new Exception(error);
+    }
+    burst();
+    ConnectionUsage usage;
+    foreach (c; clients) c.collectUsage(usage);
+    usage.publish(redis, sid, unixMsNow());
+    auto snapshot = parseJsonString(redis.getDb().get(RedisKeys.egressLimits(sid)).idup);
+    checks ~= Ircv3Check("40 simultaneous sign-ons: three active, 37 waiting, none refused",
+        live == 3 && refused == 0 && snapshot["rows"][0]["used"].get!long == 3
+        && snapshot["waiting"][0]["count"].get!long == 37);
+    // Simulate holder takeover without closing any upstream TCP streams.
+    foreach (i, old; clients) if (sockets[i].connected) {
+        auto next = new PersistentIRCClient(old.config, events, replacement, sid, old.ownerId);
+        old.uncountExit();
+        next.activeEgressLocationId = DIRECT_EGRESS_LABEL;
+        next.countExit();
+        next.adoptHeldLease();
+        clients[i] = next;
+        old.endConnectionLease();
+        auto extra = ConnectionLease("undernet.org", "other", randomUUID().toString(), "", old.ownerId.toString());
+        checks ~= Ircv3Check("one login per person survives takeover and late release",
+            claimConnection(redis, extra, 3) == "duplicate" && stillAdmitted(replacement, next.connectionLease));
+        releaseConnection(redis, extra);
+    }
+    burst();
+    checks ~= Ircv3Check("a restart adds no new sockets while the address is full", served == 3 && live == 3);
+    foreach (_; 0 .. size) {
+        if (!live) break;
+        foreach (i, c; clients) if (sockets[i].connected) {
+            sockets[i].write("QUIT\r\n");
+            sockets[i].flush();
+            while (!sockets[i].empty) sockets[i].readLine(128, "\n");
+            sockets[i].close();
+            c.resetConnectionTelemetry();
+            finished[i] = true;
+        }
+        burst();
+    }
+    checks ~= Ircv3Check("all 40 eventually registered; at most three at once; zero server refusals",
+        served == 40 && peak == 3 && !live && !refused);
+
+    enum approved = "irc.registered.test";
+    if (hasIrcRegistration(approved)) {
+        checks ~= Ircv3Check("direct is preferred only when approved and permitted",
+            h.connect(approved) == ["direct"] &&
+            h.connect(approved, testRouting([RouteKind.mullvad])) == ["de"]);
+        DialResult endpoint;
+        endpoint.localIp = "172.16.1.3";
+        endpoint.localPort = 39410;
+        endpoint.peerIp = "192.0.2.1";
+        endpoint.peerPort = 6667;
+        IdentBinding binding;
+        auto account = clients[0].ownerId;
+        binding.bind(redis, sid, approved, account, endpoint, unixMsNow());
+        const first = binding.ident;
+        auto key = RedisKeys.identBindings(sid);
+        checks ~= Ircv3Check("direct ident answers for the holder socket only",
+            first.length == 8 && first[0] == 'u' &&
+            redis.getDb().hget(key, "172.16.1.3:39410:192.0.2.1:6667").startsWith(first ~ ":"));
+        binding.clear(redis, sid);
+        checks ~= Ircv3Check("teardown revokes the ident", !redis.getDb().exists(key));
+        binding.bind(replacement, sid, approved, account, endpoint, unixMsNow());
+        checks ~= Ircv3Check("same person keeps the same ident after an engine swap", first == binding.ident);
+        binding.clear(replacement, sid);
+        binding.bind(redis, sid, approved, clients[1].ownerId, endpoint, unixMsNow());
+        checks ~= Ircv3Check("other people get distinct idents", binding.ident.length && first != binding.ident);
+        binding.clear(redis, sid);
+        endpoint.peerIp = "192.0.2.2";
+        binding.bind(redis, sid, approved, account, endpoint, unixMsNow());
+        checks ~= Ircv3Check("unlisted peer receives no user identity", !binding.ident.length && !redis.getDb().exists(key));
+    }
+    return checks;
+}
+
 /// Exits shared by several networks: how many of one IRC network's connections
 /// they take, whom a ban on them is held against, and what happens when none is
 /// left.
@@ -3686,25 +3849,27 @@ Ircv3Check[] sharedExitRouteChecks() {
     // The pile-up of 2026-12-24: the first success made one exit the remembered
     // route, so five networks met there and the server banned the address.
     h.remember(host, "de", true);
-    fill("de-ber", EXIT_SHARE_MAX);
+    fill("de-ber", defaultExitLimit);
     checks ~= Ircv3Check("an exit with three connections to the IRC network steps back, even if it worked best",
         h.connect(host) == ["ch"] && h.connect("eu.irc.crowd.example") == ["ch"]);
     checks ~= Ircv3Check("other IRC networks keep using it", h.connect("irc.elsewhere.example") == ["de"]);
     checks ~= Ircv3Check("a pinned exit is no exception",
         h.connect(host, testRouting([RouteKind.mullvad, RouteKind.direct], "de")) == ["ch"]);
-    fill("ch-zrh", EXIT_SHARE_MAX + 1);
+    fill("ch-zrh", defaultExitLimit + 1);
     checks ~= Ircv3Check("full exits lead on to the next route in the order, but take no NordVPN seat",
         h.connect(host) == ["direct"]);
-    checks ~= Ircv3Check("and nobody is locked out: with every route full, the emptiest one is used",
-        h.connect(host, testRouting([RouteKind.mullvad])) == ["de"]);
+    checks ~= Ircv3Check("when every permitted exit is full the user waits without a dial",
+        !h.connect(host, testRouting([RouteKind.mullvad])).length
+        && cast(RoutingPolicyBlockedException) h.failed !is null
+        && h.failed.msg.canFind("Waiting for a free connection"));
     h.failWith = ["de": "tcp", "ch": "tcp", "direct": "tcp"];
-    checks ~= Ircv3Check("a seat is taken once every other route has failed",
-        h.connect(host) == ["direct", "de", "ch", "nord-se"]);
+    checks ~= Ircv3Check("a full route cannot be retried after a transport failure",
+        h.connect(host) == ["direct", "nord-se"]);
     h.failWith = null;
     gRouteMemory = RouteMemory.init;
     drain("de-ber");
     drain("ch-zrh");
-    fill(DIRECT_EGRESS_LABEL, EXIT_SHARE_MAX);
+    fill(DIRECT_EGRESS_LABEL, defaultExitLimit);
     foreach (key; ["de-ber", "ch-zrh"]) banEgressForHost(host, key);
     checks ~= Ircv3Check("and by a network with no Mullvad exit left, as before", h.connect(host) == ["nord-se"]);
     hostEgressBanUntil = null;
@@ -3789,11 +3954,11 @@ Ircv3Check[] sharedExitRouteChecks() {
     one.observed001AtMs = unixMsNow();
     one.handleServerError("You are banned from this server- SASL authentication to a verified NickServ account is required.");
     one.handleServerError("Closing Link: 192.0.2.1 (K-Lined)");
-    const afterAddressBan = one.sessionBan;
+    const afterAddressBan = one.bannedInSession();
     one.addressBanned = false; // the next connection
     one.handleServerError("Closing Link: 192.0.2.1 (K-Lined)");
     checks ~= Ircv3Check("a ban on the address is not held against the user, a later one on them is",
-        !afterAddressBan && one.sessionBan);
+        !afterAddressBan && one.bannedInSession());
     hostEgressBanUntil = null;
 
     // Libera on 2026-12-24: the login worked, but a VPN exit needs a verified
@@ -3948,8 +4113,14 @@ Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
     me.activeRoute = "direct";
     me.applyRegistrationRefusal("You are banned from this server");
     h.bannedInSession = me.bannedInSession();
-    checks ~= Ircv3Check("addresses refused at sign-on lead to it right away",
-        me.throttledUntil == 0 && h.connect(host, routing) == [label]);
+    checks ~= Ircv3Check("a sign-on ban waits instead of taking the last resort",
+        me.throttledUntil > unixMsNow() && !h.connect(host, routing).length);
+    if (redis !is null) {
+        auto retry = ConnectionLease(ircNetworkOf(host), "direct", "other");
+        checks ~= Ircv3Check("the hold applies after an engine restart on another address",
+            claimConnection(redis, retry, defaultExitLimit) == "blocked");
+        redis.getDb().hdel(RedisKeys.connectionHolds(), ircNetworkOf(host));
+    }
 
     me.observed001AtMs = unixMsNow();
     me.handleServerError("Closing Link: me[192.0.2.1] (K-Lined: spam)");
@@ -3959,8 +4130,8 @@ Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
         && me.throttledUntil > unixMsNow());
     hostEgressBanUntil = null;
     h.failWith = ["de": "tls", "ch": "tls", "nord-se": "tls", "direct": "tcp"];
-    checks ~= Ircv3Check("that user still moves between every other route",
-        h.connect(host, routing) == ["de", "ch", "nord-se", "direct"]);
+    checks ~= Ircv3Check("a personal ban stops every route for that user",
+        !h.connect(host, routing).length);
 
     // A server that hangs up on or ignores every sign-on without a reason, at
     // the pace retries slow to: one address per attempt, an hour apart.
@@ -3980,8 +4151,8 @@ Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
         dropOldRefusals(stuck.refusedRoutes, unixMsNow());
         h.refused = stuck.refusedRoutes;
     }
-    checks ~= Ircv3Check("hourly retries work through every address and end at it",
-        walked == ["de", "ch", "nord-se", "direct", label]);
+    checks ~= Ircv3Check("a silent refusal is not a transport outage for the last resort",
+        !walked.canFind(label));
     foreach (ref at; stuck.refusedRoutes) at -= HOST_EGRESS_BAN_MS;
     dropOldRefusals(stuck.refusedRoutes, unixMsNow());
     h.refused = stuck.refusedRoutes;
@@ -3993,8 +4164,9 @@ Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
         checks ~= Ircv3Check("Reconnect, an engine swap and a re-added network find the ban",
             client(mine).bannedInSession() && client(mine, "REFUSING.example.org.").bannedInSession()
             && ttl > SESSION_BAN_SECS - 60 && ttl <= SESSION_BAN_SECS);
-        checks ~= Ircv3Check("it is held against that user on that host only",
-            !client(theirs).bannedInSession() && !client(mine, "elsewhere.example.org").bannedInSession());
+        checks ~= Ircv3Check("one user cannot dodge the ban through a server alias",
+            !client(theirs).bannedInSession() && client(mine, "elsewhere.example.org").bannedInSession()
+            && !client(mine, "elsewhere.example.net").bannedInSession());
         redis.getDb().del(me.sessionBanKey());
         auto cutOff = client(theirs);
         cutOff.redis = new RedisStorage("127.0.0.1", 1);
@@ -4002,9 +4174,9 @@ Ircv3Check[] lastResortRouteChecks(RedisStorage redis) {
         checks ~= Ircv3Check("an unreadable record counts as a ban", cutOff.bannedInSession());
     }
     auto moved = me.config;
-    moved.host = "elsewhere.example.org";
+    moved.host = "elsewhere.example.net";
     me.updateConfig(moved);
-    checks ~= Ircv3Check("a different server starts clean", !me.sessionBan);
+    checks ~= Ircv3Check("a different IRC network starts clean", !me.bannedInSession());
     return checks;
 }
 
@@ -7206,7 +7378,7 @@ final class PersistentIRCClient {
         long[string]        refusedRoutes;
         /// This host banned the user during a live session of this client; the
         /// durable record is RedisKeys.egressSessionBan.
-        bool                sessionBan;
+        long                sessionBanUntil;
         /// This connection's ban was about its address, not the person (isAddressBan).
         bool                addressBanned;
         /// The server took this network's SASL login but wants more of the
@@ -7220,6 +7392,9 @@ final class PersistentIRCClient {
         /// Where countExit() counted this connection; "" = not counted.
         string              exitNetwork;
         string              exitKey;
+        ConnectionLease     connectionLease;
+        IdentBinding        identBinding;
+        long                capacityWaitSince;
         /// Full proxy host that won (e.g. "tailscale-mullvad-de:1055").
         string              activeEgressHost;
         /// Resolved Tailnet IP of the active proxy (e.g. "100.117.47.8").
@@ -8033,6 +8208,7 @@ final class PersistentIRCClient {
         egressSlotHeld = activeEgressLabel.length > 0;
         if (egressSlotHeld) holdSlot(activeEgressLabel);
         countExit();
+        adoptHeldLease();
         // A recovery trial in flight keeps its owner token: this engine
         // settles it only through the store's fence and only after a fresh
         // post-window PING it sends itself is answered (the probe resets with
@@ -8487,7 +8663,8 @@ final class PersistentIRCClient {
         auto normalizedHost = stripHostBrackets(req.host).strip.toLower;
         while (normalizedHost.length > 1 && normalizedHost[$ - 1] == '.')
             normalizedHost = normalizedHost[0 .. $ - 1];
-        const key = normalizedHost ~ ":" ~ req.port.to!string ~ "|" ~ identity;
+        const key = connectionLease.token.length ? connectionLease.network ~ "|" ~ connectionLease.exit
+            : normalizedHost ~ ":" ~ req.port.to!string ~ "|" ~ identity;
         while (true) {
             requireMaintenanceRegistration();
             if (!mayDial()) throw new HolderUnavailableException("registration wait cancelled");
@@ -8837,9 +9014,11 @@ final class PersistentIRCClient {
             socketCertGeneration = "";
             try holder.closeClaim(id, holderInstance, holderConnectedAtMs, quit);
             catch (HolderUnavailableException e) {
+                endConnectionLease(true);
                 logWarn("transportClose: holder unavailable, upstream %s for %s left to the holder's detach timeout (%s)",
                     id, config.name, e.msg);
             } catch (Exception e) {
+                endConnectionLease(true);
                 logWarn("transportClose: holder CLOSE %s failed for %s: %s", id, config.name, e.msg);
             }
         }
@@ -10077,11 +10256,77 @@ final class PersistentIRCClient {
         sendAutomaticJoins(pending, true);
     }
 
+    /// Use the pool's actual current endpoint, not the label a plan saw before
+    /// a yielding approval. validateConcreteDial fences retargets after this.
+    private void reserveConnection(const ref DialRequest req, RouteKind kind) {
+        const network = limitedNetwork(req.host);
+        if (!network.length) return;
+        string exit = DIRECT_EGRESS_LABEL;
+        if (req.hasProxy) {
+            exit = "";
+            withPoolLock({
+                foreach (ref proxy; mullvadPool) if (proxy.label == req.tag.egressLabel)
+                    exit = slotBanKey(&proxy);
+            });
+            if (!exit.length) throw new HolderUnavailableException("no concrete connection budget");
+        }
+        auto lease = ConnectionLease(network, budgetExit(exit, kind == RouteKind.nordvpn),
+            config.id.toString(), "", ownerId.toString());
+        string verdict;
+        try verdict = claimConnection(redis, lease, defaultExitLimit);
+        catch (Exception) {
+            throw new RoutingPolicyBlockedException("connection_limit",
+                "Waiting for connection limits to become available. We’ll retry automatically.");
+        }
+        if (verdict == "full") throw new RoutingPolicyBlockedException("exit_full");
+        if (verdict != "ok") throw new RoutingPolicyBlockedException("connection_limit",
+            verdict == "duplicate" ? "Waiting for your existing connection to this IRC network to close."
+            : "This IRC network refused new connections. We’ll retry after the pause.");
+        connectionLease = lease;
+    }
+
+    private void validateConnectionLease() {
+        if (!connectionLease.token.length) return;
+        bool allowed;
+        try allowed = stillAdmitted(redis, connectionLease);
+        catch (Exception) { allowed = false; }
+        if (!allowed) throw new RoutingPolicyBlockedException("connection_limit",
+            "New connections to this IRC network are paused. We’ll retry automatically.");
+    }
+
+    private void adoptHeldLease() {
+        if (!exitNetwork.length || !exitKey.length || redis is null) return;
+        auto lease = ConnectionLease(exitNetwork, exitKey, config.id.toString(), "", ownerId.toString());
+        try {
+            claimConnection(redis, lease, defaultExitLimit, true);
+            if (exitKey.length) connectionLease = lease;
+            else releaseConnection(redis, lease);
+        } catch (Exception e) {
+            // Never disconnect a proven socket on Redis failure. The local
+            // count remains in force and the snapshot retries adoption.
+            logWarn("Held connection budget unavailable: %s", e.msg);
+        }
+    }
+
+    package(ircfiber) void collectUsage(ref ConnectionUsage usage) {
+        if (exitKey.length && !connectionLease.token.length) adoptHeldLease();
+        usage.add(connectionLease, capacityWaitSince ? limitedNetwork(config.host) : "", capacityWaitSince);
+    }
+
+    private void endConnectionLease(bool uncertain = false) nothrow {
+        auto previous = connectionLease;
+        connectionLease = ConnectionLease.init;
+        if (!previous.token.length || uncertain) return; // ambiguous DIAL expires conservatively
+        try releaseConnection(redis, previous);
+        catch (Exception e) logWarn("Connection budget release deferred to expiry: %s", e.msg);
+    }
+
     /// Counts this connection against the exit it uses, until releaseEgressSlot().
     private void countExit() {
         uncountExit();
-        exitNetwork = ircNetworkOf(config.host);
-        exitKey = activeEgressKey();
+        exitNetwork = limitedNetwork(config.host);
+        if (!exitNetwork.length) return;
+        exitKey = budgetExit(activeEgressKey(), activeRoute == "nordvpn");
         enterExit(exitNetwork, exitKey);
     }
 
@@ -10096,10 +10341,14 @@ final class PersistentIRCClient {
     /// Idempotent by construction — both are cleared before the release.
     private void releaseEgressSlot() nothrow {
         uncountExit();
-        if (!egressSlotHeld) return;
-        egressSlotHeld = false;
-        releaseSlot(egressSlotLabel);
-        egressSlotLabel = "";
+        if (egressSlotHeld) {
+            egressSlotHeld = false;
+            releaseSlot(egressSlotLabel);
+            egressSlotLabel = "";
+        }
+        try identBinding.clear(redis, serverId);
+        catch (Exception e) logWarn("Ident binding expires automatically: %s", e.msg);
+        endConnectionLease();
     }
 
     private void clearEgressTrial() nothrow {
@@ -10405,10 +10654,13 @@ final class PersistentIRCClient {
         }
         if (config.bncModules.autoreply != cfg.bncModules.autoreply) autoreplyNotBeforeMs = null;
         syncUserFlood(unixMsNow());
-        if (cfg.host != config.host) { refusedRoutes = null; sessionBan = false; }
+        if (cfg.host != config.host) {
+            refusedRoutes = null;
+            if (ircNetworkOf(cfg.host) != ircNetworkOf(config.host)) sessionBanUntil = 0;
+        }
         if (cfg.host != config.host || cfg.sasl != config.sasl || cfg.saslUsername != config.saslUsername
                 || cfg.saslPassword != config.saslPassword) saslUnqualified = false;
-        if (cfg != config) awaitingRoute = false; // new settings get their own attempt
+        if (cfg != config) { awaitingRoute = false; capacityWaitSince = 0; }
         const automationOldModules = config.bncModules;
         config = cfg;
         syncUserFlood(unixMsNow());
@@ -10482,21 +10734,22 @@ final class PersistentIRCClient {
     }
 
     private string sessionBanKey() const {
-        return RedisKeys.egressSessionBan(ownerId.toString(), canonicalHost(config.host));
+        return RedisKeys.egressSessionBan(ownerId.toString(), ircNetworkOf(config.host));
     }
 
-    /// Has this host banned the user during a live session? Then the last
-    /// resort is not theirs to use, however they got here: Reconnect, an engine
-    /// swap and a re-added network all find the record. Unreadable means yes.
     private bool bannedInSession() {
-        if (sessionBan || redis is null) return sessionBan;
-        try return redis.getDb().exists(sessionBanKey());
-        catch (Exception) return true;
+        if (sessionBanUntil > unixMsNow()) return true;
+        if (redis is null) return false;
+        try {
+            const current = sessionBanKey();
+            const old = RedisKeys.egressSessionBan(ownerId.toString(), canonicalHost(config.host));
+            return redis.getDb().exists(current) || (old != current && redis.getDb().exists(old));
+        } catch (Exception) return true;
     }
 
     private void rememberSessionBan(string text) {
-        sessionBan = true;
-        logJsonMap("warn", "connection", "Banned during a live session — last-resort exit withheld",
+        sessionBanUntil = unixMsNow() + SESSION_BAN_SECS * 1000;
+        logJsonMap("warn", "connection", "Personal ban — all routes withheld",
             ["network": config.name, "host": config.host, "message": text, "event": "egress_session_ban"]);
         if (redis is null) return;
         try redis.getDb().setEX(sessionBanKey(), SESSION_BAN_SECS, text);
@@ -10509,6 +10762,7 @@ final class PersistentIRCClient {
     /// inferred-ban window.
     private void avoidFailedRegistrationRoute(string failure, bool hadServerError) {
         if (isShutdownRequested || detachedForHotSwap || hadServerError || !routeDialed) return;
+        if (protectedNetwork(ircNetworkOf(config.host))) return;
         const lower = failure.toLower();
         const hungUp = lower.canFind("closed");
         if (!(hungUp || lower.canFind("registration timeout")
@@ -10534,6 +10788,7 @@ final class PersistentIRCClient {
     /// `start()` worker task and any test harness can invoke it;
     /// callers must still set initial state via `start()`.
     package void runConnectionLoop() {
+        scope(exit) capacityWaitSince = 0;
         // An attached session (hot swap) enters the loop already connected;
         // its first drop must not read "Failed to connect".
         bool wasEverConnected    = state == ConnectionState.connected;
@@ -10577,6 +10832,7 @@ final class PersistentIRCClient {
         while (!isShutdownRequested) {
             if (!config.hasUpstreamServer() || config.disabled || config.servicesProvisioningPending) {
                 state = ConnectionState.disconnected;
+                capacityWaitSince = 0;
                 emitZeroRetryStatus();
                 sleep(5.seconds);
                 continue;
@@ -10605,6 +10861,7 @@ final class PersistentIRCClient {
                     lastDisconnectReason = "";
                     awaitingNordSeat = false;
                     awaitingRoute = false;
+                    capacityWaitSince = 0;
                     emptyPlans = 0;
 
                     if (failureReasons.length > 0) {
@@ -10637,7 +10894,10 @@ final class PersistentIRCClient {
                 if (holderConnId.length && !hadServerError && !isShutdownRequested
                         && recoverHolderRelay()) continue;
                 if (!waitsForNordSeat(e)) awaitingNordSeat = false;
-                if (cast(RoutingPolicyBlockedException) e is null) awaitingRoute = false;
+                if (cast(RoutingPolicyBlockedException) e is null) {
+                    awaitingRoute = false;
+                    capacityWaitSince = 0;
+                }
                 if (holderGenerationLost && maintenanceActive()) {
                     // Planned process loss is not an egress health signal.
                     lastDisconnectReason = hadServerError ? lastErrorText : errMsg;
@@ -10712,7 +10972,10 @@ final class PersistentIRCClient {
                     // No upstream dial is permitted. Do not call
                     // handleDisconnection or count a host failure.
                     lastEmittedReason = policy.msg;
-                    waitOutClosedRoutes(policy.msg);
+                    const waiting = policy.code == "connection_limit" || policy.code == "exit_full";
+                    if (!waiting) capacityWaitSince = 0;
+                    else if (!capacityWaitSince) capacityWaitSince = unixMsNow();
+                    waitOutClosedRoutes(policy.msg, waiting || policy.code == "session_ban");
                     continue;
                 }
                 // SASL park (parkNetwork already persisted `disabled`,
@@ -10829,29 +11092,15 @@ final class PersistentIRCClient {
                     recordCounter("ircfiber.keepalive.timeout_disconnect", 1, ["host": config.host, "egress": activeEgressLabel]);
                     recordSilentEgressLoss(config.host, activeEgressLabel, activeEgressLocationId);
                 }
-                // An IP ban on a TLS port never reaches us as text: InspIRCd
-                // answers a Z-lined address with a plaintext ERROR and closes,
-                // which the TLS client reports as "SSL/TLS tunnel closed"
-                // right after tcp_open. Two of those in a row on the same
-                // egress, with another route available, means rotate — the
-                // same failover a spelled-out Z-line gets in applyBanPolicy,
-                // but with a shorter host-ban since we are inferring.
+                // A repeated TLS close can be a plaintext rejection rather
+                // than a transport outage. Wait instead of switching exits.
                 const tlsClosed = hadSelectedTransport
                     && (reason.canFind("tunnel closed") || errMsg.canFind("tunnel closed"));
                 consecutiveTlsClosed = tlsClosed ? consecutiveTlsClosed + 1 : 0;
-                if (tlsClosed && consecutiveTlsClosed >= TLS_CLOSED_ROTATE_AFTER) {
-                    import std.string : toLower;
-                    const banKey = activeEgressLocationId.length > 0
-                        ? activeEgressLocationId : DIRECT_EGRESS_LABEL;
-                    if (hasAllowedAlternative(banKey)) {
-                        banEgressForHost(config.host, banKey, TLS_CLOSED_ROTATE_BAN_MS);
-                        consecutiveTlsClosed = 0;
-                        emitLog("info", "TLS handshake keeps being closed via "
-                            ~ (activeEgressLabel.length ? egressProviderName(activeEgressLabel) ~ " exit " ~ egressDisplay() : "the direct host IP")
-                            ~ " — likely an IP ban on that address; switching to a different exit.");
-                        logJsonMap("warn", "connection", "Repeated TLS close — rotating egress",
-                            ["network": config.name, "host": config.host, "egress": banKey, "event": "egress_tls_close_rotate"]);
-                    }
+                if (consecutiveTlsClosed >= TLS_CLOSED_ROTATE_AFTER) {
+                    consecutiveTlsClosed = 0;
+                    throttledUntil = unixMsNow() + TLS_CLOSED_ROTATE_BAN_MS;
+                    emitLog("info", "Repeated TLS closure. Pausing reconnection for 15 minutes.");
                 }
                 if (!wasRegistered && !hadSelectedTransport && !hadServerError
                         && !dialPlainFallback && provenTerminalDnsTcp(e))
@@ -11132,7 +11381,8 @@ final class PersistentIRCClient {
     /// No route this network may use is open. Says so once, then waits until
     /// one is: a ban ran out, an exit came back, or the routing or the network's
     /// settings changed.
-    private void waitOutClosedRoutes(string reason) {
+    private void waitOutClosedRoutes(string reason, bool timed = false) {
+        if (reason != lastDisconnectReason) awaitingRoute = false;
         lastDisconnectReason = reason;
         state = ConnectionState.waiting_to_retry;
         if (!awaitingRoute) {
@@ -11157,6 +11407,7 @@ final class PersistentIRCClient {
             try return hasAllowedAlternative("", lacksLogin);
             catch (Exception) return false;
         }
+        if (timed) { pause(15); return; }
         if (maintenanceActive()) { pause(5); return; } // a frozen route has its own rules
         if (open()) {
             // Planning found nothing all the same, for example an idle exit
@@ -11627,6 +11878,7 @@ final class PersistentIRCClient {
     /// bookkeeping and the TLS details; emits the post-connect timeline.
     private void dialViaHolder(string tlsMode) {
         if (holder is null) throw new HolderUnavailableException("no connection holder configured");
+        if (bannedInSession()) throw new RoutingPolicyBlockedException("session_ban");
         if (!config.hasUpstreamServer() || config.disabled || config.servicesProvisioningPending)
             throw new HolderUnavailableException("network has no admitted upstream server");
         requireMaintenanceRegistration();
@@ -11674,6 +11926,7 @@ final class PersistentIRCClient {
             }
             scope(exit) completeRegistrationStart();
             const dialIdentity = concreteDialIdentity(req);
+            reserveConnection(req, kind);
             try {
                 auto result = dialWithOwnership(holder, req, progress, redis, serverId,
                     () => getStopping || detachedForHotSwap,
@@ -11696,6 +11949,7 @@ final class PersistentIRCClient {
                             throw new HolderUnavailableException("canonical dial configuration changed");
                         }
                         requirePermittedRoute(config.host, config.routing, kind);
+                        validateConnectionLease();
                         validateConcreteDial(req, trialToken, dialIdentity);
                     },
                     (string identity) {
@@ -11715,6 +11969,8 @@ final class PersistentIRCClient {
                     if (currentCertGeneration() != expectedCertGeneration
                             || !certificatePresentationAllowed(expectedCertGeneration))
                         throw new HolderUnavailableException("client identity changed during dial");
+                    if (kind == RouteKind.direct)
+                        identBinding.bind(redis, serverId, req.host, ownerId, result, unixMsNow());
                 }
                 observedUpstreamHost = req.host;
                 observedUpstreamPort = req.port;
@@ -11724,6 +11980,7 @@ final class PersistentIRCClient {
                 bool ambiguous = sent;
                 if (cast(HolderErrorException) error) ambiguous = false;
                 if (auto failed = cast(DialFailedException) error) ambiguous = sent && failed.phase == "holder";
+                endConnectionLease(ambiguous);
                 if (ambiguous && registrationPermit && !registrationPermitUnproven) {
                     if (auto nord = cast(NordDialUnprovenException) error) {
                         registrationAdmission.retainTerminalClaim(registrationPermit,
@@ -11766,7 +12023,7 @@ final class PersistentIRCClient {
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
                     config.routing, lacksLogin,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
-                    &mayDial, &ownedDial, refusedRoutes, bannedInSession());
+                    &mayDial, &ownedDial, refusedRoutes);
             }
             holderConnId = dr.id;
             routeDialed = true;
@@ -11790,13 +12047,13 @@ final class PersistentIRCClient {
             activeEgressLocation = used.locationText;
             egressSlotLabel = used.label;
             egressSlotHeld = used.label.length > 0;
+            activeRoute = routeToken(used.kind);
             countExit();
             egressTrialToken = used.trialToken;
             egressTrialExit = used.trialExit;
             egressTrialProbeSentMs = 0;
             activePeerIp = dr.peerIp;
             activeLocalIp = dr.localIp;
-            activeRoute = routeToken(used.kind);
             if (used.fallbackReason.length || used.kind == RouteKind.ipv6)
                 routingFallbackReason = used.fallbackReason;
             tlsInfoValid = dr.tlsOk;
@@ -12827,7 +13084,8 @@ final class PersistentIRCClient {
     /// Ident, RealName and Altnick) fill in only what the network leaves empty.
     /// IRC Fiber's own network takes its identity from the account itself.
     private RegistrationIdentity registrationIdentity() {
-        auto identity = RegistrationIdentity(config.ident, config.realName, config.altNick);
+        auto identity = RegistrationIdentity(identBinding.ident.length ? identBinding.ident : config.ident,
+            config.realName, config.altNick);
         if (config.systemManaged || (identity.ident.length && identity.realName.length && identity.altNick.length))
             return identity;
         try {
@@ -13162,16 +13420,16 @@ private void processEvents() {
     /// A refusal while registering (465, or ERROR before 001). SASL demands
     /// go first — Libera's account-exempt K-line also says "banned", but only
     /// bans connections that do not log in — then bans, then throttles. May
-    /// throw SaslParkedException (applySaslGatePolicy, applyBanPolicy).
+    /// throw SaslParkedException (applySaslGatePolicy).
     private void applyRegistrationRefusal(string text) {
         if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
         lastErrorText = text;
         externalRefusalAtMs = unixMsNow();
         externalRefusalReason = text.length > 2048 ? text[0 .. 2048].idup : text;
-        if (maintenanceActive()) return; // record refusal, never rotate frozen affinity
-        if (isSaslRequiredRefusal(text)) applySaslGatePolicy(text);
-        else if (isBanError(text)) applyBanPolicy(text, true);
-        else if (isThrottleError(text)) throttledUntil = Clock.currTime.toUnixTime!long * 1000 + 300_000;
+        if (isSaslRequiredRefusal(text)) {
+            if (!maintenanceActive()) applySaslGatePolicy(text);
+        } else if (isBanError(text) || isConnectionLimit(text)) applyBanPolicy(text);
+        else if (!maintenanceActive() && isThrottleError(text)) throttledUntil = unixMsNow() + 300_000;
     }
 
     /// The server refused this connection until it logs in with SASL
@@ -13220,67 +13478,31 @@ private void processEvents() {
             ["network": config.name, "host": config.host, "egress": key, "event": "sasl_gate_incomplete"]);
     }
 
-    /// Server banned us (Z/G/K-line, "banned from", ...). Ban the egress
-    /// that was in use for this host — the bare host IP counts as an
-    /// egress too (DIRECT_EGRESS_LABEL) — then either fail over right
-    /// away or wait out the ban window:
-    ///   - another route remains (an exit that is healthy and not banned
-    ///     for this host, or the direct path) → `throttledUntil = 0` so
-    ///     the reconnect loop retries on the normal short backoff and the
-    ///     picker, which now skips the banned egress, lands on a
-    ///     different IP. This is the whole point of the Mullvad pool: a
-    ///     ban on one address must not cost the user 30 minutes. For a
-    ///     network without SASL, routes the host SASL-gates do not count.
-    ///   - only SASL-gated routes remain, the network has no SASL and
-    ///     `mayPark` (registration-time refusals) → park and ask for the
-    ///     account (Libera: K-lined direct IP, gated Mullvad exits).
-    ///   - nothing else to try (empty pool, everything banned, or the user
-    ///     pinned the banned route) → keep the 30-minute window as before.
-    /// Every branch tells the user what happened in the _server buffer.
-    /// A ban after the welcome is about the user, not only the address, so it
-    /// also closes the last resort to them — unless the server blamed the
-    /// address. It may say why only once: Libera sends the reason as 465 and
-    /// then a bare "(K-Lined)".
-    private void applyBanPolicy(string text, bool mayPark = false) {
-        import std.string : toLower;
-        if (isAddressBan(text)) addressBanned = true;
-        if (observed001AtMs > 0 && !addressBanned) rememberSessionBan(text);
-        // The swap that painted us with a banned address must not be
-        // repeated: a fiber session dying while asserting clientIp means
-        // that address is unsafe to assert until the ban is long gone
-        // (see webircSwapSuppressed). Unconditional: whether the ban hit
-        // the asserted address or the socket, re-asserting it next
-        // redial walks back into the kill zone either way.
+    /// Do not carry a refusal to another address. A personal ban during
+    /// a live session stops only that account; capacity and address blocks
+    /// stop new registrations network-wide. No existing socket is evicted.
+    private void applyBanPolicy(string text) {
+        if (isAddressBan(text) || isConnectionLimit(text)) addressBanned = true;
         if (clientIp.length) suppressWebircSwapFor(config.host, clientIp);
-
-        const banKey = activeEgressKey();
-        const via = egressVia();
-        const hostLower = config.host.toLower();
-        const unauthenticated = lacksLogin;
-        banEgressForHost(config.host, banKey);
-        routingFallbackReason = banKey ~ " [registration ban]: " ~ text;
-        logJsonMap("warn", "connection", "Egress host-banned after G/K/Z-line",
-            ["network": config.name, "host": config.host, "egress": banKey, "event": "egress_host_ban"]);
-        if (hasAllowedAlternative(banKey, unauthenticated)) {
-            throttledUntil = 0;
-            emitLog("info", "Banned via " ~ via ~ " — retrying through a different exit.");
-            logJsonMap("warn", "connection", "Server BAN detected — failing over to another egress",
-                ["network": config.name, "message": text, "egress": banKey, "event": "server_ban_failover"]);
-        } else if (mayPark && unauthenticated && hostHasSaslGates(hostLower)) {
-            emitLog("info", "Banned via " ~ via ~ ", and every other route only admits "
-                ~ (saslUnqualified ? "verified accounts." : "connections that log in with SASL."));
-            const msg = saslRequiredMessage();
-            logJsonMap("error", "connection", "Server BAN with only SASL-gated routes left — parking",
-                ["network": config.name, "message": text, "egress": banKey, "event": "server_ban_sasl_only"]);
-            parkNetwork(msg, "sasl_required", "sasl_required_parked");
-            throw new SaslParkedException(msg);
-        } else {
-            throttledUntil = Clock.currTime.toUnixTime!long * 1000 + 30 * 60 * 1000;
-            emitLog("info", "Banned via " ~ via ~ " and no other exit is available"
-                ~ " — retrying in 30 minutes.");
-            logJsonMap("error", "connection", "Server BAN detected (ZLINE/GLINE) — 30m backoff",
-                ["network": config.name, "message": text, "egress": banKey, "event": "server_ban_detected"]);
+        if (observed001AtMs > 0 && !addressBanned) {
+            rememberSessionBan(text);
+            throttledUntil = sessionBanUntil;
+            return;
         }
+        const network = limitedNetwork(config.host);
+        const key = activeEgressKey();
+        long duration = isBanError(text) ? 86_400_000L : 1_800_000L;
+        if (redis !is null && network.length) {
+            auto lease = connectionLease.token.length ? connectionLease :
+                ConnectionLease(network, budgetExit(key, activeRoute == "nordvpn"), config.id.toString());
+            try duration = recordRefusal(redis, lease, text, defaultExitLimit);
+            catch (Exception e) logError("Cannot persist IRC registration hold for %s: %s", network, e.msg);
+        }
+        throttledUntil = unixMsNow() + duration;
+        banEgressForHost(config.host, key, duration);
+        emitLog("info", "New connections paused after the IRC server refused this address. Existing connections stay up.");
+        logJsonMap("warn", "connection", "IRC network paused new registrations",
+            ["network": network, "egress": key, "event": "egress_host_ban"]);
     }
 
     /// Common implementation of the `case "ERROR":` body — sets
@@ -13291,7 +13513,7 @@ private void processEvents() {
     /// detector in `processLine`.
     private void handleServerError(string text) {
         lastErrorText = text;
-        if (isBanError(text)) {
+        if (isBanError(text) || isConnectionLimit(text)) {
             lastDisconnectReason = text;
             emitConnectionFail(text, text);
             applyBanPolicy(text);
@@ -18197,7 +18419,6 @@ private void processEvents() {
             // Settle a recovery trial while the session's uptime is known.
             settleEgressTrialOnEnd(connectedAtMs > 0 ? unixMsNow() - connectedAtMs : 0, isShutdownRequested);
             state = ConnectionState.disconnected;
-            resetConnectionTelemetry();
             // When the relay ended from the holder's side (upstream EOF, TLS
             // read error, detach timeout…) the holder knows why; surface that
             // instead of the generic "Connection lost".
@@ -18221,8 +18442,10 @@ private void processEvents() {
             try {
                 transportClose();
             } catch (Exception e) {
+                endConnectionLease(true);
                 logWarn("Error closing transport for %s: %s", config.host, e.msg);
             }
+            resetConnectionTelemetry();
             // Emit DISCONNECTED lifecycle event so the frontend always
             // learns about the state transition, even when the disconnect
             // happens outside the catch block (e.g. processEvents data-loss
