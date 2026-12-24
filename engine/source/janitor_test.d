@@ -140,8 +140,9 @@ void runEnginejanitorReapsOrphan() {
         (!keyExists(redis, "irc:state:" ~ sid ~ ":n1"));
     check!("postcondition: control queue gone")
         (!keyExists(redis, RedisKeys.control(sid)));
-    check!("postcondition: server-assignments gone")
-        (!keyExists(redis, RedisKeys.serverAssignments(sid)));
+    // A lapsed heartbeat does not prove that the holder closed its sockets.
+    check!("postcondition: server-assignments SURVIVE")
+        (keyExists(redis, RedisKeys.serverAssignments(sid)));
 
     // Audit event written?
     bool foundEvent = false;

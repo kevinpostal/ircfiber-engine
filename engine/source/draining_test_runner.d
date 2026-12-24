@@ -11,12 +11,12 @@ import vibe.data.json : Json, parseJson, parseJsonString;
 //
 //  Tests the enterprise-grade draining recovery system:
 //   1. markDraining sets the draining flag via struct serialisation
-//   2. updateHeartbeat clears the draining flag
+//   2. updateHeartbeat keeps the draining flag
 //   3. clearDraining removes all draining artifacts from Redis
 //   4. Stale draining detection (TTL expiry + heartbeat staleness)
 //   5. Bootstrap clearing of stale draining
 //   6. registerServer clears draining on re-registration
-//   7. healthCheckAll phase 5 clears stale draining
+//   7. healthCheckAll keeps draining
 //   8. Admin API endpoint integration
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -110,7 +110,7 @@ void testRedisDrainingRoundTrip() {
     auto server = ConnectionServer(
         serverId, "127.0.0.1", 8091,
         true, 5_000_000, 0, [],
-        0, 0, false, false, []
+        0, 0, false, false
     );
     db.hset(RedisKeys.server(serverId), "data", server.toJson().toString());
     db.sadd(RedisKeys.serverList(), serverId);
@@ -164,7 +164,7 @@ void testClearDrainingRemovesAllArtifacts() {
     auto server = ConnectionServer(
         serverId, "127.0.0.1", 8091,
         false, 5_000_000, 0, [],
-        0, 0, false, true, []
+        0, 0, false, true
     );
     db.hset(RedisKeys.server(serverId), "data", server.toJson().toString());
     db.hset(RedisKeys.server(serverId), "draining", "true");
@@ -200,8 +200,8 @@ void testClearDrainingRemovesAllArtifacts() {
     assert(dataJson["isHealthy"].get!bool == true, "post-clear: isHealthy should be true");
 }
 
-/// Test 4: updateHeartbeat clears draining state.
-void testUpdateHeartbeatClearsDraining() {
+/// Test 4: a heartbeat keeps draining: it is an operator's or a shutdown's decision.
+void testUpdateHeartbeatKeepsDraining() {
     auto redis = connectRedis();
 
     auto serverId = "test-hb-clear-drain-" ~ to!string(Clock.currTime.toUnixTime!long);
@@ -216,21 +216,19 @@ void testUpdateHeartbeatClearsDraining() {
     auto server = ConnectionServer(
         serverId, "127.0.0.1", 8091,
         false, 5_000_000, 0, [],
-        0, 0, false, true, []
+        0, 0, false, true
     );
     db.hset(RedisKeys.server(serverId), "data", server.toJson().toString());
     db.hset(RedisKeys.server(serverId), "draining", "true");
     db.set(RedisKeys.draining(serverId), "true");
 
-    // 2. Call updateHeartbeat (which should clear draining)
+    // 2. Call updateHeartbeat
     registry.updateHeartbeat(serverId);
 
-    // 3. Verify draining is gone
-    auto ttlKeyExists = db.get(RedisKeys.draining(serverId));
-    assert(ttlKeyExists.length == 0, "TTL key should be deleted after updateHeartbeat");
-
-    auto drainingField = db.hget(RedisKeys.server(serverId), "draining");
-    assert(drainingField.length == 0, "draining hash field should be deleted after updateHeartbeat");
+    // 3. Verify draining is still set
+    assert(db.get(RedisKeys.draining(serverId)) == "true", "TTL key should survive updateHeartbeat");
+    assert(db.hget(RedisKeys.server(serverId), "draining") == "true",
+        "draining hash field should survive updateHeartbeat");
 
     // 4. verify heartbeat and health fields are set
     auto hb = db.hget(RedisKeys.server(serverId), "lastHeartbeat");
@@ -254,7 +252,7 @@ void testRegisterServerClearsDraining() {
     auto server = ConnectionServer(
         serverId, "127.0.0.1", 8091,
         true, Clock.currTime.toUnixTime!long * 1000, 0, [],
-        0, 0, false, false, []
+        0, 0, false, false
     );
     registry.registerServer(server);
 
@@ -314,8 +312,9 @@ void testIsDrainingDetection() {
         "isDraining should be false after clearing all state");
 }
 
-/// Test 7: healthCheckAll clears stale draining in Phase 5.
-void testHealthCheckClearsStaleDraining() {
+/// Test 7: healthCheckAll marks a silent engine unhealthy and keeps its draining
+/// state and its networks: only an explicit clear or move changes those.
+void testHealthCheckKeepsDraining() {
     auto redis = connectRedis();
 
     auto serverId = "test-hc-stale-drain-" ~ to!string(Clock.currTime.toUnixTime!long);
@@ -335,8 +334,7 @@ void testHealthCheckClearsStaleDraining() {
         true,  // isHealthy
         1000,  // lastHeartbeat — 70+ seconds ago (stale)
         0, [],
-        0, 0, false, true, // draining=true
-        []
+        0, 0, false, true // draining=true
     );
     db.hset(RedisKeys.server(serverId), "data", server.toJson().toString());
     db.hset(RedisKeys.server(serverId), "isHealthy", "true");
@@ -344,33 +342,19 @@ void testHealthCheckClearsStaleDraining() {
     db.sadd(RedisKeys.serverList(), serverId);
     db.set(RedisKeys.draining(serverId), "true");
 
-    // Also assign a network to test that the engine's draining state
-    // doesn't interfere with proper reassignment
+    // Also assign a network
     db.hset(RedisKeys.networkAssignments(), networkId, serverId);
 
-    // 2. Run healthCheckAll — Phase 5 should detect stale draining
-    //    (heartbeat is >60s old + draining=true)
+    // 2. Run healthCheckAll
     registry.healthCheckAll();
 
-    // 3. Verify draining was cleared
-    auto ttlKeyExists = db.get(RedisKeys.draining(serverId));
-    assert(ttlKeyExists.length == 0,
-        "Phase 5 should clear TTL draining key for stale engines");
-
-    auto drainingField = db.hget(RedisKeys.server(serverId), "draining");
-    assert(drainingField.length == 0,
-        "Phase 5 should clear draining hash field for stale engines");
-
-    auto dataRaw = db.hget(RedisKeys.server(serverId), "data");
-    auto dataJson = parseJsonString(cast(string) dataRaw);
-    assert(dataJson["draining"].get!bool == false,
-        "Phase 5 should set draining=false in data JSON for stale engines");
-
-    // 4. The network should have been reassigned (since the server was stale)
-    cast(void) db.hget(RedisKeys.networkAssignments(), networkId);
-    // There are no other healthy servers, so the assignment may remain
-    // on this server, or get reassigned. Both outcomes are acceptable —
-    // the key test is that draining was cleared.
+    // 3. The engine is reported down, nothing else changed
+    assert(db.hget(RedisKeys.server(serverId), "isHealthy") == "false", "a silent engine should be unhealthy");
+    assert(db.get(RedisKeys.draining(serverId)) == "true", "healthCheckAll should keep the TTL draining key");
+    auto dataJson = parseJsonString(db.hget(RedisKeys.server(serverId), "data"));
+    assert(dataJson["draining"].get!bool, "healthCheckAll should keep draining in the data JSON");
+    assert(db.hget(RedisKeys.networkAssignments(), networkId) == serverId,
+        "a network should stay with its engine without an acknowledged move");
 }
 
 /// Test 8: TTL auto-expiry — verify the TTL key auto-clears.
@@ -459,12 +443,12 @@ void main() {
     if (redisAvailable) {
         runTest("markDraining round-trip via Redis", &testRedisDrainingRoundTrip);
         runTest("clearDraining removes all artifacts", &testClearDrainingRemovesAllArtifacts);
-        runTest("updateHeartbeat clears draining", &testUpdateHeartbeatClearsDraining);
+        runTest("updateHeartbeat keeps draining", &testUpdateHeartbeatKeepsDraining);
         runTest("registerServer clears draining on re-registration",
             &testRegisterServerClearsDraining);
         runTest("isDraining detection", &testIsDrainingDetection);
-        runTest("healthCheckAll clears stale draining (Phase 5)",
-            &testHealthCheckClearsStaleDraining);
+        runTest("healthCheckAll keeps draining",
+            &testHealthCheckKeepsDraining);
         runTest("TTL auto-expiry", &testTtlAutoExpiry);
         runTest("bootstrap clears stale draining", &testBootstrapClearsStaleDraining);
     }
