@@ -12213,9 +12213,10 @@ final class PersistentIRCClient {
         // PASS must be sent before NICK/USER per RFC 1459 §4.1
         if (config.serverPass.length > 0) sendRaw("PASS " ~ config.serverPass);
         sendRaw("NICK " ~ sessionNick);
-        // `config.ident` is the user-chosen IRC username ("ident"); empty —
-        // the default — keeps the historical `USER <nick>` line byte-for-byte.
-        sendRaw("USER " ~ (config.ident.length ? config.ident : sessionNick) ~ " 0 * :" ~ config.realName);
+        // `ident` is the user-chosen IRC username; empty — the default —
+        // keeps the historical `USER <nick>` line byte-for-byte.
+        const identity = registrationIdentity();
+        sendRaw("USER " ~ (identity.ident.length ? identity.ident : sessionNick) ~ " 0 * :" ~ identity.realName);
 
         ubyte[STREAM_BUFFER_SIZE] buf;
         inboundPartial = null;
@@ -12479,12 +12480,12 @@ final class PersistentIRCClient {
                             // reject PRIVMSG with 451, leaving an auth command that
                             // NickServ never sees and can never resolve. Reclaim is
                             // available on the authenticated socket after registration.
-                            if (!alternateNickAttempted && config.altNick.length
-                                    && !sameNick(config.altNick, requestedNick)
-                                    && !sameNick(config.altNick, sessionNick)) {
+                            if (!alternateNickAttempted && identity.altNick.length
+                                    && !sameNick(identity.altNick, requestedNick)
+                                    && !sameNick(identity.altNick, sessionNick)) {
                                 alternateNickAttempted = true;
                                 registrationFallbackAttempts--;
-                                sessionNick = config.altNick;
+                                sessionNick = identity.altNick;
                                 sendRaw("NICK " ~ sessionNick);
                                 break;
                             }
@@ -12810,6 +12811,26 @@ final class PersistentIRCClient {
         sendInitialAutomaticJoins();
         runConnectPerform(prefs);
         if (joinsAwaitingConfirm.length) scheduleJoinConfirmSweep();
+    }
+
+    private struct RegistrationIdentity { string ident, realName, altNick; }
+
+    /// What this network registers with. The account defaults (ZNC's user-level
+    /// Ident, RealName and Altnick) fill in only what the network leaves empty.
+    /// IRC Fiber's own network takes its identity from the account itself.
+    private RegistrationIdentity registrationIdentity() {
+        auto identity = RegistrationIdentity(config.ident, config.realName, config.altNick);
+        if (config.systemManaged || (identity.ident.length && identity.realName.length && identity.altNick.length))
+            return identity;
+        try {
+            const account = loadPerformPreferences();
+            if (!identity.ident.length) identity.ident = account.bncDefaultIdent;
+            if (!identity.realName.length) identity.realName = account.bncDefaultRealName;
+            if (!identity.altNick.length) identity.altNick = account.bncDefaultAltNick;
+        } catch (Exception) {
+            logWarn("Account preferences unavailable; registering %s without identity defaults", config.name);
+        }
+        return identity;
     }
 
     /// Snapshot the owning account's settings once per successful registration.
@@ -25013,7 +25034,8 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
                 hookTimes ~= gotAt[i];
             }
         }
-        check(name, hooks == expected && performReads == readsBefore + 1 && correctPerformOwner);
+        // One read for the identity defaults, one for the connect hooks.
+        check(name, hooks == expected && performReads == readsBefore + 2 && correctPerformOwner);
         if (wait)
             check("legacy WAIT pauses between the account and network connect scripts",
                 hookTimes.length == 2 && hookTimes[1] - hookTimes[0] >= 900);
@@ -25048,6 +25070,29 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
             && got[altStart .. $].canFind("NICK fixture-alt")
             && !got[altStart .. $].canFind("NICK me_"));
     }
+
+    // The account's identity fills in only what the network leaves empty.
+    failPerformPrefs = false;
+    foreach (own; [false, true]) {
+        closeSocket(accepted - 1);
+        c.resetConnectionTelemetry();
+        alternateRefusal = "433";
+        performPrefs.bncDefaultIdent = "acct";
+        performPrefs.bncDefaultRealName = "Account Name";
+        performPrefs.bncDefaultAltNick = "account-alt";
+        c.config.ident = own ? "mine" : "";
+        c.config.realName = own ? "My Name" : "";
+        c.config.altNick = own ? "fixture-alt" : "";
+        const identityStart = got.length;
+        register();
+        const sent = got[identityStart .. $];
+        check(own ? "a network's own identity wins over the account defaults"
+                : "a network without its own identity registers with the account defaults",
+            sent.canFind(own ? "USER mine 0 * :My Name" : "USER acct 0 * :Account Name")
+            && c.sessionNick == (own ? "fixture-alt" : "account-alt"));
+    }
+    performPrefs = UserPreferences.init;
+    c.config.ident = c.config.realName = "";
 
     // Nick collision with both SASL and a saved NickServ password. The
     // fallback nick is not itself registered to the authenticated account.
