@@ -11317,6 +11317,8 @@ final class PersistentIRCClient {
         if (holder is null) throw new HolderUnavailableException("no connection holder configured");
         if (!config.hasUpstreamServer() || config.disabled || config.servicesProvisioningPending)
             throw new HolderUnavailableException("network has no admitted upstream server");
+        requireMaintenanceRegistration();
+        if (canonicalNetworkRepo is null) canonicalNetworkRepo = new NetworkRepository(redis);
         // Active sealed selection for this attempt; unconfigured accounts
         // keep SealedCertificate.init and today's uncertified path. A store
         // outage or an unusable row throws here: no DIAL, no fallback.
@@ -11325,7 +11327,6 @@ final class PersistentIRCClient {
         // Turning on the server certificate check only saves the network, so
         // this copy can still be from before that.
         if (certSelection.found && !certificateDestinationEligible(config)) {
-            if (canonicalNetworkRepo is null) canonicalNetworkRepo = new NetworkRepository(redis);
             auto saved = canonicalNetworkRepo.findByIdWithUser(config.id);
             if (saved.isOwnedBy(ownerId)) updateConfig(saved.config);
         }
@@ -11339,8 +11340,6 @@ final class PersistentIRCClient {
         // envelope into an old admission or vice versa.
         const expectedCertGeneration = certSelection.found ? certSelection.generation : "";
         const expectedCertEnvelope = certSelection.found ? certSelection.envelope : "";
-        requireMaintenanceRegistration();
-        if (canonicalNetworkRepo is null) canonicalNetworkRepo = new NetworkRepository(redis);
         import ircfiber.irc.dial_guard : ownsNetworkForDial, dialWithOwnership;
         bool mayDial() {
             return !getStopping && !detachedForHotSwap
