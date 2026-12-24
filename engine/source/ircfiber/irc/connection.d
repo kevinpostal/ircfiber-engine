@@ -461,6 +461,7 @@ import ircfiber.netaddr : canonicalHost, isPublicUnicast;
 
 // Per-host circuit breaker: see ircfiber.irc.host_breaker.
 import ircfiber.irc.host_breaker : recordHostFailure, recordHostSuccess, canConnectToHost, hostCooldownRemaining;
+import ircfiber.irc.exit_share : EXIT_SHARE_MAX, enterExit, exitShare, ircNetworkOf, leaveExit;
 private shared static this() {
     try { if (gMullvadLock is null) gMullvadLock = new Object(); } catch (Throwable) {}
 }
@@ -2491,6 +2492,25 @@ private struct RouteCandidate {
     string trialToken;
 }
 
+/// Takes the next route to dial out of `left`: the first planned one, except
+/// that an exit which already carries EXIT_SHARE_MAX connections to this IRC
+/// network waits for the others, the emptiest first. The last resort stays
+/// last, and routes that refused this network (`refused`) come after all
+/// others, longest ago first: a server refusing every exit is retried through
+/// each of them in turn.
+private RouteCandidate takeRoute(ref RouteCandidate[] left, string ircNetwork, const(long[string]) refused) {
+    import std.typecons : tuple;
+    auto rank(ref RouteCandidate c) {
+        const share = c.kind == RouteKind.digitalocean ? int.max : exitShare(ircNetwork, c.hostBanKey);
+        return tuple(refused.get(c.hostBanKey, 0L), share < EXIT_SHARE_MAX ? 0 : share);
+    }
+    size_t next;
+    foreach (i; 1 .. left.length) if (rank(left[i]) < rank(left[next])) next = i;
+    auto route = left[next];
+    left = left[0 .. next] ~ left[next + 1 .. $];
+    return route;
+}
+
 /// One dial through an explicit route, performed by the holder. Unproxied
 /// candidates are either IPv6-only/source-bound or shared dual-stack. The
 /// holder composes their DNS/attempt events; VPN routes make one SOCKS5
@@ -3076,12 +3096,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             appendTier(gated, false, false);
         }
     }
-    // Last, longest ago first, but still ahead of routes that demand SASL:
-    // a server refusing every exit is retried through each of them in turn.
-    if (refused.length)
-        toTry.sort!((a, b) => refused.get(a.hostBanKey, 0) < refused.get(b.hostBanKey, 0), SwapStrategy.stable);
-    toTry ~= gatedLast;
-    if (toTry.length == 0)
+    if (toTry.length + gatedLast.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", admissionSummary
             ~ (unavailable.length ? " (" ~ unavailable.join("; ") ~ ")" : ""));
     Exception lastErr;
@@ -3089,7 +3104,15 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     bool terminalDnsTcpOnly = true;
     bool nordBlocked;
     bool destinationFailed;
-    foreach (candidate; toTry) {
+    const ircNetwork = ircNetworkOf(hostLower);
+    // Routes that demand SASL come after everything else.
+    while (toTry.length + gatedLast.length) {
+        // Chosen for each dial and counted at once: networks that connect at
+        // the same moment see each other and spread out.
+        auto candidate = toTry.length ? takeRoute(toTry, ircNetwork, refused)
+                                      : takeRoute(gatedLast, ircNetwork, refused);
+        enterExit(ircNetwork, candidate.hostBanKey);
+        scope(exit) leaveExit(ircNetwork, candidate.hostBanKey);
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped during routing");
         auto proxy = candidate.proxy;
         const kind = candidate.kind;
@@ -3641,6 +3664,192 @@ Ircv3Check[] serverHangupRouteChecks() {
         Ircv3Check("refusals last while the server address stays the same", keptForHost && clearedForNewHost),
         Ircv3Check("an attempt whose dial never went through blames no exit", c.refusedRoutes.length == 0)
     ];
+}
+
+/// Exits shared by several networks: how many of one IRC network's connections
+/// they take, whom a ban on them is held against, and what happens when none is
+/// left.
+version (FiberMlsWireHarness)
+Ircv3Check[] sharedExitRouteChecks() {
+    import core.time : MonoTime, seconds;
+    import vibe.core.net : listenTCP;
+    import vibe.stream.operations : readLine;
+    auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
+    scope(exit) h.close();
+    enum ircNetwork = "crowd.example";
+    enum host = "irc.crowd.example";
+    Ircv3Check[] checks;
+    void fill(string exit, int count) { foreach (_; 0 .. count) enterExit(ircNetwork, exit); }
+    void drain(string exit) { while (exitShare(ircNetwork, exit)) leaveExit(ircNetwork, exit); }
+
+    // The pile-up of 2026-12-24: the first success made one exit the remembered
+    // route, so five networks met there and the server banned the address.
+    h.remember(host, "de", true);
+    fill("de-ber", EXIT_SHARE_MAX);
+    checks ~= Ircv3Check("an exit with three connections to the IRC network steps back, even if it worked best",
+        h.connect(host) == ["ch"] && h.connect("eu.irc.crowd.example") == ["ch"]);
+    checks ~= Ircv3Check("other IRC networks keep using it", h.connect("irc.elsewhere.example") == ["de"]);
+    checks ~= Ircv3Check("a pinned exit is no exception",
+        h.connect(host, testRouting([RouteKind.mullvad, RouteKind.direct], "de")) == ["ch"]);
+    fill("ch-zrh", EXIT_SHARE_MAX + 1);
+    checks ~= Ircv3Check("full exits lead on to the next provider in the order", h.connect(host) == ["nord-se"]);
+    checks ~= Ircv3Check("and nobody is locked out: with every route full, the emptiest one is used",
+        h.connect(host, testRouting([RouteKind.mullvad])) == ["de"]);
+    drain("de-ber");
+    drain("ch-zrh");
+
+    // Everyone at once, as after a restart: each dial starts while the ones
+    // before it are still being set up.
+    string[] chosen;
+    void delegate(MullvadProxy*) next;
+    next = (MullvadProxy* p) {
+        chosen ~= p is null ? "direct" : p.label;
+        if (chosen.length < 9) h.connect(host);
+    };
+    h.onDial = next;
+    h.connect(host);
+    h.onDial = null;
+    int[string] perExit;
+    foreach (route; chosen) perExit[route]++;
+    checks ~= Ircv3Check("nine networks that connect at once share the exits three by three",
+        chosen.length == 9 && perExit == ["de": 3, "ch": 3, "nord-se": 3]);
+    checks ~= Ircv3Check("and leave no count behind", exitShare(ircNetwork, "de-ber") == 0
+        && exitShare(ircNetwork, "ch-zrh") == 0 && exitShare(ircNetwork, "slot:nord-se") == 0);
+    h.failWith = ["de": "tcp", "ch": "tcp", "nord-se": "tcp", "direct": "tcp"];
+    h.connect(host);
+    h.failWith = null;
+    checks ~= Ircv3Check("a dial that fails gives its place back",
+        h.dialed.length == 4 && exitShare(ircNetwork, "de-ber") == 0 && exitShare(ircNetwork, DIRECT_EGRESS_LABEL) == 0);
+
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    PersistentIRCClient client(string owner, SASLMechanism sasl = SASLMechanism.none) {
+        NetworkConfig cfg;
+        cfg.id = randomUUID();
+        cfg.name = "Shared exit fixture";
+        cfg.host = host;
+        cfg.sasl = sasl;
+        cfg.saslUsername = "me";
+        cfg.routing = testRouting([RouteKind.mullvad, RouteKind.nordvpn, RouteKind.direct]);
+        return new PersistentIRCClient(cfg, events, null, "", parseUUID(owner));
+    }
+    enum owner = "550e8400-e29b-41d4-a716-446655440020";
+    auto one = client(owner);
+    one.activeEgressLocationId = "de-ber";
+    one.countExit();
+    one.countExit();
+    const counted = exitShare(ircNetwork, "de-ber");
+    one.resetConnectionTelemetry();
+    one.resetConnectionTelemetry();
+    checks ~= Ircv3Check("a connection counts until it ends, once",
+        counted == 1 && exitShare(ircNetwork, "de-ber") == 0);
+    auto server = listenTCP(0, (TCPConnection peer) {
+        try while (!peer.empty) peer.readLine(65536, "\n"); catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) server.stopListening();
+    AttachResult held;
+    held.stream = connectTCP("127.0.0.1", server.bindAddress.port);
+    held.entry.id = "held";
+    held.entry.tag.egressLabel = "de";
+    SessionSnapshot before;
+    before.egressLocationId = "de-ber";
+    auto taken = client(owner);
+    taken.attachHeld(held, before, true);
+    const takenOver = exitShare(ircNetwork, "de-ber");
+    taken.stop();
+    foreach (_; 0 .. 100) if (exitShare(ircNetwork, "de-ber")) sleep(20.msecs);
+    checks ~= Ircv3Check("one taken over after a restart counts as well, until it stops",
+        takenOver == 1 && exitShare(ircNetwork, "de-ber") == 0);
+
+    // What the servers sent that night, and what they send to a person.
+    foreach (text; ["Closing Link: Kat by zorro.us.ix.undernet.org (G-lined (AUTO [5] Automatically banned for excessive "
+                        ~ "connections. Visit https://www.undernet.org/gline#ex-conn for more information.))",
+                    "AUTO [5] Automatically banned for excessive connections. Visit https://www.undernet.org/gline#ex-conn",
+                    "Closing Link: PeterN by Miami.FL.US.Undernet.Org (Connection limit exceeded from 192.0.2.29. Visit https://x)",
+                    "You are banned from this server- Temporary D-line 14400 min. - host is DNSBL listed - see: http://dronebl.org/",
+                    "You are banned from this server- SASL authentication to a verified NickServ account is required."])
+        checks ~= Ircv3Check("the address is to blame: " ~ text[0 .. 40], isAddressBan(text));
+    foreach (text; ["Closing Link: me[192.0.2.1] (K-Lined: spam)", "Closing Link: vpn[192.0.2.1] (G:Lined)",
+                    "Closing Link: 192.0.2.1 (K-Lined)", "You are banned from this server- flooding", ""])
+        checks ~= Ircv3Check("the person is to blame: " ~ text, !isAddressBan(text));
+
+    one.observed001AtMs = unixMsNow();
+    one.handleServerError("You are banned from this server- SASL authentication to a verified NickServ account is required.");
+    one.handleServerError("Closing Link: 192.0.2.1 (K-Lined)");
+    const afterAddressBan = one.sessionBan;
+    one.addressBanned = false; // the next connection
+    one.handleServerError("Closing Link: 192.0.2.1 (K-Lined)");
+    checks ~= Ircv3Check("a ban on the address is not held against the user, a later one on them is",
+        !afterAddressBan && one.sessionBan);
+    hostEgressBanUntil = null;
+
+    // Libera on 2026-12-24: the login worked, but a VPN exit needs a verified
+    // account there. The direct address did not.
+    enum refusal = "You are banned from this server- SASL authentication to a verified NickServ account is required.";
+    auto unverified = client(owner, SASLMechanism.plain);
+    unverified.saslSucceeded = true;
+    string[] walked;
+    foreach (attempt; 0 .. 4) {
+        walked ~= h.connect(host, unverified.config.routing, 6697, "implicit", unverified.lacksLogin);
+        unverified.activeEgressLabel = h.used.label;
+        unverified.activeEgressLocationId = h.used.locationId;
+        if (attempt < 3) unverified.applyRegistrationRefusal(refusal); // the fourth would park, which needs Mongo
+    }
+    checks ~= Ircv3Check("an unverified account tries every route before it gives up",
+        walked == ["de", "ch", "nord-se", "direct"] && !unverified.hasAllowedAlternative(DIRECT_EGRESS_LABEL, true));
+    checks ~= Ircv3Check("and is then told what is missing", unverified.saslRequiredMessage().canFind("verified email"));
+    auto otherLogin = unverified.config;
+    otherLogin.saslUsername = "verified";
+    unverified.updateConfig(otherLogin);
+    checks ~= Ircv3Check("a new login is not judged by the old one", !unverified.lacksLogin);
+    hostSaslGateUntil = null;
+
+    // Every route banned: this used to repeat every five seconds.
+    size_t told() {
+        size_t count;
+        IRCRawEvent event;
+        while (events.bufferFill && events.tryConsumeOne(event)) if (event.command == "DISCONNECTED") count++;
+        return count;
+    }
+    told();
+    void banAll() {
+        foreach (key; ["de-ber", "ch-zrh", "slot:nord-se", DIRECT_EGRESS_LABEL]) banEgressForHost(host, key);
+    }
+    /// How long `c` waits when `change` happens `delay` into the wait.
+    Duration wait(PersistentIRCClient c, Duration delay, void delegate() change) {
+        runTask((Duration d, void delegate() act) nothrow {
+            try { sleep(d); act(); } catch (Exception) {}
+        }, delay, change);
+        const began = MonoTime.currTime;
+        c.waitOutClosedRoutes("no route");
+        return MonoTime.currTime - began;
+    }
+    banAll();
+    auto stuck = client(owner);
+    const untilOpen = wait(stuck, 2.seconds, { hostEgressBanUntil = null; });
+    checks ~= Ircv3Check("with no route left it waits until one opens, and says so once",
+        untilOpen > 2.seconds && untilOpen < 9.seconds && told() == 1);
+    banAll();
+    auto edited = stuck.config;
+    edited.routing = testRouting([RouteKind.direct]);
+    const untilEdit = wait(stuck, 300.msecs, { stuck.updateConfig(edited); });
+    checks ~= Ircv3Check("the next wait stays silent, and new settings end it at once",
+        untilEdit < 2.seconds && told() == 0);
+    const untilStop = wait(stuck, 300.msecs, { stuck.isShutdownRequested = true; });
+    checks ~= Ircv3Check("the new settings get their own answer, and Connect ends the wait at once",
+        untilStop < 2.seconds && told() == 1);
+
+    // An idle exit looks like a way in even when no city is left for it.
+    gExitRelays = [ExitRelay.init];
+    h.proxy("de").activeConns = 0;
+    h.proxy("de").heldUntilMs = 0;
+    auto misled = client(owner);
+    foreach (_; 0 .. 2) {
+        misled.isShutdownRequested = false;
+        wait(misled, 300.msecs, { misled.isShutdownRequested = true; });
+    }
+    checks ~= Ircv3Check("a route that only looks open makes attempts rarer, not faster", misled.emptyPlans == 2);
+    return checks;
 }
 
 /// The DigitalOcean last resort: dialed after everything else, and never for a
@@ -5868,6 +6077,28 @@ bool isSaslRequiredRefusal(string text) @safe pure nothrow {
     return false;
 }
 
+/// Reasons that blame the address: how many connect from it, a blocklist entry,
+/// or that it belongs to a VPN.
+private immutable string[] ADDRESS_BAN_MARKERS = [
+    "excessive connections", "connection limit", "too many connections", "clones",
+    "dnsbl", "dronebl", "efnetrbl", "blacklist", "blocklist", "proxy", "proxies", "vpn",
+];
+
+/// True when a ban is about the address rather than the person on it. Shared
+/// exits collect these bans without anyone misbehaving. Only the reason counts:
+/// the rest of a Closing Link line holds the nick, which its owner chooses.
+bool isAddressBan(string text) @safe pure nothrow {
+    import std.algorithm.searching : startsWith;
+    import std.string : indexOf, toLower;
+    if (isSaslRequiredRefusal(text)) return true;
+    string lower;
+    try lower = toLower(toLower(text).startsWith("closing link") ? extractServerReason(text) : text);
+    catch (Exception) return false;
+    foreach (marker; ADDRESS_BAN_MARKERS)
+        if (lower.indexOf(marker) >= 0) return true;
+    return false;
+}
+
 /// The human reason inside a server's ERROR text, or "" when it has none:
 ///   "Closing Link: 1.2.3.4 (Quit: bye)"                  → "bye"
 ///   "Closing Link: 2a02:6ea0::e012 (SASL … (x) …)"       → "SASL … (x) …"  (Solanum, UnrealIRCd)
@@ -6972,6 +7203,19 @@ final class PersistentIRCClient {
         /// This host banned the user during a live session of this client; the
         /// durable record is RedisKeys.egressSessionBan.
         bool                sessionBan;
+        /// This connection's ban was about its address, not the person (isAddressBan).
+        bool                addressBanned;
+        /// The server took this network's SASL login but wants more of the
+        /// account, so routes that demand SASL are closed to it (lacksLogin).
+        bool                saslUnqualified;
+        /// Waiting for a permitted route to open; the user has been told
+        /// (waitOutClosedRoutes).
+        bool                awaitingRoute;
+        /// Times in a row that a route looked open but planning found none.
+        int                 emptyPlans;
+        /// Where countExit() counted this connection; "" = not counted.
+        string              exitNetwork;
+        string              exitKey;
         /// Full proxy host that won (e.g. "tailscale-mullvad-de:1055").
         string              activeEgressHost;
         /// Resolved Tailnet IP of the active proxy (e.g. "100.117.47.8").
@@ -7785,6 +8029,7 @@ final class PersistentIRCClient {
         egressSlotLabel = activeEgressLabel;
         egressSlotHeld = activeEgressLabel.length > 0;
         if (egressSlotHeld) holdSlot(activeEgressLabel);
+        countExit();
         // A recovery trial in flight keeps its owner token: this engine
         // settles it only through the store's fence and only after a fresh
         // post-window PING it sends itself is answered (the probe resets with
@@ -9821,9 +10066,25 @@ final class PersistentIRCClient {
         sendAutomaticJoins(pending, true);
     }
 
-    /// Drops this client's slot refcount if it holds one. Idempotent by
-    /// construction — `egressSlotHeld` is cleared before the release.
+    /// Counts this connection against the exit it uses, until releaseEgressSlot().
+    private void countExit() {
+        uncountExit();
+        exitNetwork = ircNetworkOf(config.host);
+        exitKey = activeEgressKey();
+        enterExit(exitNetwork, exitKey);
+    }
+
+    private void uncountExit() nothrow {
+        if (!exitKey.length) return;
+        const key = exitKey;
+        exitKey = "";
+        try leaveExit(exitNetwork, key); catch (Exception) {}
+    }
+
+    /// Drops this client's exit count and slot refcount if it holds them.
+    /// Idempotent by construction — both are cleared before the release.
     private void releaseEgressSlot() nothrow {
+        uncountExit();
         if (!egressSlotHeld) return;
         egressSlotHeld = false;
         releaseSlot(egressSlotLabel);
@@ -10134,6 +10395,9 @@ final class PersistentIRCClient {
         if (config.bncModules.autoreply != cfg.bncModules.autoreply) autoreplyNotBeforeMs = null;
         syncUserFlood(unixMsNow());
         if (cfg.host != config.host) { refusedRoutes = null; sessionBan = false; }
+        if (cfg.host != config.host || cfg.sasl != config.sasl || cfg.saslUsername != config.saslUsername
+                || cfg.saslPassword != config.saslPassword) saslUnqualified = false;
+        if (cfg != config) awaitingRoute = false; // new settings get their own attempt
         const automationOldModules = config.bncModules;
         config = cfg;
         syncUserFlood(unixMsNow());
@@ -10195,6 +10459,11 @@ final class PersistentIRCClient {
         return ipv6ForConnection(prefix, config.ipv6Iid);
     }
 
+    /// Do routes that demand a SASL login refuse this network?
+    @property private bool lacksLogin() const {
+        return config.sasl == SASLMechanism.none || saslUnqualified;
+    }
+
     private bool hasAllowedAlternative(string banKey, bool unauthenticated = false, bool mayRetarget = true) {
         const source = nativeIpv6Prefix(holder).length ? resolveIpv6Bind() : "";
         return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source,
@@ -10235,7 +10504,7 @@ final class PersistentIRCClient {
                 || lower.canFind("connection reset") || lower.canFind("broken pipe")
                 || lower.canFind("transport dead") || lower.canFind("transport not alive"))) return;
         const key = activeEgressKey();
-        if (!hasAllowedAlternative(key, config.sasl == SASLMechanism.none, !hungUp)) return;
+        if (!hasAllowedAlternative(key, lacksLogin, !hungUp)) return;
         refusedRoutes[key] = unixMsNow();
         if (!hungUp) banEgressForHost(config.host, key, TLS_CLOSED_ROTATE_BAN_MS);
         routingFallbackReason = key ~ " [pre-registration transport]: " ~ failure;
@@ -10324,6 +10593,8 @@ final class PersistentIRCClient {
                     lastEmittedReason = "";
                     lastDisconnectReason = "";
                     awaitingNordSeat = false;
+                    awaitingRoute = false;
+                    emptyPlans = 0;
 
                     if (failureReasons.length > 0) {
                         auto summaryEvt          = IRCRawEvent(config.name, "CONNECT");
@@ -10355,6 +10626,7 @@ final class PersistentIRCClient {
                 if (holderConnId.length && !hadServerError && !isShutdownRequested
                         && recoverHolderRelay()) continue;
                 if (!waitsForNordSeat(e)) awaitingNordSeat = false;
+                if (cast(RoutingPolicyBlockedException) e is null) awaitingRoute = false;
                 if (holderGenerationLost && maintenanceActive()) {
                     // Planned process loss is not an egress health signal.
                     lastDisconnectReason = hadServerError ? lastErrorText : errMsg;
@@ -10426,21 +10698,10 @@ final class PersistentIRCClient {
                     continue;
                 }
                 if (auto policy = cast(RoutingPolicyBlockedException) e) {
-                    // No upstream dial is permitted. Park on a fixed cadence
-                    // so restoring durable policy resumes without a restart.
-                    // Do not call handleDisconnection or count a host failure.
+                    // No upstream dial is permitted. Do not call
+                    // handleDisconnection or count a host failure.
                     lastEmittedReason = policy.msg;
-                    lastDisconnectReason = policy.msg;
-                    state = ConnectionState.waiting_to_retry;
-                    emitLog("error", policy.msg);
-                    try eventChannel.put(IRCRawEvent.makeDisconnected(
-                        config.name, config.id.toString(), policy.msg));
-                    catch (Exception) {}
-                    emitZeroRetryStatus();
-                    foreach (_; 0 .. 50) {
-                        if (isShutdownRequested) break;
-                        sleep(100.msecs);
-                    }
+                    waitOutClosedRoutes(policy.msg);
                     continue;
                 }
                 // SASL park (parkNetwork already persisted `disabled`,
@@ -10855,6 +11116,46 @@ final class PersistentIRCClient {
                 if (occupied >= 0 && occupied < NORD_LEDGER_SEATS) return;
             }
         }
+    }
+
+    /// No route this network may use is open. Says so once, then waits until
+    /// one is: a ban ran out, an exit came back, or the routing or the network's
+    /// settings changed.
+    private void waitOutClosedRoutes(string reason) {
+        lastDisconnectReason = reason;
+        state = ConnectionState.waiting_to_retry;
+        if (!awaitingRoute) {
+            awaitingRoute = true;
+            logJsonMap("warn", "connection", "No permitted route — waiting for one to open",
+                ["network": config.name, "host": config.host, "err": reason, "event": "route_wait"]);
+            emitLog("error", reason);
+            try eventChannel.put(IRCRawEvent.makeDisconnected(config.name, config.id.toString(), reason));
+            catch (Exception) {}
+            emitZeroRetryStatus();
+        }
+        // False when the wait is over early: shutdown, or new settings
+        // (updateConfig clears awaitingRoute).
+        bool pause(int seconds) {
+            foreach (_; 0 .. seconds * 10) {
+                if (isShutdownRequested || !awaitingRoute) return false;
+                sleep(100.msecs);
+            }
+            return true;
+        }
+        bool open() nothrow {
+            try return hasAllowedAlternative("", lacksLogin);
+            catch (Exception) return false;
+        }
+        if (maintenanceActive()) { pause(5); return; } // a frozen route has its own rules
+        if (open()) {
+            // Planning found nothing all the same, for example an idle exit
+            // with no city left to move to. Ask again, but ever less often.
+            if (emptyPlans < 6) emptyPlans++;
+            pause(5 << emptyPlans);
+            return;
+        }
+        emptyPlans = 0;
+        while (pause(5) && !open()) {}
     }
 
     /// Reservations on the Nord ledger, or -1 when it cannot be read.
@@ -11452,7 +11753,7 @@ final class PersistentIRCClient {
                 connection = dialFrozenRoute(holder, tag, tlsMode, &onDialEvent, used, dr, &ownedDial);
             } else {
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
-                    config.routing, config.sasl == SASLMechanism.none,
+                    config.routing, lacksLogin,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
                     &mayDial, &ownedDial, refusedRoutes, bannedInSession());
             }
@@ -11462,6 +11763,7 @@ final class PersistentIRCClient {
             holderConnectedAtMs = dr.connectedAtMs;
             socketCertGeneration = expectedCertGeneration;
             observed001AtMs = 0;
+            addressBanned = false;
             lastGapHandled = lastGapAcknowledged = 0;
             nextGapAckAtMs = 0;
             pendingHolderGap = HolderEntry.init;
@@ -11477,6 +11779,7 @@ final class PersistentIRCClient {
             activeEgressLocation = used.locationText;
             egressSlotLabel = used.label;
             egressSlotHeld = used.label.length > 0;
+            countExit();
             egressTrialToken = used.trialToken;
             egressTrialExit = used.trialExit;
             egressTrialProbeSentMs = 0;
@@ -11764,6 +12067,10 @@ final class PersistentIRCClient {
     /// The park message when the server only admits SASL logins and the
     /// network has none.
     private string saslRequiredMessage() const {
+        if (saslUnqualified)
+            return config.host ~ " accepted the SASL login for \"" ~ config.saslUsername
+                ~ "\" but still refused the connection — the account probably needs a verified email "
+                ~ "address. Confirm it with the network's NickServ, then Reconnect.";
         return config.host ~ " only accepts IRC Fiber connections that log in with SASL. Add your account under "
             ~ SASL_SETTINGS_HINT ~ ", then Save — not reconnecting until then.";
     }
@@ -12885,13 +13192,15 @@ private void processEvents() {
     /// and never reaching a route that could work.
     ///
     /// With SASL configured, a refusal after 903 means the account itself
-    /// does not qualify (Libera: no verified email) — park too. One where the
-    /// login never completed (services down, `sasl` withdrawn) waits out the
-    /// ban window instead, since it can clear on its own.
+    /// does not qualify (Libera: no verified email). The gate is as closed to
+    /// it as to a network without SASL, so it gets the same treatment. One
+    /// where the login never completed (services down, `sasl` withdrawn) waits
+    /// out the ban window instead, since it can clear on its own.
     private void applySaslGatePolicy(string text) {
         import std.string : toLower;
         const key = activeEgressKey();
-        if (config.sasl == SASLMechanism.none) {
+        if (config.sasl != SASLMechanism.none && saslSucceeded) saslUnqualified = true;
+        if (lacksLogin) {
             gateEgressForHost(config.host, key);
             logJsonMap("warn", "connection", "Server requires SASL via this egress",
                 ["network": config.name, "host": config.host, "egress": key, "message": text,
@@ -12900,21 +13209,14 @@ private void processEvents() {
             // the complete saved provider order permits that alternative.
             if (hasAllowedAlternative(key, true)) {
                 throttledUntil = 0;
-                emitLog("info", config.host ~ " only admits SASL logins via " ~ egressVia()
-                    ~ " — trying a different route.");
+                emitLog("info", config.host ~ " only admits " ~ (saslUnqualified ? "verified accounts" : "SASL logins")
+                    ~ " via " ~ egressVia() ~ " — trying a different route.");
                 logJsonMap("warn", "connection", "SASL gate — failing over to another egress",
                     ["network": config.name, "host": config.host, "egress": key, "event": "sasl_gate_failover"]);
                 return;
             }
             const msg = saslRequiredMessage();
-            parkNetwork(msg, "sasl_required", "sasl_required_parked");
-            throw new SaslParkedException(msg);
-        }
-        if (saslSucceeded) {
-            const msg = config.host ~ " accepted the SASL login for \"" ~ config.saslUsername
-                ~ "\" but still refused the connection — the account probably needs a verified email "
-                ~ "address. Confirm it with the network's NickServ, then Reconnect.";
-            parkNetwork(msg, "sasl_required", "sasl_unverified_parked");
+            parkNetwork(msg, "sasl_required", saslUnqualified ? "sasl_unverified_parked" : "sasl_required_parked");
             throw new SaslParkedException(msg);
         }
         throttledUntil = Clock.currTime.toUnixTime!long * 1000 + 30 * 60 * 1000;
@@ -12942,10 +13244,13 @@ private void processEvents() {
     ///     pinned the banned route) → keep the 30-minute window as before.
     /// Every branch tells the user what happened in the _server buffer.
     /// A ban after the welcome is about the user, not only the address, so it
-    /// also closes the last resort to them.
+    /// also closes the last resort to them — unless the server blamed the
+    /// address. It may say why only once: Libera sends the reason as 465 and
+    /// then a bare "(K-Lined)".
     private void applyBanPolicy(string text, bool mayPark = false) {
         import std.string : toLower;
-        if (observed001AtMs > 0) rememberSessionBan(text);
+        if (isAddressBan(text)) addressBanned = true;
+        if (observed001AtMs > 0 && !addressBanned) rememberSessionBan(text);
         // The swap that painted us with a banned address must not be
         // repeated: a fiber session dying while asserting clientIp means
         // that address is unsafe to assert until the ban is long gone
@@ -12957,7 +13262,7 @@ private void processEvents() {
         const banKey = activeEgressKey();
         const via = egressVia();
         const hostLower = config.host.toLower();
-        const unauthenticated = config.sasl == SASLMechanism.none;
+        const unauthenticated = lacksLogin;
         banEgressForHost(config.host, banKey);
         routingFallbackReason = banKey ~ " [registration ban]: " ~ text;
         logJsonMap("warn", "connection", "Egress host-banned after G/K/Z-line",
@@ -12968,7 +13273,8 @@ private void processEvents() {
             logJsonMap("warn", "connection", "Server BAN detected — failing over to another egress",
                 ["network": config.name, "message": text, "egress": banKey, "event": "server_ban_failover"]);
         } else if (mayPark && unauthenticated && hostHasSaslGates(hostLower)) {
-            emitLog("info", "Banned via " ~ via ~ ", and every other route only admits connections that log in with SASL.");
+            emitLog("info", "Banned via " ~ via ~ ", and every other route only admits "
+                ~ (saslUnqualified ? "verified accounts." : "connections that log in with SASL."));
             const msg = saslRequiredMessage();
             logJsonMap("error", "connection", "Server BAN with only SASL-gated routes left — parking",
                 ["network": config.name, "message": text, "egress": banKey, "event": "server_ban_sasl_only"]);
