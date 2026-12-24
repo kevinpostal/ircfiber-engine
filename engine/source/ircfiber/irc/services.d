@@ -1287,7 +1287,7 @@ final class ServicesTransport {
     // clears the ledger.
 
     /// A raw line the connection is sending live (manual `/raw`, ircd alias,
-    /// bouncer, automatic IDENTIFY/GHOST). Records each NickServ
+    /// bouncer, automatic IDENTIFY). Records each NickServ
     /// authentication command it carries, physical line by line.
     void noteManualLine(string line) {
         import std.string : indexOf, stripLeft;
@@ -3114,7 +3114,7 @@ ServicesLedgerCheck[] servicesLegacyAuthChecks() {
             r.t.legacyAuthPending() == 1);
     }
 
-    // ── automatic GHOST → IDENTIFY keeps its observable behaviour ────────
+    // ── manual GHOST → IDENTIFY keeps its observable behaviour ───────────
     {
         auto r = new LedgerRig;
         r.t.noteManualLine("PRIVMSG NickServ :GHOST me pw");
@@ -3123,7 +3123,7 @@ ServicesLedgerCheck[] servicesLegacyAuthChecks() {
             && r.feed("@msgid=g2 :me!~m@h PRIVMSG NickServ :IDENTIFY pw");
         const replies = !r.feed("@+reply=g1 " ~ LEDGER_NS ~ "NOTICE me :Ghost with your nick has been killed.")
             && !r.feed("@+reply=g2 " ~ LEDGER_NS ~ "NOTICE me :Password accepted - you are now recognized.");
-        check("automatic GHOST then IDENTIFY: echoes hidden, verdicts ordinary, ledger resolved in order",
+        check("manual GHOST then IDENTIFY: echoes hidden, verdicts ordinary, ledger resolved in order",
             echoes && replies && r.t.legacyAuthPending() == 0);
     }
 

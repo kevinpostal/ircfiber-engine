@@ -504,12 +504,6 @@ private enum REGISTRATION_MAX_FALLBACK_ATTEMPTS  = 3;
 // and the suffix is short enough to fit comfortably inside IRC's 9-31
 // char nick limit on most servers.
 private enum REGISTRATION_RANDOM_SUFFIX_HEX_LEN  = 5;
-// How long to wait after sending `NickServ GHOST` before retrying NICK.
-// Anope/Atheme process GHOST synchronously and kill the target session
-// in well under a second in practice; this just gives the server a
-// moment to act before we re-ask for the nick, bounded well short of
-// the ~30-60s ghost-protection timeout we'd otherwise have to wait out.
-private enum GHOST_RECLAIM_WAIT_MS              = 2000;
 // Fractions of REGISTRATION_OVERALL_TIMEOUT_SECS at which we emit a
 // warning event so operators can see the registration is in progress
 // (e.g. 50% / 75%). Helps diagnose slow networks without waiting
@@ -6825,14 +6819,6 @@ final class PersistentIRCClient {
         // this false clears the persisted key so the next reconnect
         // retries the configured nick. Reset at every attempt start.
         bool                randomNickPersisted;
-        // True when this registration attempt has already tried a
-        // NickServ GHOST reclaim of the primary requested nick after a
-        // 433 collision. Capped at one attempt per registration attempt
-        // so a GHOST that doesn't stick (wrong/rotated password, network
-        // without services) falls straight through to the existing
-        // `_`-append chain instead of looping. Reset at every attempt
-        // start alongside randomNickPersisted.
-        bool                ghostReclaimAttempted;
         bool                alternateNickAttempted;
         long                nickRevision;
         // A post-registration SASL PLAIN login is in flight (`startLateSasl`):
@@ -7383,7 +7369,6 @@ final class PersistentIRCClient {
         // current one (the nick counter is part of attempt-scoped state).
         this.registrationFallbackAttempts = 0;
         this.randomNickPersisted = false;
-        this.ghostReclaimAttempted = false;
         this.services = new ServicesTransport(new ConnectionServicesHost(this));
         restoreHistoryCoverage();
     }
@@ -12220,7 +12205,6 @@ final class PersistentIRCClient {
         // must not shield this attempt's plain `_` fallback from the
         // 001 handler's clearPersistedNick below.
         randomNickPersisted = false;
-        ghostReclaimAttempted = false;
         alternateNickAttempted = false;
         lateSaslPending = false;
         forcedFromNick = "";
@@ -12490,50 +12474,10 @@ final class PersistentIRCClient {
                         case "433":
                         case "432":
                             registrationFallbackAttempts++;
-                            // A 433 on the exact nick we asked for, when we
-                            // hold a services credential for it, almost
-                            // always means a stale session of OUR OWN is
-                            // still holding it: our previous connection
-                            // died in a way that skipped a clean QUIT
-                            // (transport loss, egress rotation — see the
-                            // ghost retry floor in runConnectionLoop), and
-                            // ghost protection keeps the server-side socket
-                            // alive for up to ~30-60s. Minting a `_`-suffix
-                            // sibling nick here used to register a brand
-                            // new session instead — a flappy connection
-                            // left a trail of `Zodiac_`, `Zodiac__`, … ghost
-                            // entries sitting in every auto-join channel
-                            // until the network eventually timed each one
-                            // out. Reclaim the nick outright via NickServ
-                            // GHOST instead so a self-collision self-heals
-                            // in ~2s with no ghost entry left behind.
-                            // Guarded to at most one attempt per
-                            // registration attempt, only against the
-                            // primary requested nick (never an
-                            // already-fallen-back nick — ghosting `Zodiac_`
-                            // because `Zodiac__` is taken could kill a
-                            // different, unrelated collision's session),
-                            // and only when a credential proves we own the
-                            // nick's services account, so this never
-                            // touches a stranger's session.
-                            if (!ghostReclaimAttempted && sessionNick == requestedNick
-                                    && config.sasl != SASLMechanism.external) {
-                                ghostReclaimAttempted = true;
-                                const ghostPass = config.nspass.length > 0 ? config.nspass
-                                    : (config.sasl != SASLMechanism.none ? config.saslPassword : "");
-                                if (ghostPass.length > 0) {
-                                    registrationFallbackAttempts--; // doesn't consume the `_`-chain budget
-                                    logJsonMap("info", "connection",
-                                        "Nick in use, likely by our own stale session — reclaiming via NickServ GHOST",
-                                        ["network": config.name, "nick": requestedNick,
-                                         "event": "nickserv_ghost_attempt"]);
-                                    recordCounter("ircfiber.nick.ghost_attempt", 1, ["network": config.name]);
-                                    sendRaw("PRIVMSG NickServ :GHOST " ~ requestedNick ~ " " ~ ghostPass);
-                                    sleep(GHOST_RECLAIM_WAIT_MS.msecs);
-                                    sendRaw("NICK " ~ requestedNick);
-                                    break;
-                                }
-                            }
+                            // Register under a fallback first. Before 001 the ircd can
+                            // reject PRIVMSG with 451, leaving an auth command that
+                            // NickServ never sees and can never resolve. Reclaim is
+                            // available on the authenticated socket after registration.
                             if (!alternateNickAttempted && config.altNick.length
                                     && !sameNick(config.altNick, requestedNick)
                                     && !sameNick(config.altNick, sessionNick)) {
@@ -12831,7 +12775,9 @@ final class PersistentIRCClient {
         if (!welcomed) throw new Exception("Registration timeout: 001 not received before read limit");
         // Authenticate before deferred JOINs/probes and connect-script work.
         // This setup secret is written now, never retained in a pacing/META queue.
-        if (config.nspass.length > 0 && config.sasl != SASLMechanism.external) {
+        // A second login would target the fallback nick, not the SASL account.
+        if (config.nspass.length > 0 && config.sasl != SASLMechanism.external
+                && !saslSucceeded && servicesAccountState != ServicesAccountState.account) {
             const identify = "PRIVMSG NickServ :IDENTIFY " ~ config.nspass;
             if (admitServiceLine(identify) && gateLegacyAuth(() { services.noteManualLine(identify); }))
                 writeRaw(identify);
@@ -24745,8 +24691,8 @@ struct ServicesIdentityCheck {
 }
 
 /// Engine-observed services identity over a real localhost socket: a fake
-/// ircd runs two registrations (the first with a SASL 900, the second
-/// without) and records every line the client writes (returned in `wire`).
+/// ircd runs registrations with and without SASL and records the lines
+/// the client writes (returned in `wire` with secrets redacted).
 /// Proves the account comes only from server statements, every registered
 /// socket and every engine attach of a retained socket gets a fresh
 /// canonical UUID epoch, logout/relogin and disconnect are announced, and
@@ -24782,6 +24728,7 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     int accepted;
     int closedPeers;
     bool alternateRegistration;
+    bool alternateSasl;
     string alternateRefusal = "433";
     auto listener = listenTCP(0, (TCPConnection peer) {
         const n = accepted++;
@@ -24796,6 +24743,9 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
                 if (!registered && alternateRegistration && sawUser && line.startsWith("NICK ")) {
                     const nick = line[5 .. $];
                     registered = true;
+                    if (alternateSasl)
+                        peer.write(":s 900 " ~ nick ~ " " ~ nick ~ "!~m@host.a me :You are now logged in as me\r\n"
+                            ~ ":s 903 " ~ nick ~ " :SASL authentication successful\r\n");
                     peer.write(":s 001 " ~ nick ~ " :Welcome\r\n:s 376 " ~ nick ~ " :End of MOTD\r\n");
                     peer.flush();
                 } else if (!registered && line.startsWith("USER ")) {
@@ -25039,6 +24989,24 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
             && !got[altStart .. $].canFind("NICK me_"));
     }
 
+    // Nick collision with both SASL and a saved NickServ password. The
+    // fallback nick is not itself registered to the authenticated account.
+    closeSocket(accepted - 1);
+    c.resetConnectionTelemetry();
+    alternateRefusal = "433";
+    alternateSasl = true;
+    c.config.altNick = "";
+    c.config.sasl = SASLMechanism.plain;
+    c.config.nspass = "fixture-only";
+    const collisionStart = got.length;
+    register();
+    check("433 with credentials registers the fallback under the original SASL account",
+        c.sessionNick == "me_" && c.saslSucceeded && c.getServicesAccount() == "me"
+        && got[collisionStart .. $].canFind("NICK me_"));
+    check("no pre-welcome GHOST or duplicate IDENTIFY blocks reclaim or survives a handoff",
+        c.services.legacyAuthPending() == 0 && c.snapshotSession(false).servicesLegacyAuthPending == 0
+        && !got[collisionStart .. $].canFind!(line => line.startsWith("PRIVMSG NickServ ")));
+
     // Hold actual admission with the user bucket, then replace the key
     // after enqueue. No queued/snapshotted line contains either secret.
     c.config.bncFloodIntervalMs = 1000;
@@ -25079,9 +25047,11 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     failed.sendRaw("PRIVMSG #fixture :not-sent");
     check("a transport refusal consumes no optional user token",
         failed.bncFloodCredit == 60_000);
-    // The runner prints returned wire lines; never return a raw JOIN key.
+    // The runner prints returned wire lines; never return a password or JOIN key.
     foreach (line; got) {
-        if (line.startsWith("JOIN ") && line[5 .. $].indexOf(' ') >= 0)
+        if (line.startsWith("PRIVMSG NickServ "))
+            wire ~= "PRIVMSG NickServ :[redacted]";
+        else if (line.startsWith("JOIN ") && line[5 .. $].indexOf(' ') >= 0)
             wire ~= line[0 .. 5 + line[5 .. $].indexOf(' ')] ~ " [redacted]";
         else wire ~= line;
     }
