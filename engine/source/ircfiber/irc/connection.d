@@ -11977,6 +11977,8 @@ final class PersistentIRCClient {
         lastDataReceivedSecs = lastPongReceivedSecs;
         idleEmitted = false;
         beginServicesGeneration();
+        // After the epoch is minted: the lookup stands down when it changes.
+        restoreQueryBuffersFromHistory();
         bncState().newSocket(unixMsNow());
         BncPendingWrite[] ordinaryWrites;
         foreach (entry; pacedQueue)
@@ -12404,7 +12406,6 @@ final class PersistentIRCClient {
                             externalRefusalAtMs = 0;
                             externalRefusalReason = "";
                             releaseRegistrationPermit();
-                            restoreQueryBuffersFromHistory();
                             // Registration NICK has no separate echo: 001 is
                             // its confirmation, not an outstanding /nick.
                             const welcomeParams = evt.getParams();
@@ -24846,7 +24847,7 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     }
     scope (exit) cleanup();
     /// The real registration read loop, then attemptConnectionImpl's
-    /// RPL_WELCOME tail for the services generation.
+    /// tail for the services generation and the private-chat lookup.
     void register() {
         c.connection = connectTCP("127.0.0.1", listener.bindAddress.port);
         // Match a fresh holder DIAL/attemptConnectionImpl boundary, rather
@@ -24857,6 +24858,7 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
         c.connectedAtMs = unixMsNow();
         c.state = ConnectionState.connected;
         c.beginServicesGeneration();
+        c.restoreQueryBuffersFromHistory();
         drain();
     }
 
