@@ -9631,6 +9631,14 @@ final class PersistentIRCClient {
         return "";
     }
 
+    /// `JOIN <one channel>` that somebody asked for, with its saved password.
+    private string withSavedJoinKey(string line) {
+        if (!line.startsWith("JOIN ") || line[5 .. $].canFind!(c => c == ' ' || c == ',')) return line;
+        const channel = line[5 .. $];
+        const key = automaticJoinKey(channel);
+        return key.length && safeAutomaticJoinKey(channel, key) ? line ~ " " ~ key : line;
+    }
+
     private bool safeAutomaticJoinKey(string channel, string key) {
         if (key.length > 128 || key.startsWith(":")
                 || channel.length + key.length + "JOIN  \r\n".length > 512) return false;
@@ -17435,7 +17443,7 @@ private void processEvents() {
                         pacedQueue = pacedQueue[1 .. $];
                         continue;
                     }
-                }
+                } else line = withSavedJoinKey(line);
                 // An enrichment admitted before the complaint must not
                 // become a delayed WHOIS storm after it.
                 if (auto read = line in optionalReads) {
@@ -19052,16 +19060,14 @@ private void processEvents() {
     }
 
 
-    /// Sends a JOIN command with the channel's saved password. Ensures leading
-    /// `#` so bare names like `testing` never become a PRIVMSG target
-    /// (auto-join normalization defense).
+    /// Sends a JOIN command. Ensures leading `#` so bare names like `testing`
+    /// never become a PRIVMSG target (auto-join normalization defense).
     void joinChannel(string channel) {
         channel = channel.strip();
         if (channel.length > 0 && channel[0] != '#' && channel[0] != '&' && channel[0] != '+' && channel[0] != '!')
             channel = "#" ~ channel;
         if (channel.length > 0) channel = channel[0 .. 1] ~ channel[1 .. $].toLower();
-        const key = automaticJoinKey(channel);
-        sendRaw("JOIN " ~ channel ~ (key.length && safeAutomaticJoinKey(channel, key) ? " " ~ key : ""));
+        sendRaw("JOIN " ~ channel);
     }
 
     /// Sends a PART command.
@@ -22788,8 +22794,11 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         scope (exit) { ++client.joinRetryEpoch; ch.close(); }
         client.joinChannel("#Locked");
         client.joinChannel("#open");
-        results ~= Ircv3Check("joining from the website uses the channel's saved password",
-            historyWrites(client) == ["JOIN #locked fixture-key", "JOIN #open"]);
+        client.sendRaw("JOIN #locked", true);
+        client.sendRaw("JOIN #locked typed-key", true);
+        results ~= Ircv3Check("a requested JOIN uses the channel's saved password, a typed one wins",
+            historyWrites(client) == ["JOIN #locked fixture-key", "JOIN #open",
+                "JOIN #locked fixture-key", "JOIN #locked typed-key"]);
     }
     foreach (numeric; ["474"]) {
         NetworkConfig cfg;
@@ -25160,6 +25169,11 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     c.sendRaw("PING :optional-bucket-exempt");
     check("protocol-critical direct writes do not consume the optional user bucket",
         c.bncFloodCredit == beforeProtocol && c.pacedQueue.length == 1);
+    c.joinChannel("#key-before");
+    const askedSnapshot = c.snapshotSession(true);
+    check("a requested JOIN that has to wait is queued without the channel's password",
+        askedSnapshot.bncPendingWrites.canFind!(entry => entry.line == "JOIN #key-before")
+        && !askedSnapshot.bncPendingWrites.canFind!(entry => entry.line.canFind("scratch-")));
     auto failed = new PersistentIRCClient(c.config, ch);
     failed.state = ConnectionState.connected;
     failed.syncUserFlood(unixMsNow());

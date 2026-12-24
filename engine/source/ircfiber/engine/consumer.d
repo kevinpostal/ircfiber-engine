@@ -743,8 +743,13 @@ private void handleAdmittedControlMessage(ref EngineContext ctx, ControlMessage 
                     && msg.config["existingOnly"].get!bool;
                 if (existingOnly) {
                     if (ctx.connManager.getOwnerId(id) == row.userId.toString()
-                            && ctx.connManager.getClient(id) !is null)
+                            && ctx.connManager.getClient(id) !is null) {
                         ctx.connManager.updateConfig(row.config);
+                        // A JOIN command of its own could overtake the change
+                        // that adds this channel or its password.
+                        if (msg.config["join"].type == Json.Type.string)
+                            ctx.connManager.joinChannel(id, msg.config["join"].get!string);
+                    }
                     break;
                 }
                 if (!row.config.hasUpstreamServer() || row.config.disabled || row.config.servicesProvisioningPending) {
