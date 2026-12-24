@@ -17458,7 +17458,7 @@ private void processEvents() {
             }
 
             pacedQueue = pacedQueue[1 .. $];
-            writingAutomaticJoin = (entry.line in automaticJoinLines) !is null;
+            writingAutomaticJoin = entry.fromModule || (entry.line in automaticJoinLines) !is null;
             scope(exit) writingAutomaticJoin = false;
             automaticJoinLines.remove(entry.line);
             initialAutomaticJoins.remove(entry.line);
@@ -20171,21 +20171,35 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
             ++client.joinRetryEpoch;
             client.connection.close();
         }
+        // What the event processor would store as left, since the last call.
+        string[] storedAsLeft() {
+            string[] left;
+            IRCRawEvent event;
+            while (events.bufferFill && events.tryConsumeOne(event, Duration.zero))
+                if ((event.command == "KICK" || event.command == "PART") && event.channelIntentCaptured)
+                    left ~= event.getParams()[0];
+            return left;
+        }
+        bool saved(string chan) {
+            return client.config.autoJoinChannels.canFind(chan)
+                && !client.config.partedChannels.canFind(chan);
+        }
         bringUp(client);
         check("registration auto-join reaches the wire once",
             occurrences(received, "JOIN #t") == 1);
+        storedAsLeft();
         // Kick → immediate rejoin (delay 0), intent restored.
         client.processLine(":op!u@h KICK #t me :bye"); // direct: no reply expected
+        check("a kick kickrejoin will undo stays saved, before and after a lost connection",
+            saved("#t") && !storedAsLeft().length);
         client.bncAutoTickMs = 0;
         client.bncAutomationTick();
         sleep(150.msecs);
         client.processOutboundQueue();
         sleep(50.msecs);
         check("kick schedules an immediate rejoin", occurrences(received, "JOIN #t") == 2);
-        check("rejoin restores the saved channel",
-            client.config.autoJoinChannels.canFind("#t")
-            && !client.config.partedChannels.canFind("#t"));
         pumpFor(client); // consume the rejoin echo + NAMES
+        check("the rejoined channel is still saved", saved("#t"));
         // `except` wins: kicked again, no rejoin.
         auto cfg2 = client.config;
         cfg2.bncModules.kickrejoin.except = ["#t"];
@@ -20197,6 +20211,7 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         client.processOutboundQueue();
         sleep(50.msecs);
         check("kickrejoin except suppresses the rejoin", occurrences(received, "JOIN #t") == 2);
+        check("a kick nothing will undo is stored as left", storedAsLeft() == ["#t"] && !saved("#t"));
         // Sticky sweep joins the listed channel the engine is out of.
         auto cfg3 = client.config;
         cfg3.bncModules.kickrejoin.except = null;
@@ -20209,6 +20224,21 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         sleep(50.msecs);
         check("sticky sweep joins the listed channel", occurrences(received, "JOIN #s") == 1);
         pumpFor(client);
+        // A kicked sticky channel is not a leave: the next sweep returns to it.
+        auto stickyOnly = client.config;
+        stickyOnly.bncModules.kickrejoin.loaded = false;
+        client.updateConfig(stickyOnly);
+        client.processLine(":op!u@h KICK #s me :bye");
+        check("a kicked sticky channel stays saved", saved("#s") && !storedAsLeft().length);
+        client.bncAutoSweepMs = 0;
+        client.bncAutoTickMs = 0;
+        client.bncAutomationTick();
+        sleep(150.msecs);
+        client.processOutboundQueue();
+        sleep(50.msecs);
+        check("the sticky sweep rejoins after a kick", occurrences(received, "JOIN #s") == 2);
+        pumpFor(client);
+        client.updateConfig(cfg3);
         // Forced PART of a sticky channel rejoins immediately (live event).
         const joinsBefore = occurrences(received, "JOIN #s");
         client.processLine(":me!u@h PART #s");
@@ -20218,6 +20248,7 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         check("forced part of a sticky channel rejoins at once",
             occurrences(received, "JOIN #s") == joinsBefore + 1);
         pumpFor(client);
+        check("a forced part the sticky list undoes stays saved", saved("#s") && !storedAsLeft().length);
         // Voice grant on matching hostmask while holding op.
         client.processLine(":alice!bob@trusted.example JOIN #s");
         sleep(150.msecs);
@@ -20254,6 +20285,7 @@ Ircv3Check[] bncAutomationWireChecks(out string[] wire) {
         check("autocycle parts the lone channel", occurrences(received, "PART #s") == partsBefore + 1);
         check("autocycle rejoins at once", occurrences(received, "JOIN #s") == rejoinsBefore + 1);
         pumpFor(client);
+        check("a cycled channel stays saved", saved("#s") && !storedAsLeft().canFind("#s"));
         // Refusal parks the channel: 474 on a sticky join, then silence.
         bannedChan = "#r";
         auto cfg4 = client.config;
