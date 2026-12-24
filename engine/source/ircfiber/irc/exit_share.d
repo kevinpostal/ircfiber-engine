@@ -8,28 +8,47 @@
 /// directly.
 module ircfiber.irc.exit_share;
 
+import ircfiber.irc.connection_limits : budgetExit, defaultExitLimit, ircNetworkOf;
 import ircfiber.netaddr : canonicalHost;
+import ircfiber.default_network : DEFAULT_FIBER_HOST;
 
-/// Connections to one IRC network after which an exit is only used when every
-/// other route is as full. Undernet bans the address at five, and strangers use
-/// the VPN exits too.
-enum int EXIT_SHARE_MAX = 3;
+/// The platform's own ircd is not an external bouncer destination.
+string limitedNetwork(string host) {
+    return canonicalHost(host) == canonicalHost(DEFAULT_FIBER_HOST) ? "" : ircNetworkOf(host);
+}
 
 private __gshared int[string] gShares;
 private __gshared Object gLock;
 
 shared static this() { gLock = new Object(); }
 
-private string key(string ircNetwork, string exit) @safe pure nothrow { return ircNetwork ~ "|" ~ exit; }
+private string key(string ircNetwork, string exit) @safe pure nothrow {
+    return ircNetwork ~ "|" ~ budgetExit(exit);
+}
+
+/// Reserve before any yielding admission or transport call. Existing sockets
+/// use enterExit instead: a reduced limit must never evict them.
+bool tryEnterExit(string network, string exit) {
+    if (!network.length) return true;
+    const k = key(network, exit);
+    synchronized (gLock) {
+        const used = gShares.get(k, 0);
+        if (used >= defaultExitLimit) return false;
+        gShares[k] = used + 1;
+        return true;
+    }
+}
 
 /// Counts one more connection to `ircNetwork` through `exit`.
 void enterExit(string ircNetwork, string exit) {
+    if (!ircNetwork.length) return;
     const k = key(ircNetwork, exit);
     synchronized (gLock) gShares[k] = gShares.get(k, 0) + 1;
 }
 
 /// Undoes one `enterExit`.
 void leaveExit(string ircNetwork, string exit) {
+    if (!ircNetwork.length) return;
     const k = key(ircNetwork, exit);
     synchronized (gLock) {
         const left = gShares.get(k, 0) - 1;
@@ -42,23 +61,6 @@ void leaveExit(string ircNetwork, string exit) {
 int exitShare(string ircNetwork, string exit) {
     const k = key(ircNetwork, exit);
     synchronized (gLock) return gShares.get(k, 0);
-}
-
-/// The part of the name that the servers of one IRC network have in common:
-/// "undernet.org" for irc.undernet.org and zorro.us.ix.undernet.org. Grouping
-/// too much only spreads connections further than needed.
-string ircNetworkOf(string host) @safe pure {
-    import std.algorithm.searching : all, canFind;
-    import std.array : join, split;
-    import std.ascii : isDigit;
-
-    const name = canonicalHost(host);
-    const labels = name.split(".");
-    if (labels.length < 3 || name.canFind(':') || labels[$ - 1].all!isDigit) return name; // short, or an address
-    // irc.example.co.uk shares example.co.uk, not co.uk.
-    const registry = labels[$ - 1].length == 2
-        && ["ac", "co", "com", "edu", "gov", "net", "org"].canFind(labels[$ - 2]);
-    return labels[$ - (registry ? 3 : 2) .. $].join(".");
 }
 
 @("exit share: counts per IRC network and exit until the last connection ends")

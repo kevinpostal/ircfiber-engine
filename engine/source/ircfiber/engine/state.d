@@ -170,8 +170,17 @@ void writeStateSnapshots(ref EngineContext ctx) {
     // Egress slots + location catalog for `GET /api/egress`. Done here
     // because this task is off every connection fiber: refreshEgressState()
     // shells out to each slot's tailscaled.
-    publishEgressState(ctx, serverId);
     auto networks = ctx.connManager.getNetworks();
+    try {
+        import ircfiber.irc.connection_usage : ConnectionUsage;
+        ConnectionUsage usage;
+        foreach (net; networks)
+            if (auto client = ctx.connManager.getClient(net.config.id)) client.collectUsage(usage);
+        usage.publish(ctx.redis, serverId, Clock.currTime.toUnixTime!long * 1000);
+    } catch (Exception e) {
+        logWarn("Failed to refresh IRC connection limits: %s", e.msg);
+    }
+    publishEgressState(ctx, serverId);
     sampleAwayLeases(ctx, networks);
     foreach (net; networks) {
         try {
