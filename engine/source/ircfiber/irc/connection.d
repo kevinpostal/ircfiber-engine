@@ -11321,6 +11321,14 @@ final class PersistentIRCClient {
         // keep SealedCertificate.init and today's uncertified path. A store
         // outage or an unusable row throws here: no DIAL, no fallback.
         certSelection = loadCertificateSelection();
+        // The saved settings decide whether the identity may be presented.
+        // Turning on the server certificate check only saves the network, so
+        // this copy can still be from before that.
+        if (certSelection.found && !certificateDestinationEligible(config)) {
+            if (canonicalNetworkRepo is null) canonicalNetworkRepo = new NetworkRepository(redis);
+            auto saved = canonicalNetworkRepo.findByIdWithUser(config.id);
+            if (saved.isOwnedBy(ownerId)) updateConfig(saved.config);
+        }
         requireCertificateDialPolicy(tlsMode);
         const expectedEndpoint = config.selectedBncServer();
         const expectedRouting = config.routing;
