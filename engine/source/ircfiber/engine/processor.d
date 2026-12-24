@@ -265,6 +265,78 @@ private bool applyChannelIntentDelta(ref NetworkConfig cfg, const ref IRCRawEven
     return applyChannelIntentDelta(cfg, ChannelIntentEvidence.fromEvent(event), action, channel, renamed);
 }
 
+private struct ChannelIntentChange {
+    PersistentIRCClient origin;
+    ChannelIntentEvidence intent;
+    string action, channel, renamed;
+}
+
+/// Changes that are not stored yet, per network. An entry exists while a task
+/// stores them. The answer to one `JOIN #a,#b` is several events, and all of
+/// them edit the same lists: as separate writes they would refuse each other.
+private ChannelIntentChange[][string] waitingChannelIntents;
+
+private void queueChannelIntent(ref EngineContext ctx, string serverId, string networkId,
+        ChannelIntentChange change) {
+    if (auto waiting = networkId in waitingChannelIntents) {
+        *waiting ~= change;
+        return;
+    }
+    waitingChannelIntents[networkId] = [change];
+    auto ctxp = &ctx;
+    runTask((string server, string network) nothrow {
+        try {
+            scope (exit) waitingChannelIntents.remove(network);
+            while (waitingChannelIntents[network].length) {
+                const changes = waitingChannelIntents[network];
+                waitingChannelIntents[network] = null;
+                try storeChannelIntents(*ctxp, server, network, changes);
+                catch (Exception e) logWarn("Failed to persist channel intent for network %s: %s", network, e.msg);
+            }
+        } catch (Exception e) logWarn("Channel intent queue failed for network %s: %s", network, e.msg);
+    }, serverId, networkId);
+}
+
+/// One guarded write for all of `changes`. A refused write means that someone
+/// else edited the lists in between, so the facts are checked again.
+private void storeChannelIntents(ref EngineContext ctx, string serverId, string networkId,
+        const ChannelIntentChange[] changes) {
+    import ircfiber.irc.dial_guard : ownsNetworkForDial;
+    import ircfiber.network_write_gate : NetworkWriter, runNetworkWrite;
+    enum MAX_ATTEMPTS = 5;
+    const id = parseUUID(networkId[]);
+    runNetworkWrite!void(ctx.redis, (ref NetworkWriter writer) {
+        foreach (attempt; 1 .. MAX_ATTEMPTS + 1) {
+            const ownerId = ctx.connManager.getOwnerId(id);
+            auto client = ctx.connManager.getClient(id);
+            auto row = ctx.networkRepo.findByIdWithUser(id);
+            if (client is null || !ownerId.length || row.userId.toString() != ownerId
+                    || !ownsNetworkForDial(ctx.redis, serverId, networkId)) return;
+            auto cfg = row.config;
+            bool stale;
+            foreach (ref change; changes) {
+                if (change.origin !is client) continue;
+                // Never store an old event over newer channel intent.
+                if (ircCaseMapping(client.casemapping()) != ircCaseMapping(change.intent.caseMapping)
+                        || !applyChannelIntentDelta(cfg, change.intent, change.action, change.channel, change.renamed))
+                    stale = true;
+            }
+            const stored = ctx.networkRepo.updateOwnedFields!("autoJoinChannels", "partedChannels",
+                "disabledChannels", "channelOrder", "bncUnsavedChannels",
+                "bncChannelKeys", "bncChannelDefaultModes")(row.config, cfg, row.userId, writer);
+            if (stored) {
+                if (stale) ctx.connManager.updateConfig(cfg);
+                return;
+            }
+            if (attempt < MAX_ATTEMPTS) continue;
+            logWarn("Channel intent changed concurrently for network %s", networkId);
+            auto latest = ctx.networkRepo.findByIdWithUser(id);
+            if (latest.userId == row.userId && ctx.connManager.getClient(id) is client)
+                ctx.connManager.updateConfig(latest.config);
+        }
+    });
+}
+
 /// Invoked by the registration runner as well as unittest builds.
 void channelIntentRegressionChecks() {
     IRCRawEvent joined;
@@ -799,64 +871,19 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
         }
 
         // Persist membership changes and correlated pending JOIN refusals.
-        if (!historical && foundNet && (event.command == "JOIN" || event.command == "PART" || event.command == "KICK"
-                         || event.command == "RENAME" || event.persistChannelIntent)) {
+        if (!historical && foundNet && event.channelIntentCaptured
+                && (event.command == "JOIN" || event.command == "PART" || event.command == "KICK"
+                    || event.command == "RENAME" || event.persistChannelIntent)) {
             auto client = ctx.connManager.getClient(matchedNet.config.id);
-            if (client !is null) {
-                const isOwnEvent = event.channelIntentCaptured;
-                if (isOwnEvent) {
-                    auto params = event.getParams();
-                    string operation = event.persistChannelIntent ? "PART" : event.command;
-                    string target = event.persistChannelIntent
-                        ? (params.length > 1 ? params[1] : "")
-                        : (event.command == "RENAME" && params.length ? params[0] : event.channel);
-                    string destination = operation == "RENAME" && params.length > 1 ? params[1] : "";
-                    if (target.length) {
-                        auto ctxp = &ctx;
-                        runTask((UUID networkId, string networkIdStr, string networkName,
-                                PersistentIRCClient originClient, string action, string channel,
-                                string renamed, ChannelIntentEvidence intent) nothrow {
-                            try {
-                                import ircfiber.irc.dial_guard : ownsNetworkForDial;
-                                import ircfiber.network_write_gate : NetworkWriter, runNetworkWrite;
-                                runNetworkWrite!void(ctxp.redis, (ref NetworkWriter writer) {
-                                    const ownerId = ctxp.connManager.getOwnerId(networkId);
-                                    auto row = ctxp.networkRepo.findByIdWithUser(networkId);
-                                    if (!ownerId.length || row.userId.toString() != ownerId
-                                            || ctxp.connManager.getClient(networkId) !is originClient
-                                            || !ownsNetworkForDial(ctxp.redis, serverId, networkIdStr)) return;
-                                    auto cfg = row.config;
-                                    if (ircCaseMapping(originClient.casemapping())
-                                            != ircCaseMapping(intent.caseMapping)
-                                            || !applyChannelIntentDelta(cfg, intent, action, channel, renamed)) {
-                                        // Never retry the old event against newer channel intent.
-                                        ctxp.connManager.updateConfig(row.config);
-                                        return;
-                                    }
-                                    const persisted = action == "RENAME"
-                                        ? ctxp.networkRepo.updateOwnedFields!("autoJoinChannels", "partedChannels",
-                                            "disabledChannels", "channelOrder", "bncUnsavedChannels",
-                                            "bncChannelKeys", "bncChannelDefaultModes")(
-                                            row.config, cfg, row.userId, writer)
-                                        : ctxp.networkRepo.updateOwnedFields!("autoJoinChannels", "partedChannels",
-                                            "disabledChannels", "channelOrder", "bncUnsavedChannels")(
-                                            row.config, cfg, row.userId, writer);
-                                    if (!persisted) {
-                                        logWarn("Channel intent changed concurrently for network %s", networkIdStr);
-                                        auto latest = ctxp.networkRepo.findByIdWithUser(networkId);
-                                        if (latest.userId == row.userId
-                                                && ctxp.connManager.getClient(networkId) is originClient)
-                                            ctxp.connManager.updateConfig(latest.config);
-                                    }
-                                });
-                            } catch (Exception e) {
-                                logWarn("Failed to persist channel intent for %s: %s", networkName, e.msg);
-                            }
-                        }, matchedNet.config.id, event.networkId, matchedNet.config.name, client,
-                            operation, target, destination, ChannelIntentEvidence.fromEvent(event));
-                    }
-                }
-            }
+            auto params = event.getParams();
+            const operation = event.persistChannelIntent ? "PART" : event.command;
+            const target = event.persistChannelIntent
+                ? (params.length > 1 ? params[1] : "")
+                : (event.command == "RENAME" && params.length ? params[0] : event.channel);
+            const destination = operation == "RENAME" && params.length > 1 ? params[1] : "";
+            if (client !is null && target.length)
+                queueChannelIntent(ctx, serverId, event.networkId, ChannelIntentChange(client,
+                    ChannelIntentEvidence.fromEvent(event), operation, target, destination));
         }
     } catch (Exception e) {
         if (!storageResolved && event.command != "HISTORY_CHECKPOINT") {

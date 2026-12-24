@@ -10,7 +10,8 @@
 ///   - within one owner, stream order == input order and eids strictly rise
 ///     (the gateway drops live frames with `eid <= lastDeliveredEid`);
 ///   - all eids are distinct;
-///   - the live channel of one owner carries every frame, eids rising.
+///   - the live channel of one owner carries every frame, eids rising;
+///   - a burst of own joins, then of departures, is stored for every channel.
 /// The measured admission rate is printed as `[bench]` (informational).
 ///
 /// Requires the local Redis (6379) and MongoDB (27017) of the dev stack.
@@ -35,6 +36,7 @@ import vibe.db.redis.redis : RedisSubscriber;
 
 import ircfiber.db.messages : MessageRepository;
 import ircfiber.db.mongo : AppMongoConnection;
+import ircfiber.db.network : NetworkRepository;
 import ircfiber.engine.bootstrap : EngineContext;
 import ircfiber.engine.processor : startEventProcessor;
 import ircfiber.irc.manager : ConnectionManager;
@@ -108,6 +110,7 @@ long totalStreamed(RedisStorage redis, ref Owner[OWNERS] owners) {
 void cleanup(RedisStorage redis, ref Owner o) {
     try {
         auto db = redis.getDb();
+        db.hdel(RedisKeys.networkAssignments(), o.nid);
         string[] keys;
         foreach (pattern; ["scrollback:*" ~ o.nid ~ "*", "dedup:*" ~ o.nid ~ "*"])
             foreach (k; db.keys(pattern)) keys ~= k.idup;
@@ -118,6 +121,7 @@ void cleanup(RedisStorage redis, ref Owner o) {
     }
     try {
         AppMongoConnection.getDb()["messages"].deleteMany(Bson(["networkId": Bson(o.nid)]));
+        AppMongoConnection.getDb()["networks"].deleteMany(Bson(["id": Bson(o.nid)]));
     } catch (Exception e) {
         stderr.writeln("cleanup (mongo): ", e.msg);
     }
@@ -159,6 +163,8 @@ int run() {
         NetworkConfig cfg;
         cfg.id = randomUUID();
         cfg.name = "ShardNet" ~ i.to!string;
+        cfg.host = "irc.invalid"; // never dialled: a network without one is not managed
+        cfg.port = 6667;
         cfg.nick = "me";
         owners[i].nid = cfg.id.toString();
         names[i] = cfg.name;
@@ -169,6 +175,7 @@ int run() {
     g_ctx.redis = redis;
     g_ctx.bufferManager = new BufferManager(redis);
     g_ctx.messageRepo = new MessageRepository();
+    g_ctx.networkRepo = new NetworkRepository(redis);
     g_ctx.eventChannel = events;
     g_ctx.localServer.serverId = SERVER_ID;
 
@@ -289,6 +296,45 @@ int run() {
         prevLive = eid;
     }
     check!("owner 0 live eids strictly increase in arrival order")(liveRise);
+
+    stderr.writeln("\n[saved channels] every channel of a burst");
+    NetworkConfig saved;
+    saved.id = UUID(owners[1].nid);
+    saved.name = names[1];
+    g_ctx.networkRepo.save(saved, owners[1].userId);
+    redis.getDb().hset(RedisKeys.networkAssignments(), owners[1].nid, SERVER_ID);
+    enum BURST = 20;
+    void burst(string verb, bool alreadySaved) {
+        foreach (n; 0 .. BURST) {
+            const channel = "#burst" ~ n.to!string;
+            auto ev = parseIRCLineNamed(":me!u@h " ~ verb ~ " " ~ channel, names[1], owners[1].nid);
+            ev.network = names[1];
+            ev.networkId = owners[1].nid;
+            ev.channel = channel;
+            ev.channelIntentCaptured = true;
+            ev.channelIntentSaved = alreadySaved;
+            ev.channelIntentCaseMapping = "rfc1459";
+            events.put(ev);
+        }
+    }
+    NetworkConfig storedAfter(size_t joined, size_t left) {
+        NetworkConfig row;
+        foreach (_; 0 .. 100) {
+            row = g_ctx.networkRepo.findByIdWithUser(saved.id).config;
+            if (row.autoJoinChannels.length == joined && row.partedChannels.length == left) break;
+            sleep(50.msecs);
+        }
+        return row;
+    }
+    burst("JOIN", false);
+    const joinedRow = storedAfter(BURST, 0);
+    check!("channels joined together are all saved")(
+        joinedRow.autoJoinChannels.length == BURST, joinedRow.autoJoinChannels.to!string);
+    burst("PART", true);
+    const leftRow = storedAfter(0, BURST);
+    check!("channels left together are all saved as left")(
+        !leftRow.autoJoinChannels.length && leftRow.partedChannels.length == BURST,
+        leftRow.autoJoinChannels.to!string);
 
     stopEventSubscriber(g_sub, RedisKeys.events(owners[0].uid));
     check!("live-channel listener stopped")(!g_sub.isListening);
