@@ -100,8 +100,8 @@ version (RoutingPolicyTest)
 void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
     import std.exception : enforce;
     import std.uuid : randomUUID;
-    import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY, NETWORK_WRITER_LIMIT,
-        networkMutationAdmittedForTest;
+    import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
+        NETWORK_WRITER_HEARTBEAT_PREFIX, NETWORK_WRITER_LIMIT, networkMutationAdmittedForTest;
 
     auto db = redis.getDb();
     enforce(!db.exists(NETWORK_WRITE_EXCLUSION_KEY) && db.scard(NETWORK_WRITERS_KEY) == 0,
@@ -113,7 +113,10 @@ void runConsumerControlAdmissionRegressionChecks(RedisStorage redis) {
         networkMutationAdmittedForTest = null;
         db.eval!long("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
             [NETWORK_WRITE_EXCLUSION_KEY], operation);
-        foreach (token; tokens) db.srem(NETWORK_WRITERS_KEY, token);
+        foreach (token; tokens) {
+            db.srem(NETWORK_WRITERS_KEY, token);
+            db.del(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token);
+        }
     }
     networkMutationAdmittedForTest = (string token) { tokens ~= token; };
     foreach (i; 0 .. standardCapacity)
@@ -177,7 +180,7 @@ void runConsumerRetargetNetworkWriteRegressionChecks(ref EngineContext ctx, stri
     import std.uuid : randomUUID;
     import ircfiber.irc.connection : retargetExternalAcknowledgedForTest, refreshEgressState;
     import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
-        networkMutationAdmittedForTest;
+        NETWORK_WRITER_HEARTBEAT_PREFIX, networkMutationAdmittedForTest;
     // The caller must provision an isolated REAL controllable tailscaled slot
     // and relay catalog. No substitute process/status or scripted provider.
     enforce(label.length && pin.length && ctx.connManager !is null, "Real retarget fixture is required");
@@ -193,7 +196,10 @@ void runConsumerRetargetNetworkWriteRegressionChecks(ref EngineContext ctx, stri
         db.eval!long("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
             [NETWORK_WRITE_EXCLUSION_KEY], operation);
         // The real SET and status calls completed synchronously before cleanup.
-        foreach (token; tokens) db.srem(NETWORK_WRITERS_KEY, token);
+        foreach (token; tokens) {
+            db.srem(NETWORK_WRITERS_KEY, token);
+            db.del(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token);
+        }
     }
     long collect() {
         auto result = db.eval!long(
@@ -246,7 +252,7 @@ void runConsumerNetworkWriteRegressionChecks(RedisStorage redis,
     import ircfiber.engine.event_channel : EngineEventChannel;
     import ircfiber.irc.manager : ConnectionManager;
     import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
-        networkMutationAdmittedForTest, networkMutationRepliedForTest;
+        NETWORK_WRITER_HEARTBEAT_PREFIX, networkMutationAdmittedForTest, networkMutationRepliedForTest;
     enforce(AppMongoConnection.name().endsWith("_test"),
         "Consumer proof requires an explicitly admitted test Mongo database");
     auto db = redis.getDb();
@@ -276,7 +282,10 @@ void runConsumerNetworkWriteRegressionChecks(RedisStorage redis,
         networkMutationRepliedForTest = null;
         db.eval!long("if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
             [NETWORK_WRITE_EXCLUSION_KEY], operation);
-        foreach (token; tokens) db.srem(NETWORK_WRITERS_KEY, token);
+        foreach (token; tokens) {
+            db.srem(NETWORK_WRITERS_KEY, token);
+            db.del(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token);
+        }
         db.hdel(RedisKeys.networkAssignments(), id.toString());
         collection.deleteOne(Bson(["id": Bson(id.toString())]));
     }
