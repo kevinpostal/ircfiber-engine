@@ -156,6 +156,8 @@ strangers use too, then NordVPN. An order the user chose stands. A server
 address that cannot be reached goes behind the others for an hour and does not
 count against the exit. With certificate checks, or while DNS fails, the engine
 dials the name. That connection takes a place on both addresses of its exit.
+An address that one of the two bans gets no new connections to it for 30 days,
+unless others are still connected from there.
 
 `digitalocean` is the last resort, except on Undernet and DALnet, where it is
 one of the regular exits. It is the address of a server IRC Fiber runs,
