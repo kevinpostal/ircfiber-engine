@@ -611,7 +611,7 @@ final class Held {
                 current.uncertain = false;
                 writeAttachment(current, current.flight.data);
                 relay.writeCompleted(current.flight.length, unixMsNow());
-                relay.release(current.flight);
+                relay.recycle(current.flight);
                 current.uncertain = false;
                 relayFlushed.emit();
             }

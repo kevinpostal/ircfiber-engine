@@ -17,6 +17,20 @@ package struct LaneCounters {
 }
 package LaneCounters[3] laneCounters;
 
+/// A relay line that finds its queue empty takes a whole block. In a busy
+/// channel nearly every line does, for every member, so blocks whose write has
+/// completed wait here for the next lines instead of becoming garbage. At most
+/// 16 MiB, on top of the lane limits.
+private enum size_t RELAY_BLOCK = 16_384;
+private ubyte[][1_024] spareBlocks;
+private size_t spareBlockCount;
+
+private ubyte[] relayBlock() {
+    if (!spareBlockCount) return new ubyte[RELAY_BLOCK];
+    auto block = spareBlocks[--spareBlockCount];
+    spareBlocks[spareBlockCount] = null;
+    return block;
+}
 
 package ulong saturatingAdd(ulong a, ulong b) @safe pure nothrow @nogc {
     return ulong.max - a < b ? ulong.max : a + b;
@@ -124,7 +138,7 @@ package struct ByteLane {
         }
         if (count == SLOT_COUNT) return false;
         const descriptors = slots.length ? 0 : DESCRIPTORS;
-        size_t capacity = kind == LaneKind.relay && length < 16_384 ? 16_384 : length;
+        size_t capacity = kind == LaneKind.relay && length < RELAY_BLOCK ? RELAY_BLOCK : length;
         if (!reserve(capacity + descriptors)) {
             capacity = length;
             if (!reserve(capacity + descriptors)) return false;
@@ -138,7 +152,7 @@ package struct ByteLane {
             installedDescriptors = true;
             laneCounters[cast(size_t) kind].descriptorBytes += DESCRIPTORS;
         }
-        auto allocation = new ubyte[capacity];
+        auto allocation = capacity == RELAY_BLOCK ? relayBlock() : new ubyte[capacity];
         copyParts(allocation[0 .. length], prefix, value, suffix);
         slots[(head + count) % SLOT_COUNT] = OwnedBytes(allocation, length);
         ++count;
@@ -206,6 +220,14 @@ package struct ByteLane {
         unreserve(value.allocation.length);
         value = OwnedBytes.init;
         if (!queuedBytes && !inFlightPayloadBytes) backlogProgressAtMs = 0;
+    }
+    /// `release` for a block whose write has completed: nothing reads it any
+    /// more, so the next lines may use it. A failed write leaves it to the GC.
+    void recycle(ref OwnedBytes value) {
+        auto block = value.allocation;
+        release(value);
+        if (block.length == RELAY_BLOCK && spareBlockCount < spareBlocks.length)
+            spareBlocks[spareBlockCount++] = block;
     }
     @property bool empty() const { return count == 0; }
     @property size_t partialBytes() const { return tailLength; }
@@ -298,6 +320,36 @@ package struct ByteLane {
         head = count = readyCount = 0;
         discarding = false;
     }
+}
+
+unittest {
+    import core.memory : GC;
+    ByteLane lane;
+    lane.configure(LaneKind.relay);
+    scope(exit) lane.clear();
+    void relayed(string line) {
+        assert(lane.enqueue(cast(const(ubyte)[]) line));
+        auto flight = lane.take();
+        assert(cast(string) flight.data == line, "a reused block carries only its own line");
+        lane.recycle(flight);
+    }
+    relayed(":a PRIVMSG #c :the first line sets up the queue\r\n");
+    const before = GC.allocatedInCurrentThread;
+    foreach (_; 0 .. 10_000) {
+        relayed(":a PRIVMSG #c :a longer line\r\n");
+        relayed("x\r\n");
+    }
+    assert(GC.allocatedInCurrentThread - before < 1024 * 1024,
+        "lines that find their queue empty must not each allocate a block");
+    // A write that failed may still hold its block: the next line gets another one.
+    assert(lane.enqueue(cast(const(ubyte)[]) "failed\r\n"));
+    auto failed = lane.take();
+    const held = failed.allocation;
+    lane.release(failed);
+    assert(lane.enqueue(cast(const(ubyte)[]) "next\r\n"));
+    auto next = lane.take();
+    assert(next.allocation.ptr !is held.ptr);
+    lane.release(next);
 }
 
 unittest {

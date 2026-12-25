@@ -28,7 +28,7 @@ import holder.dial : dnsCacheStats, DNS_CACHE_TTL_MS, DNS_CACHE_MAX_ADDRESSES;
 import holder.protocol;
 import holder.held : HeldMemoryCounters, HeldQueueCounters, sampleHeldMemory;
 import ircfiber.runtime_memory : sampleRuntimeMemory, runtimeMemorySampleJson, compactRuntimeDiagnosticJson;
-import ircfiber.gc_release : releaseIdleGcPools;
+import ircfiber.gc_release : collectOverdueGarbage, GarbageMark, releaseIdleGcPools;
 import ircfiber.runtime_diagnostic : RuntimeDiagnosticWriter, DiagnosticStatus, DiagnosticAdmission,
     runtimeDiagnosticDefaultPath;
 
@@ -166,7 +166,11 @@ private int runDaemon() {
                 sleep(30.seconds);
             }
         });
-        while (termSignal() == 0) sleep(100.msecs);
+        GarbageMark garbage;
+        while (termSignal() == 0) {
+            collectOverdueGarbage(garbage);
+            sleep(100.msecs);
+        }
         // In-loop shutdown: QUIT every open session, give the servers a
         // moment to close, then leave. This is a full reconnect event for
         // the engine — holder restarts are planned maintenance only.
