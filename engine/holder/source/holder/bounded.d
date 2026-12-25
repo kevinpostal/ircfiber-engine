@@ -20,7 +20,7 @@ package LaneCounters[3] laneCounters;
 /// A relay line that finds its queue empty takes a whole block. In a busy
 /// channel nearly every line does, for every member, so blocks whose write has
 /// completed wait here for the next lines instead of becoming garbage. At most
-/// 16 MiB, on top of the lane limits.
+/// 20 MiB of heap (five pages each), on top of the lane limits.
 private enum size_t RELAY_BLOCK = 16_384;
 private ubyte[][1_024] spareBlocks;
 private size_t spareBlockCount;
@@ -30,6 +30,13 @@ private ubyte[] relayBlock() {
     auto block = spareBlocks[--spareBlockCount];
     spareBlocks[spareBlockCount] = null;
     return block;
+}
+
+/// One spare block keeps its whole GC pool mapped, so a burst's blocks must not
+/// wait here for good. Called before idle pools are returned to the OS.
+package void dropSpareBlocks() {
+    spareBlocks[0 .. spareBlockCount] = null;
+    spareBlockCount = 0;
 }
 
 package ulong saturatingAdd(ulong a, ulong b) @safe pure nothrow @nogc {

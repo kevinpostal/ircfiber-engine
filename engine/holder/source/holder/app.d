@@ -26,6 +26,7 @@ import ircfiber.term_signal : installTermSignalFlag, termSignal;
 import holder.ipc : HolderConfig, HolderServer, configFromEnv, connectHolderAddr;
 import holder.dial : dnsCacheStats, DNS_CACHE_TTL_MS, DNS_CACHE_MAX_ADDRESSES;
 import holder.protocol;
+import holder.bounded : dropSpareBlocks;
 import holder.held : HeldMemoryCounters, HeldQueueCounters, sampleHeldMemory;
 import ircfiber.runtime_memory : sampleRuntimeMemory, runtimeMemorySampleJson, compactRuntimeDiagnosticJson;
 import ircfiber.gc_release : collectOverdueGarbage, GarbageMark, releaseIdleGcPools;
@@ -158,6 +159,7 @@ private int runDaemon() {
                         logJsonMap("warn", "holder", "Runtime diagnostic not admitted",
                             ["event": "memory_diagnostic_unavailable", "reason": "mailbox_not_admitted"]);
                     logJsonMap("info", "holder", "Runtime memory sample", diagnostic, true);
+                    dropSpareBlocks();
                     releaseIdleGcPools("holder", lastMinimizeMs);
                 } catch (Exception) {
                     logJsonMap("warn", "holder", "Runtime memory sample unavailable",
