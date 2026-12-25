@@ -6,13 +6,18 @@ import ircfiber.irc.connection_admission : ConnectionLease, refreshConnectionLea
 import ircfiber.irc.connection_limits : defaultExitLimit, sameAddress;
 import ircfiber.redis.protocol : RedisKeys;
 import ircfiber.storage.redis : RedisStorage;
-import std.algorithm : any, max, min;
+import std.algorithm : max, min;
 import vibe.data.json : Json;
 
 struct ConnectionUsage {
-    private struct Waiters { int count; long since; }
+    private struct Waiters { int count; long since, pausedUntil; }
     private Waiters[string] waiting;
     private ConnectionLease[] leases;
+
+    package(ircfiber) long pausedUntil(string network) const {
+        auto w = network in waiting;
+        return w is null ? 0 : w.pausedUntil;
+    }
 
     void add(const ref ConnectionLease lease, string network, long since) {
         if (lease.token.length) leases ~= lease;
@@ -26,12 +31,18 @@ struct ConnectionUsage {
     void publish(RedisStorage redis, string serverId, long now) {
         auto rules = refreshConnectionLeases(redis, leases).get!(Json[string]);
         if (!serverId.length) return;
+        // Preserve the identity recorded at refusal, even if a holder takeover
+        // can now tell which address family each surviving socket uses.
         int[string][string] counts;
-        foreach (ref lease; leases) counts[lease.network][lease.exit]++;
-        foreach (network, rule; rules) foreach (exit; rule["limits"].get!(Json[string]).keys ~ rule["exit"].get!string) {
-            auto exits = network in counts;
-            if (exits is null || !exits.byKey.any!(other => sameAddress(other, exit))) counts[network][exit] = 0;
+        foreach (network, rule; rules) {
+            const blocked = rule["blockedUntilMs"].get!long;
+            if (blocked > now) {
+                counts[network][rule["exit"].get!string] = 0;
+                if (auto w = network in waiting) w.pausedUntil = blocked;
+            }
+            foreach (address, _; rule["limits"].get!(Json[string])) counts[network][address] = 0;
         }
+        foreach (ref lease; leases) counts[lease.network][lease.exit]++;
         auto rows = Json.emptyArray;
         foreach (network, exits; counts) {
             long blocked;
@@ -60,7 +71,8 @@ struct ConnectionUsage {
                 row["limit"] = limit;
                 row["learnedUntilMs"] = learned;
                 row["blockedUntilMs"] = blocked;
-                row["refusedHere"] = blocked > now && sameAddress(exit, blockedExit);
+                // A shared budget is not evidence of another refusal.
+                row["refusedHere"] = blocked > now && exit == blockedExit;
                 rows ~= row;
             }
         }
