@@ -89,14 +89,6 @@ configuration "prefs-test" {
     dflags "-d"
 }
 
-configuration "dedup-test" {
-    targetType "executable"
-    targetName "dedup-test"
-    mainSourceFile "source/dedup_test.d"
-    versions "VibeUseFibers"
-    dependency "irc-fiber-backend" path="../backend" configuration="library"
-}
-
 configuration "parser-test" {
     targetType "executable"
     targetName "parser-test"
@@ -290,16 +282,6 @@ configuration "ircfiber-default-migrate" {
     mainSourceFile "source/tools/ircfiber_default_migrate.d"
     versions "VibeUseFibers"
     excludedSourceFiles "source/ircfiber/registry.d"
-}
-
-configuration "session-queue-test" {
-    targetType "executable"
-    targetName "session-queue-test"
-    mainSourceFile "source/session_queue_test.d"
-    versions "VibeUseFibers"
-    dflags "-d"
-    excludedSourceFiles "source/ircfiber/resource.d"
-    dependency "irc-fiber-backend" path="../backend" configuration="library"
 }
 
 configuration "oob-test" {

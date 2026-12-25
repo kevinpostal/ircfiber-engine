@@ -633,15 +633,20 @@ private void pinCapacity(Fixture f) {
         "final releases did not reclaim local pin capacity");
 }
 
-/// Real Mongo majority catalog -> real Redis projection -> fresh controller ->
-/// actual processor/native replay. There is no registered-scope assumption.
-private void preparedDestinationAdmission(Fixture f, string redisUrl, bool requestedRecovery = false) {
+/// Connects to a database of its own on the explicit isolated Mongo.
+private void connectIsolatedMongo() {
     const uri = environment.get("IRCFIBER_ARCHIVE_TEST_MONGO_URL", "");
     check(environment.get("IRCFIBER_ARCHIVE_TEST_ISOLATED", "") == "1"
         && !uri.matchFirst(regex(
             `^mongodb://(127\.0\.0\.1|localhost|\[::1\]):([0-9]+)/(?:[A-Za-z0-9_-]+)?\?replicaSet=[A-Za-z0-9_-]+$`)).empty,
-        "scope admission case requires the explicit isolated loopback Mongo fixture");
+        "this case requires the explicit isolated loopback Mongo fixture");
     AppMongoConnection.connect(uri, "ircfiber_archive_scope_test_" ~ randomUUID().toString().replace("-", ""));
+}
+
+/// Real Mongo majority catalog -> real Redis projection -> fresh controller ->
+/// actual processor/native replay. There is no registered-scope assumption.
+private void preparedDestinationAdmission(Fixture f, string redisUrl, bool requestedRecovery = false) {
+    connectIsolatedMongo();
     auto database = AppMongoConnection.getDb();
     void command(Bson request) {
         auto reply = database.runCommandUnchecked(request);
@@ -673,6 +678,7 @@ private void preparedDestinationAdmission(Fixture f, string redisUrl, bool reque
     auto insert = Bson.emptyObject;
     insert["insert"] = Bson("networks");
     insert["documents"] = Bson([Bson(["_id": Bson(f.network), "id": Bson(f.network), "userId": Bson(f.user),
+        "host": Bson("archive-fixture.invalid"), "port": Bson(6697),
         "archiveFixtureOwner": Bson(ownership)])]);
     insert["writeConcern"] = Bson(["w": Bson("majority"), "j": Bson(true), "wtimeout": Bson(5000)]);
     inserted = true; // An uncertain insertion still needs exact-owner cleanup.
@@ -1276,6 +1282,7 @@ private bool fencedIngressPreservesBlockedTail() {
 
 private void runFixtures(RedisStorage redis, string run, string redisUrl) {
     runCase("orphan recovery and backfill ordering preserve recent, cursor and unread semantics", {
+        connectIsolatedMongo(); // Reading history back needs its retention policy.
         bufferRecoveryRegressionChecks(redis);
     });
     runCase("event ingress fence preserves a blocked pre-fence tail in FIFO order and rejects later producers", {

@@ -266,8 +266,9 @@ void runPurgeLocalServerNamespace() {
         (!keyExists(redis, RedisKeys.server(sid)));
     check!("postcondition: control queue gone")
         (!keyExists(redis, RedisKeys.control(sid)));
-    check!("postcondition: server-assignments gone")
-        (!keyExists(redis, RedisKeys.serverAssignments(sid)));
+    // A restart does not prove that the holder closed its sockets.
+    check!("postcondition: server-assignments SURVIVE")
+        (keyExists(redis, RedisKeys.serverAssignments(sid)));
     check!("postcondition: sid removed from irc:servers")
         (!isInServers(redis, sid));
     check!("postcondition: scroll-back SURVIVES the purge")
