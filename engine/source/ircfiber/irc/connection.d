@@ -577,6 +577,9 @@ private struct MullvadProxy {
     /// Detection evidence only: the resulting quarantine is durable admission
     /// state (ircfiber.irc.egress_admission), never a field of this slot.
     long[string] recentLossAtMsByHost;
+    /// Holder-confirmed EOFs, one per network profile. A single DNS name
+    /// can front every IRC session using a proxy.
+    PeerClose[] recentPeerCloses;
     /// Explicit configured provider, independent of label or control support.
     RouteKind provider = RouteKind.nordvpn;
 }
@@ -845,8 +848,9 @@ private void flushPendingQuarantines() nothrow {
         try {
             logJsonMap("warn", "connection", "Correlated VPN exit loss",
                 ["event": "egress_quarantined", "label": p.exit.label,
-                 "distinctHosts": p.distinctHosts.to!string, "retryAtMs": q.retryAtMs.to!string]);
-            announceEgressQuarantine(p.exit.label, p.distinctHosts, q.retryAtMs - now, now);
+                 "distinctHosts": p.distinctHosts.to!string, "reason": p.reason,
+                 "retryAtMs": q.retryAtMs.to!string]);
+            announceEgressQuarantine(p.exit.label, p.reason, q.retryAtMs - now, now);
         } catch (Exception) {}
     }
 }
@@ -975,6 +979,7 @@ private void dropOldRefusals(ref long[string] refused, long nowMs) {
 private enum SESSION_BAN_SECS = 30 * 24 * 60 * 60L;
 private enum EGRESS_LOSS_MAX_AGE_MS = 120_000L;
 private enum EGRESS_LOSS_WINDOW_MS = 90_000L;
+private enum EGRESS_PEER_BURST_MS = 1_000L;
 private enum EGRESS_QUARANTINE_MS = 300_000L;
 private enum TLS_CLOSED_ROTATE_AFTER  = 2;
 /// Sticky hold after the last connection releases a slot, so a reconnect
@@ -1463,15 +1468,14 @@ private bool isEstablishedEgressLoss(bool registered, long uptimeMs, bool stoppi
 
 /// Publish only on a quarantine transition, outside the pool lock. FiberEye
 /// drains this existing outbox into #staff; a Redis failure must not stop IRC.
-private void announceEgressQuarantine(string label, size_t distinct, long cooldownMs, long nowMs) {
+private void announceEgressQuarantine(string label, string reason, long cooldownMs, long nowMs) {
     if (gEgressRedis is null) return;
     try {
         auto db = gEgressRedis.getDb();
         const minutes = cooldownMs <= 0 ? 0 : (cooldownMs + 59_999) / 60_000;
         auto event = Json([
             "type": Json("notice"), "ts": Json(nowMs), "actor": Json("engine"),
-            "text": Json(exitName(label) ~ " quarantined: excluded from new connections after established"
-                ~ " sessions on " ~ distinct.to!string ~ " distinct IRC hosts lost their sockets within 90 seconds"
+            "text": Json(exitName(label) ~ " quarantined: " ~ reason
                 ~ " (a correlation signal, not proof of an exit fault). " ~ minutes.to!string
                 ~ "-minute minimum cooldown, then one verified recovery session must stay registered for"
                 ~ " 60 seconds before it takes new connections again. Existing sessions are left running."),
@@ -1505,49 +1509,71 @@ private void announceEgressRecovery(string label, long nowMs) nothrow {
     }
 }
 
-/// Correlates established-session losses per static exit (process-local
-/// detection evidence) and, at two distinct IRC hosts inside the window,
-/// opens the exit's durable circuit. The quarantine is queued in-process
+private struct PeerClose {
+    UUID networkId;
+    long atMs;
+}
+
+/// Three distinct established sessions must fit in one second, even if
+/// holder replies arrive late or out of order. Never use relay/timeout times.
+private bool peerCloseBurst(ref PeerClose[] recent, UUID networkId, long atMs, long nowMs) {
+    foreach (e; recent) if (e.networkId == networkId && e.atMs >= atMs) return false;
+    recent = recent.remove!(e => e.networkId == networkId || e.atMs > nowMs
+        || nowMs - e.atMs > EGRESS_LOSS_MAX_AGE_MS);
+    recent ~= PeerClose(networkId, atMs);
+    if (recent.length < 3) return false;
+    recent.sort!((a, b) => a.atMs < b.atMs);
+    foreach (i; 2 .. recent.length) {
+        if (recent[i].atMs - recent[i - 2].atMs > EGRESS_PEER_BURST_MS) continue;
+        recent = null;
+        return true;
+    }
+    return false;
+}
+
+/// Two IRC hosts in 90 seconds or a burst of confirmed peer closes on
+/// one static exit. The quarantine is queued in-process
 /// first, so until the store accepts it the exit is `unavailable` here —
 /// a refused or failed write never leaves it admitting dials. The store
 /// keeps an already open circuit and its cooldown unchanged, so only a real
 /// transition is logged and announced. Never closes the exit's live sockets.
-private void recordEstablishedEgressLoss(string label, string hostLower, long closedAtMs, long nowMs) {
+private void recordEstablishedEgressLoss(string label, string hostLower, long closedAtMs, long nowMs,
+                                         UUID peerNetworkId = UUID.init) {
     if (label.length == 0 || hostLower.length == 0 || closedAtMs <= 0
         || closedAtMs > nowMs || nowMs - closedAtMs > EGRESS_LOSS_MAX_AGE_MS) return;
-    size_t distinctHosts;
-    EgressEndpointRef exit;
-    void update() {
+    bool queued;
+    withPoolLock({
         foreach (ref p; mullvadPool) if (p.label == label && p.controlSocket.length == 0) {
             string[] expired;
             foreach (host, at; p.recentLossAtMsByHost)
                 if (at > nowMs || nowMs - at > EGRESS_LOSS_WINDOW_MS) expired ~= host;
             foreach (host; expired) p.recentLossAtMsByHost.remove(host);
-            p.recentLossAtMsByHost[hostLower] = closedAtMs;
+            if (closedAtMs > p.recentLossAtMsByHost.get(hostLower, 0L))
+                p.recentLossAtMsByHost[hostLower] = closedAtMs;
             // Compare close times, not arrival times: a delayed INFO response
             // must not correlate unrelated upstream closes.
             size_t distinct;
             foreach (_, at; p.recentLossAtMsByHost)
                 if (at <= closedAtMs && closedAtMs - at <= EGRESS_LOSS_WINDOW_MS
                     || at > closedAtMs && at - closedAtMs <= EGRESS_LOSS_WINDOW_MS) distinct++;
-            if (distinct >= 2) {
-                distinctHosts = distinct;
-                exit = exitRef(&p);
-            }
-            break;
+            string reason;
+            if (distinct >= 2)
+                reason = "correlated loss: established sessions on " ~ distinct.to!string
+                    ~ " distinct IRC hosts lost their sockets within 90 seconds";
+            else if (peerNetworkId != UUID.init
+                    && peerCloseBurst(p.recentPeerCloses, peerNetworkId, closedAtMs, nowMs))
+                reason = "correlated loss: at least 3 established sessions closed by peer within 1 second";
+            else return;
+            gPendingQuarantines[label] = PendingQuarantine(exitRef(&p), reason, distinct);
+            queued = true;
+            return;
         }
-    }
-    if (gMullvadLock !is null) synchronized (gMullvadLock) update();
-    else update();
-    if (distinctHosts < 2) return;
-    const reason = "correlated loss: established sessions on " ~ distinctHosts.to!string
-        ~ " distinct IRC hosts lost their sockets within 90 seconds";
-    withPoolLock({ gPendingQuarantines[label] = PendingQuarantine(exit, reason, distinctHosts); });
+    });
     // Redis I/O: strictly after the pool lock is released.
-    flushPendingQuarantines();
+    if (queued) flushPendingQuarantines();
 }
 
-@("Established static losses require independent IRC hosts and a live holder close")
+@("Static losses outside a confirmed peer-close burst require independent IRC hosts")
 unittest {
     assert(isEstablishedEgressLoss(true, 60_000, false, false, "peer_closed", ""));
     assert(isEstablishedEgressLoss(true, 60_000, false, false, "", "PONG timeout"));
@@ -1572,7 +1598,7 @@ unittest {
     const now = 1_000_000L;
     recordEstablishedEgressLoss("north", "alpha.example.org", now, now);
     recordEstablishedEgressLoss("north", "alpha.example.org", now + 1_000, now + 1_000);
-    assert(store.quarantined.length == 0, "one IRC host is a per-client signal, not exit evidence");
+    assert(store.quarantined.length == 0, "two losses on one IRC host do not quarantine the exit");
     recordEstablishedEgressLoss("de", "beta.example.net", now + 2_000, now + 2_000);
     assert(mullvadPool[1].recentLossAtMsByHost.length == 0 && store.quarantined.length == 0);
     recordEstablishedEgressLoss("north", "beta.example.net", now + 3_000, now + 3_000);
@@ -3661,6 +3687,80 @@ Ircv3Check[] serverHangupRouteChecks() {
     ];
 }
 
+version (FiberMlsWireHarness)
+private Ircv3Check[] establishedLossChecks(RedisStorage redis) {
+    auto pool = EgressPlanHarness.standardPool();
+    const label = "loss-" ~ randomUUID().toString();
+    pool[2].label = label;
+    auto h = EgressPlanHarness.open(pool);
+    scope(exit) h.close();
+    auto store = new RedisAdmissionStore(redis);
+    gAdmissionStore = store;
+    scope(exit) redis.getDb().del(RedisKeys.egressAdmission(label));
+    const endpoint = exitRef(h.proxy(label));
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    PersistentIRCClient[5] clients;
+    foreach (ref c; clients) {
+        NetworkConfig cfg;
+        cfg.host = "irc.example.org";
+        cfg.id = randomUUID();
+        c = new PersistentIRCClient(cfg, events);
+        c.activeEgressLabel = label;
+    }
+    const now = unixMsNow();
+    void loss(size_t i, long at, string reason = "peer_closed", bool serverError = false,
+              long uptime = 60_000) {
+        auto c = clients[i];
+        c.lastHolderCloseReason = reason;
+        c.lastHolderClosedAtMs = at;
+        c.noteEstablishedLoss(true, uptime, serverError, "Holder relay closed", now);
+    }
+    EgressAdmission admission() { return store.read([endpoint], now)[0]; }
+    Ircv3Check[] checks;
+    loss(0, now - 11_001);
+    loss(1, now - 10_000);
+    loss(2, now - 10_500);
+    checks ~= Ircv3Check("delayed holder replies do not compress a 1001 ms span into a burst",
+        admission().admitsDials);
+    // Five sessions on one hostname; the first two replies arrive out of order.
+    const at = now - 100;
+    loss(0, at + 1);
+    loss(0, at + 1);
+    loss(1, at);
+    loss(2, at, "peer_closed", true);
+    loss(2, at, "peer_closed", false, 59_999);
+    clients[2].isShutdownRequested = true;
+    loss(2, at);
+    clients[2].isShutdownRequested = false;
+    loss(2, at, "read_error: reset");
+    loss(2, now + 1);
+    checks ~= Ircv3Check("two peers plus duplicates, server refusals, short or stopped sessions and read errors do not trip admission",
+        admission().admitsDials);
+    foreach (i; 2 .. clients.length) loss(i, at + 1);
+    const q = admission();
+    checks ~= Ircv3Check("five remote closes in 1 ms on one IRC hostname pause just that proxy once",
+        q.state == "quarantined" && q.failures == 1 && q.reason.canFind("closed by peer")
+        && !store.admit(endpoint, true, 90_000, q.retryAtMs - 1).allowed
+        && store.admit(exitRef(h.proxy("de")), false, 0, now).allowed);
+    const trial = store.admit(endpoint, true, 90_000, q.retryAtMs);
+    checks ~= Ircv3Check("only one recovery session gets through after cooldown",
+        trial.allowed && trial.trialToken.length
+        && !store.admit(endpoint, true, 90_000, q.retryAtMs).allowed);
+    const until = q.retryAtMs + EGRESS_TRIAL_SUSTAIN_MS;
+    checks ~= Ircv3Check("the proxy reopens only after sustained registration and a verified trial",
+        store.renewTrial(endpoint, trial.trialToken, until + 1, q.retryAtMs)
+        && store.settleTrial(endpoint, trial.trialToken, EgressTrialOutcome.success, "", until - 1) == "early"
+        && store.settleTrial(endpoint, trial.trialToken, EgressTrialOutcome.success, "", until) == "ok"
+        && store.admit(endpoint, false, 0, until).allowed);
+    recordEstablishedEgressLoss(label, "other.example.net", now - 120_001, now);
+    checks ~= Ircv3Check("stale close evidence cannot re-quarantine a recovered exit", admission().admitsDials);
+    recordEstablishedEgressLoss(label, "other.example.net", now, now);
+    checks ~= Ircv3Check("independent IRC hosts still trip the wider loss window",
+        admission().state == "quarantined" && admission().reason.canFind("2 distinct IRC hosts"));
+    return checks;
+}
+
 /// Run the production planner and lease boundary against a loopback-only
 /// IRC peer that refuses the fourth concurrent connection or a second login
 /// by the same owner. No DNS lookups or public IRC connections in this test.
@@ -3672,6 +3772,7 @@ Ircv3Check[] connectionBudgetChecks(RedisStorage redis) {
     import vibe.data.json : parseJsonString;
     import ircfiber.testing.isolated_db : isolatedTestRedis;
     if (redis is null) return null;
+    auto checks = establishedLossChecks(redis);
     auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool());
     scope(exit) h.close();
     auto events = EngineEventChannel.create();
@@ -3680,7 +3781,6 @@ Ircv3Check[] connectionBudgetChecks(RedisStorage redis) {
     scope(exit) replacement.close();
     enum size = 40;
     enum sid = "limits-fixture";
-    Ircv3Check[] checks;
     int live, peak, refused, served;
     bool[string] online;
     auto server = listenTCP(0, (TCPConnection peer) {
@@ -10351,6 +10451,19 @@ final class PersistentIRCClient {
         endConnectionLease();
     }
 
+    private void noteEstablishedLoss(bool registered, long uptimeMs, bool serverError,
+                                     string errorText, long nowMs) {
+        if (!isStaticProxy(activeEgressLabel)
+            || !isEstablishedEgressLoss(registered, uptimeMs, isShutdownRequested || detachedForHotSwap,
+                serverError, lastHolderCloseReason, errorText)) return;
+        const at = lastHolderCloseReason.length ? lastHolderClosedAtMs : nowMs;
+        if (at <= 0 || at > nowMs || nowMs - at > EGRESS_LOSS_MAX_AGE_MS) return;
+        recordEstablishedEgressLoss(activeEgressLabel, config.host.toLower(), at, nowMs,
+            lastHolderCloseReason == "peer_closed" ? config.id : UUID.init);
+        avoidEgressLabel = activeEgressLabel;
+        avoidUntilMs = nowMs + EGRESS_QUARANTINE_MS;
+    }
+
     private void clearEgressTrial() nothrow {
         egressTrialToken = "";
         egressTrialExit = EgressEndpointRef.init;
@@ -11041,21 +11154,7 @@ final class PersistentIRCClient {
                     try { transportClose(); } catch (Throwable) {}
                     state = ConnectionState.disconnected;
                 }
-                const lossAtMs = unixMsNow();
-                if (isStaticProxy(activeEgressLabel)
-                    && isEstablishedEgressLoss(wasRegistered, sessionUptimeMs,
-                        isShutdownRequested || detachedForHotSwap, hadServerError,
-                        lastHolderCloseReason, errMsg)) {
-                    const closedAtMs = lastHolderCloseReason.length > 0
-                        ? lastHolderClosedAtMs : lossAtMs;
-                    if (closedAtMs > 0 && closedAtMs <= lossAtMs
-                        && lossAtMs - closedAtMs <= EGRESS_LOSS_MAX_AGE_MS) {
-                        recordEstablishedEgressLoss(activeEgressLabel,
-                            config.host.toLower(), closedAtMs, lossAtMs);
-                        avoidEgressLabel = activeEgressLabel;
-                        avoidUntilMs = lossAtMs + EGRESS_QUARANTINE_MS;
-                    }
-                }
+                noteEstablishedLoss(wasRegistered, sessionUptimeMs, hadServerError, errMsg, unixMsNow());
 
                 if (isShutdownRequested) break;
 
@@ -11086,7 +11185,7 @@ final class PersistentIRCClient {
                     recordHostFailure(config.host, config.port);
                 }
                 // Keep Mullvad's existing accounting for silent drops. Static
-                // exits instead use qualified, cross-host observations above.
+                // exits instead use qualified holder and cross-host evidence above.
                 if (hadSelectedTransport && (reason.canFind("PONG timeout")
                     || reason.canFind("transport not alive") || reason.canFind("transport dead"))) {
                     recordCounter("ircfiber.keepalive.timeout_disconnect", 1, ["host": config.host, "egress": activeEgressLabel]);
@@ -18484,6 +18583,8 @@ private void processEvents() {
                  "uptimeSecs": uptimeSecs.to!string,
                  "idleSecs": idleSecs.to!string,
                  "egress": egressAtDrop,
+                 "holderReason": lastHolderCloseReason,
+                 "holderClosedAtMs": lastHolderClosedAtMs.to!string,
                  "linesIn": linesInAtDrop.to!string,
                  "linesOut": linesOutAtDrop.to!string,
                  "whoOut": whoOutAtDrop.to!string,
