@@ -31,7 +31,7 @@ import vibe.stream.operations : IOMode;
 import core.time : Duration, dur, msecs, seconds, minutes;
 
 import ircfiber.models.irc_event : IRCRawEvent;
-import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey, saslMechanismName;
+import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey, sanitizeIdent, saslMechanismName;
 import ircfiber.default_network : DEFAULT_FIBER_HOST;
 import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken,
     isProxyRoute;
@@ -6361,6 +6361,27 @@ bool isSaslRequiredRefusal(string text) @safe pure nothrow {
     return false;
 }
 
+/// True when a server turns a connection away over its username:
+///   "Closing Link: 192.0.2.1 (Invalid username [~Kat`])"       (DALnet)
+///   "Hostile username. Please use only 0-9 a-z A-Z _ - and . …" (UnrealIRCd)
+/// "Invalid username or password" is about a login instead.
+bool isUsernameRefusal(string text) @safe pure nothrow {
+    import std.string : indexOf, toLower;
+    string lower;
+    try { lower = toLower(text); } catch (Exception) { return false; }
+    if (lower.indexOf("password") >= 0) return false;
+    foreach (marker; ["invalid username", "hostile username", "bad username"])
+        if (lower.indexOf(marker) >= 0) return true;
+    return false;
+}
+
+/// The nickname as a username every network takes: only letters, digits, `_`,
+/// `.` and `-`, starting with a letter or digit.
+private string plainUsername(string nick) @safe pure {
+    const plain = sanitizeIdent(nick).stripLeft("_.-");
+    return plain.length ? plain : "ircfiber";
+}
+
 /// Reasons that blame the address: how many connect from it, a blocklist entry,
 /// or that it belongs to a VPN.
 private immutable string[] ADDRESS_BAN_MARKERS = [
@@ -7092,6 +7113,10 @@ final class PersistentIRCClient {
         // retries the configured nick. Reset at every attempt start.
         bool                randomNickPersisted;
         bool                alternateNickAttempted;
+        /// This server refused the nickname as a username. Networks differ in
+        /// what they take, and changing the username changes who people see and
+        /// recognise, so it is only cut down where it has been refused.
+        bool                usernameRefused;
         long                nickRevision;
         // A post-registration SASL PLAIN login is in flight (`startLateSasl`):
         // we registered while services were split and the ircd announced
@@ -12577,10 +12602,8 @@ final class PersistentIRCClient {
         // PASS must be sent before NICK/USER per RFC 1459 §4.1
         if (config.serverPass.length > 0) sendRaw("PASS " ~ config.serverPass);
         sendRaw("NICK " ~ sessionNick);
-        // `ident` is the user-chosen IRC username; empty — the default —
-        // keeps the historical `USER <nick>` line byte-for-byte.
         const identity = registrationIdentity();
-        sendRaw("USER " ~ (identity.ident.length ? identity.ident : sessionNick) ~ " 0 * :" ~ identity.realName);
+        sendRaw(userLine(identity));
 
         ubyte[STREAM_BUFFER_SIZE] buf;
         inboundPartial = null;
@@ -12897,6 +12920,15 @@ final class PersistentIRCClient {
                             }
                             break;
 
+                        // ── Username refused ──────────────────────────────────
+                        // Some servers now wait for another USER; one that hangs
+                        // up instead says so in its ERROR.
+                        case "468":
+                            if (identity.ident.length || usernameRefused) break;
+                            usernameRefused = true;
+                            sendRaw(userLine(identity));
+                            break;
+
                         // ── RPL_MYINFO ────────────────────────────────────────
                         // `004 <nick> <server> <version> <umodes> <cmodes>…` —
                         // the only place a server names its own software, and
@@ -13178,6 +13210,13 @@ final class PersistentIRCClient {
     }
 
     private struct RegistrationIdentity { string ident, realName, altNick; }
+
+    /// `ident` is the username the user chose. Empty, the default, registers
+    /// with the nickname.
+    private string userLine(const ref RegistrationIdentity identity) {
+        return "USER " ~ (identity.ident.length ? identity.ident
+            : usernameRefused ? plainUsername(sessionNick) : sessionNick) ~ " 0 * :" ~ identity.realName;
+    }
 
     /// What this network registers with. The account defaults (ZNC's user-level
     /// Ident, RealName and Altnick) fill in only what the network leaves empty.
@@ -13522,6 +13561,7 @@ private void processEvents() {
     /// throw SaslParkedException (applySaslGatePolicy).
     private void applyRegistrationRefusal(string text) {
         if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
+        if (isUsernameRefusal(text)) usernameRefused = true;
         lastErrorText = text;
         externalRefusalAtMs = unixMsNow();
         externalRefusalReason = text.length > 2048 ? text[0 .. 2048].idup : text;
@@ -25157,6 +25197,7 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     bool alternateRegistration;
     bool alternateSasl;
     string alternateRefusal = "433";
+    string usernameAnswer; // how this server refuses a backtick in a username
     auto listener = listenTCP(0, (TCPConnection peer) {
         const n = accepted++;
         serverPeer = peer;
@@ -25177,6 +25218,12 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
                     peer.flush();
                 } else if (!registered && line.startsWith("USER ")) {
                     sawUser = true;
+                    if (usernameAnswer.length && line.canFind('`')) {
+                        peer.write(usernameAnswer ~ "\r\n");
+                        peer.flush();
+                        if (usernameAnswer.startsWith("ERROR ")) break;
+                        continue;
+                    }
                     if (alternateRegistration)
                         peer.write(":s " ~ alternateRefusal ~ " * me :Nickname unavailable\r\n");
                     else {
@@ -25440,6 +25487,60 @@ ServicesIdentityCheck[] servicesIdentityWireChecks(out string[] wire) {
     }
     performPrefs = UserPreferences.init;
     c.config.ident = c.config.realName = "";
+
+    // Without a chosen username the nickname is the username, and most networks take
+    // it with special characters. One that refuses it must still let the account in.
+    alternateRegistration = false;
+    c.config.altNick = "";
+    string[] usernames(size_t from) {
+        import std.algorithm : filter, map;
+        import std.array : array;
+        return got[from .. $].filter!(line => line.startsWith("USER ")).map!(line => line.split(" ")[1]).array;
+    }
+    foreach (answer; ["ERROR :Closing Link: 127.0.0.1 (Invalid username [~me`])",
+                      ":s 468 * :Your username is not valid"]) {
+        const hangsUp = answer.startsWith("ERROR ");
+        closeSocket(accepted - 1);
+        c.resetConnectionTelemetry();
+        c.usernameRefused = false;
+        c.config.nick = "me`";
+        usernameAnswer = answer;
+        const start = got.length;
+        bool refused;
+        try register();
+        catch (Exception) refused = true;
+        if (refused) {
+            closeSocket(accepted - 1);
+            c.resetConnectionTelemetry();
+            register();
+        }
+        check(hangsUp ? "a server that hangs up over the username gets a plain one on the next attempt"
+                : "a server that asks for another username gets a plain one right away",
+            refused == hangsUp && usernames(start) == ["me`", "me"]);
+        closeSocket(accepted - 1);
+        c.resetConnectionTelemetry();
+        const again = got.length;
+        register();
+        check("a refused username is not tried on that server again", usernames(again) == ["me"]);
+    }
+    usernameAnswer = "";
+    c.usernameRefused = false;
+    closeSocket(accepted - 1);
+    c.resetConnectionTelemetry();
+    c.config.nick = "me\\[x]^";
+    const acceptedStart = got.length;
+    register();
+    check("a network that takes the nickname as username keeps getting it unchanged",
+        usernames(acceptedStart) == ["me\\[x]^"]);
+    check("a plain username keeps what every network takes and starts with a letter or digit",
+        plainUsername("Kat`") == "Kat" && plainUsername("_[x]-y^") == "x-y" && plainUsername("♆") == "ircfiber");
+    check("only a refusal of the username itself counts",
+        isUsernameRefusal("Closing Link: 192.0.2.1 (Invalid username [~Kat`])")
+        && isUsernameRefusal("Hostile username. Please use only 0-9 a-z A-Z _ - and . in your username.")
+        && !isUsernameRefusal("Closing Link: 192.0.2.1 (Invalid username or password)")
+        && !isUsernameRefusal("Closing Link: 192.0.2.1 (Connection limit exceeded)"));
+    alternateRegistration = true;
+    c.config.nick = "me";
 
     // Nick collision with both SASL and a saved NickServ password. The
     // fallback nick is not itself registered to the authenticated account.
