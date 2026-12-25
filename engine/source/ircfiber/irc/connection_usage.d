@@ -28,8 +28,7 @@ struct ConnectionUsage {
         if (!serverId.length) return;
         int[string][string] counts;
         foreach (ref lease; leases) counts[lease.network][lease.exit]++;
-        foreach (network, rule; rules) {
-            const exit = rule["exit"].get!string;
+        foreach (network, rule; rules) foreach (exit; rule["limits"].get!(Json[string]).keys ~ rule["exit"].get!string) {
             auto exits = network in counts;
             if (exits is null || !exits.byKey.any!(other => sameAddress(other, exit))) counts[network][exit] = 0;
         }

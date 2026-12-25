@@ -3322,7 +3322,9 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             continue;
         } catch (Exception e) {
             const serverFailed = isRouteDialFailure(e);
-            if (serverFailed) noteServer(candidate.address, false);
+            // Plaintext on a TLS port: the server is up, this network's settings are wrong.
+            const answered = e.msg.canFind("wrong version number");
+            if (serverFailed && !answered) noteServer(candidate.address, false);
             // One dead address says nothing about the server's other ones.
             if (!provenTerminalDnsTcp(e) || candidate.address.length && !allFailed(servers.of(candidate.family)))
                 terminalDnsTcpOnly = false;
@@ -3351,9 +3353,9 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             if (!candidate.address.length && e.msg.canFind("TLS handshake timed out")) {
                 banEgressForHost(host, candidate.hostBanKey);
             }
-            // Plaintext on a TLS port can be an IRC refusal, not a transport
-            // outage. Never walk the remaining addresses to get past it.
-            if (e.msg.canFind("wrong version number")) throw e;
+            // It can be an IRC refusal, not a transport outage. Never walk the
+            // remaining addresses to get past it.
+            if (answered) throw e;
             if (serverFailed) transportFailed = true;
             continue;
         }
@@ -4489,6 +4491,46 @@ Ircv3Check[] serverAddressChecks(RedisStorage redis) {
             rows[row["exit"].get!string] = row["used"].get!long.to!string ~ "/" ~ row["limit"].get!long.to!string;
     checks ~= Ircv3Check("the admin table lists each address with its own limit",
         rows == ["de-ber": "2/3", "de-ber/ipv6": "3/3", "ch-zrh/ipv4": "0/1"]);
+
+    // DALnet's wording for an address it bans, which no ban keyword matches.
+    foreach (name; [network, "dal.net"]) {
+        db.del(RedisKeys.connectionLeases(name));
+        db.hdel(RedisKeys.connectionHolds(), name);
+    }
+    auto banned = client("irc.dal.net", redis);
+    request.host = "irc.dal.net";
+    request.address = "2001:db8::3";
+    banned.reserveConnection(request, RouteKind.direct);
+    banned.activeEgressFamily = "ipv6";
+    banned.applyRegistrationRefusal("A-banned: [AKILL ID:1-a] Mass advertising is not allowed on DALnet", true);
+    banned.endConnectionLease();
+    auto rule = parseJsonString(db.hget(RedisKeys.connectionHolds(), "dal.net").idup);
+    const pause = rule["blockedUntilMs"].get!long - unixMsNow();
+    rule["blockedUntilMs"] = 0L;
+    db.hset(RedisKeys.connectionHolds(), "dal.net", rule.toString());
+    string next;
+    try client("irc.dal.net", redis).reserveConnection(request, RouteKind.direct);
+    catch (RoutingPolicyBlockedException e) next = e.code;
+    request.address = "192.0.2.3";
+    client("irc.dal.net", redis).reserveConnection(request, RouteKind.direct);
+    checks ~= Ircv3Check("a 465 is a ban whatever it says: a day's pause, then never that address again",
+        pause > 86_000_000 && next == "exit_full");
+    ConnectionUsage closed;
+    closed.publish(redis, sid, unixMsNow());
+    const listed = parseJsonString(db.get(RedisKeys.egressLimits(sid)).idup)["rows"];
+    checks ~= Ircv3Check("the admin table keeps showing the closed address",
+        listed.length == 1 && listed[0]["exit"].get!string == "direct/ipv6" && listed[0]["limit"].get!long == 0);
+    auto elsewhere = client("irc.example.org", redis);
+    elsewhere.applyRegistrationRefusal("Fixture refusal", true);
+    checks ~= Ircv3Check("other IRC networks need a known wording", elsewhere.throttledUntil == 0);
+
+    // One network with TLS on a plain port must not cost others their servers.
+    forgetServers();
+    h.onDial = (MullvadProxy*) { throw new DialFailedException("tls", "SSL routines::wrong version number"); };
+    foreach (_; 0 .. 4) h.connect(host, directOnly);
+    h.onDial = null;
+    checks ~= Ircv3Check("wrong TLS settings are not held against the server",
+        !allFailed(h.servers.ipv4) && !allFailed(h.servers.ipv6));
     return checks;
 }
 
@@ -13511,7 +13553,7 @@ final class PersistentIRCClient {
                         case "465": // ERR_YOUREBANNEDCREEP — server ban during registration
                             lastErrorText = evt.text;
                             evt.network = config.name; evt.timestampMs = resolveTimestamp(evt); eventChannel.put(evt);
-                            applyRegistrationRefusal(evt.text.length ? evt.text : evt.command);
+                            applyRegistrationRefusal(evt.text.length ? evt.text : evt.command, true);
                             throw new Exception("Server banned connection during registration: " ~ evt.text);
                         case "ERROR":
                             lastErrorText = evt.text;
@@ -13970,8 +14012,11 @@ private void processEvents() {
     /// A refusal while registering (465, or ERROR before 001). SASL demands
     /// go first — Libera's account-exempt K-line also says "banned", but only
     /// bans connections that do not log in — then bans, then throttles. May
-    /// throw SaslParkedException (applySaslGatePolicy).
-    private void applyRegistrationRefusal(string text) {
+    /// throw SaslParkedException (applySaslGatePolicy). `banned`: the server
+    /// sent 465, which on Undernet and DALnet gives the reason and no more.
+    /// Unrecognized there, a banned address would stay the one with the fewest
+    /// connections and be dialed again and again.
+    private void applyRegistrationRefusal(string text, bool banned = false) {
         if (egressTrialToken.length && !observed001AtMs) egressTrialRefused = true;
         if (isUsernameRefusal(text)) usernameRefused = true;
         lastErrorText = text;
@@ -13979,7 +14024,9 @@ private void processEvents() {
         externalRefusalReason = text.length > 2048 ? text[0 .. 2048].idup : text;
         if (isSaslRequiredRefusal(text)) {
             if (!maintenanceActive()) applySaslGatePolicy(text);
-        } else if (isBanError(text) || isConnectionLimit(text)) applyBanPolicy(text);
+        } else if (isBanError(text) || isConnectionLimit(text)
+                || banned && !isThrottleError(text) && ipv6ServerName(ircNetworkOf(config.host)).length)
+            applyBanPolicy(text);
         else if (!maintenanceActive() && isThrottleError(text)) throttledUntil = unixMsNow() + 300_000;
     }
 
