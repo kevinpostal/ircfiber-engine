@@ -14,7 +14,7 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
     ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, lastResortRouteChecks,
-    sharedExitRouteChecks, connectionBudgetChecks,
+    sharedExitRouteChecks, serverAddressChecks, connectionBudgetChecks,
     slowdownWireChecks, membershipRecoveryWireChecks, bncAutomationWireChecks,
     holderCertificateRegistrationChecks, bncClientCertificateChecks,
     selfAwayPolicyChecks, selfAwayWireChecks, AwayLeaseState;
@@ -427,6 +427,16 @@ void main() {
     foreach (line; bncAutomationWire) stderr.writeln("    automation wire> ", line);
     stderr.writeln("\n[connection.shared-exits] connections per exit address, bans on addresses and waiting for a route");
     foreach (check; sharedExitRouteChecks()) ok(check.name, check.passed);
+    {
+        // On macOS eventcore crashes when one collection releases a hundred
+        // fixture handles. Release what the checks so far left behind.
+        import core.memory : GC;
+        import core.time : msecs;
+        import vibe.core.core : sleep;
+        GC.collect();
+        sleep(1.msecs);
+    }
+    foreach (check; serverAddressChecks(isolatedTestRedis("server addresses"))) ok(check.name, check.passed);
     foreach (check; connectionBudgetChecks(isolatedTestRedis("IRC connection limits"))) ok(check.name, check.passed);
     checkAwayLeaseScript();
     checkRegistrationUnderSaturation();

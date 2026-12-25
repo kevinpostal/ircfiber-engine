@@ -462,7 +462,9 @@ import ircfiber.netaddr : canonicalHost, isPublicUnicast;
 // Per-host circuit breaker: see ircfiber.irc.host_breaker.
 import ircfiber.irc.host_breaker : recordHostFailure, recordHostSuccess, canConnectToHost, hostCooldownRemaining;
 import ircfiber.irc.exit_share : enterExit, exitShare, limitedNetwork, leaveExit, tryEnterExit;
-import ircfiber.irc.connection_limits : budgetExit, defaultExitLimit, ircNetworkOf, protectedNetwork;
+import ircfiber.irc.connection_limits : budgetExit, defaultExitLimit, exitAddress, ipv6ServerName, ircNetworkOf,
+    protectedNetwork, sameAddress;
+import ircfiber.irc.server_addresses : ServerAddresses, addressFamily, allFailed, nextServer, noteServer, serverAddresses;
 import ircfiber.irc.connection_admission : ConnectionLease, claimConnection, stillAdmitted, releaseConnection, recordRefusal;
 import ircfiber.irc.connection_usage : ConnectionUsage;
 import ircfiber.irc.registered_ident : IdentBinding, hasIrcRegistration;
@@ -1817,10 +1819,13 @@ enum DIRECT_EGRESS_LABEL = "direct";
 /// `mayRetarget` is false when the route is only avoided by one network: it
 /// stays healthy for the host, so the picker does not retarget a free slot.
 /// A live-session ban is not a reason to try another exit.
+///
+/// `families` are those the server is dialed in by address: each exit then has
+/// one address per family, with places and bans of its own.
 private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, bool unauthenticated = false,
                                          RoutingPreferences routing = RoutingPreferences.init,
                                          string nativeSource = "", bool mayRetarget = true,
-                                         bool bannedInSession = false) {
+                                         bool bannedInSession = false, const(string)[] families = null) {
     if (bannedInSession) return false;
     const network = limitedNetwork(hostLower);
     auto order = configuredRoutingOrder(hostLower, routing);
@@ -1839,18 +1844,24 @@ private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, boo
     bool check() {
         if (order.length == 0) return false;
         const skipGated = unauthenticated && hostHasSaslGatesLocked(hostLower);
-        const nativeKey = "ipv6:" ~ nativeSource;
-        if (nativeSource.length && order.canFind(RouteKind.ipv6) && nativeKey != bannedKey
-                && !isEgressBannedForHost(hostLower, nativeKey)
-                && exitShare(network, nativeKey) < defaultExitLimit
-                && !(skipGated && isEgressSaslGatedLocked(hostLower, nativeKey))) return true;
+        bool usable(string exit, RouteKind kind) {
+            if (isEgressBannedForHost(hostLower, exit)) return false;
+            foreach (family; dialedByAddress(kind) && families.length ? families : [""]) {
+                const key = exitAddress(exit, family);
+                if (!sameAddress(key, bannedKey) && !isEgressBannedForHost(hostLower, key)
+                    && exitShare(network, budgetExit(key, kind == RouteKind.nordvpn)) < defaultExitLimit
+                    && !(skipGated && isEgressSaslGatedLocked(hostLower, key))) return true;
+            }
+            return false;
+        }
+        if (nativeSource.length && order.canFind(RouteKind.ipv6)
+                && usable("ipv6:" ~ nativeSource, RouteKind.ipv6)) return true;
         foreach (p; getHealthyProxiesForHostLocked(hostLower)) {
             if (!order.canFind(p.provider)) continue;
             if (!admissible(p.label)) continue;
-            const key = slotBanKey(p);
-            if (p.provider == RouteKind.digitalocean || exitShare(network,
-                    budgetExit(key, p.provider == RouteKind.nordvpn)) >= defaultExitLimit) continue;
-            if (key != bannedKey && !(skipGated && isEgressSaslGatedLocked(hostLower, key))) return true;
+            // By name it is the last resort, not a way out.
+            if (p.provider == RouteKind.digitalocean && !families.length) continue;
+            if (usable(slotBanKey(p), p.provider)) return true;
         }
         // A free controllable slot is an alternative in itself: it can be
         // retargeted to any city in the catalog that is not host-banned.
@@ -1860,9 +1871,7 @@ private bool hasAlternativeEgressForHost(string hostLower, string bannedKey, boo
                     && now >= pr.heldUntilMs && pr.state != "retargeting" && admissible(pr.label))
                     return true;
         }
-        return order.canFind(RouteKind.direct) && bannedKey != DIRECT_EGRESS_LABEL && !isEgressBannedForHost(hostLower, DIRECT_EGRESS_LABEL)
-            && exitShare(network, DIRECT_EGRESS_LABEL) < defaultExitLimit
-            && !(skipGated && isEgressSaslGatedLocked(hostLower, DIRECT_EGRESS_LABEL));
+        return order.canFind(RouteKind.direct) && usable(DIRECT_EGRESS_LABEL, RouteKind.direct);
     }
     if (gMullvadLock !is null) synchronized (gMullvadLock) return check();
     return check();
@@ -2511,11 +2520,25 @@ private struct RouteCandidate {
     RouteKind kind;
     MullvadProxy* proxy;
     string sourceAddress;
+    /// Key in the ban and budget tables: the exit, or one address of it.
     string hostBanKey;
     bool recovery;
     string memoryKey;
     string skippedReason;
     string trialToken;
+    /// "ipv4"/"ipv6" when the server is dialed by address; "" by name.
+    string family;
+    /// The server address this dial goes to, chosen right before it.
+    string address;
+    // Order of the routes to a server dialed by address (takeAddress).
+    int tier;
+    bool preferred, failedLately;
+}
+
+/// NordVPN's exits are one shared budget without known addresses, and a native
+/// source is an address already. Both dial the name.
+private bool dialedByAddress(RouteKind kind) @safe pure nothrow @nogc {
+    return kind != RouteKind.nordvpn && kind != RouteKind.ipv6;
 }
 
 /// Preserve policy order within a tier. Prefer an approved direct route on
@@ -2537,10 +2560,23 @@ private RouteCandidate takeRoute(ref RouteCandidate[] left, bool fullAhead, bool
     return route;
 }
 
+/// Next route to a server dialed by address, where every exit has places on two
+/// addresses. Within a tier the pinned exit goes first and a route that just
+/// failed last; then connections spread to the address with the fewest of ours.
+private RouteCandidate takeAddress(ref RouteCandidate[] left, const(long[string]) refused, string network) {
+    import std.algorithm : map, minIndex;
+    import std.typecons : tuple;
+    const next = left.map!(c => tuple(refused.get(c.hostBanKey, 0L), c.tier, c.recovery, !c.preferred,
+        c.failedLately, exitShare(network, budgetExit(c.hostBanKey, c.kind == RouteKind.nordvpn)))).minIndex;
+    auto route = left[next];
+    left = left.remove(next);
+    return route;
+}
+
 /// One dial through an explicit route, performed by the holder. Unproxied
 /// candidates are either IPv6-only/source-bound or shared dual-stack. The
 /// holder composes their DNS/attempt events; VPN routes make one SOCKS5
-/// CONNECT through the sidecar (the exit resolves the name), and this
+/// CONNECT through the sidecar (the exit resolves a name), and this
 /// wrapper composes their `attempt`/`attempt_fail` lines and keeps the
 /// Mullvad success/failure accounting. Every forwarded event carries the
 /// candidate egress identity so the timeline can name it.
@@ -2553,7 +2589,9 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     auto proxy = candidate.proxy;
     if (proxy !is null && proxy.provider != candidate.kind)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", "concrete proxy provider changed");
-    if (proxy !is null) logInfo("%s egress %s (%s:%d) for %s:%d", providerName(proxy.provider), proxy.label, proxy.host, proxy.port, host, port);
+    const where = stripHostBrackets(host) ~ ":" ~ port.to!string
+        ~ (candidate.address.length ? " [" ~ candidate.address ~ "]" : "");
+    if (proxy !is null) logInfo("%s egress %s (%s:%d) for %s", providerName(proxy.provider), proxy.label, proxy.host, proxy.port, where);
     const egressLabel = proxy !is null ? providerName(proxy.provider) ~ " exit " ~ proxy.label : routeToken(candidate.kind);
     if (holder is null) throw new HolderUnavailableException("no connection holder configured");
 
@@ -2561,6 +2599,7 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
     req.tag = tag;
     req.tag.egressLabel = proxy !is null ? proxy.label : "";
     req.host = host;
+    req.address = candidate.address;
     req.port = port;
     req.tls = tlsMode;
     req.sni = stripHostBrackets(host);
@@ -2598,14 +2637,14 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
         dr = ownedDial is null ? holder.dial(req, wrapped) : ownedDial(req, wrapped, candidate.kind, candidate.trialToken);
         return dr.stream;
     }
-    // One CONNECT with the hostname: the exit resolves it (see the holder's
-    // SOCKS5 dial). Racing locally-resolved addresses through a single
-    // proxy only multiplied its fail count — and on prod fed it the
+    // One CONNECT, normally with the hostname: the exit resolves it (see the
+    // holder's SOCKS5 dial). Racing locally-resolved addresses through a
+    // single proxy only multiplied its fail count — and on prod fed it the
     // Docker-internal address of irc.ircfiber.com.
-    auto target = stripHostBrackets(host);
     immutable startMs = Clock.currTime.toUnixTime!long * 1000;
-    report(wrapped, "attempt", "Trying " ~ target ~ ":" ~ port.to!string ~ " via " ~ egressLabel
-        ~ " (exit resolves the name, up to " ~ HAPPY_EYEBALLS_RACE_TIMEOUT_SECONDS.to!string ~ "s)…");
+    report(wrapped, "attempt", "Trying " ~ where ~ " via " ~ egressLabel ~ " ("
+        ~ (candidate.address.length ? "" : "exit resolves the name, ")
+        ~ "up to " ~ HAPPY_EYEBALLS_RACE_TIMEOUT_SECONDS.to!string ~ "s)…");
     try {
         requirePermittedRoute(host, routing, proxy.provider);
         dr = ownedDial is null ? holder.dial(req, wrapped) : ownedDial(req, wrapped, candidate.kind, candidate.trialToken);
@@ -2621,10 +2660,10 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
         // The last resort mostly dials hosts no other route could reach, so its
         // failures are about the host. Marking it dead would lock out the
         // networks that depend on it, with no other exit to use instead.
-        if (scoreFailures && candidate.kind != RouteKind.digitalocean && countsAgainstExitHealth(e))
+        if (scoreFailures && candidate.kind != RouteKind.digitalocean && blamesExit(candidate, e))
             recordMullvadFailure(proxy.label);
         const tookMs = Clock.currTime.toUnixTime!long * 1000 - startMs;
-        report(wrapped, "attempt_fail", target ~ " via " ~ egressLabel ~ ": "
+        report(wrapped, "attempt_fail", where ~ " via " ~ egressLabel ~ ": "
             ~ shortConnectError(e.msg) ~ " (" ~ (tookMs / 1000).to!string ~ "s).");
         throw e;
     }
@@ -2652,6 +2691,13 @@ private bool countsAgainstExitHealth(Exception e) nothrow {
         return d.phase != "tls" && d.phase != "starttls" && d.phase != "holder"
             && d.phase != "blocked" && d.phase != "bad_request" && !destinationRefused(d);
     return true;
+}
+
+/// Can a failed dial be the exit's fault? One to a server address proves nothing:
+/// a VPN exit answers for a dead server exactly as a dead exit does, and several
+/// of Undernet's IPv6 servers never answer.
+private bool blamesExit(const ref RouteCandidate route, Exception e) nothrow {
+    return !route.address.length && countsAgainstExitHealth(e);
 }
 
 @("countsAgainstExitHealth: host-specific TLS and holder failures spare the exit")
@@ -2748,6 +2794,8 @@ struct EgressUsed {
     /// Concrete host-ban key: direct, ipv6:<observed-source>, a VPN location
     /// ("de-ber") or `slot:<label>` when its location is unavailable.
     string locationId;
+    /// Which address of that exit, when the server was dialed by address.
+    string family;
     /// Human text for the UI, e.g. "Berlin, Germany"; "" when unknown.
     string locationText;
     /// Owner token when this connection is the exit's single recovery trial
@@ -2935,7 +2983,8 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
                                            string avoidLabel, out EgressUsed used, out DialResult dr,
                                            scope bool delegate() mayDial = null,
                                            scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null,
-                                           const(long[string]) refused = null, bool bannedInSession = false) {
+                                           const(long[string]) refused = null, bool bannedInSession = false,
+                                           const ServerAddresses servers = ServerAddresses.init) {
     TCPConnection dialOne(RouteCandidate candidate, out DialResult r) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped before dial");
         return happyEyeballsConnectWithProxy(holder, tag, host, port, tlsMode, candidate, routing, progress, r, ownedDial);
@@ -2943,7 +2992,7 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
     const nativeSource = ipv6BindAddr.length && requireRoutingOrder(host, routing).canFind(RouteKind.ipv6)
         && nativeIpv6Prefix(holder).length ? ipv6BindAddr : "";
     return connectThroughEgressPlan(&dialOne, tag.networkId, host, port, tlsMode, routing,
-        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused, bannedInSession);
+        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused, bannedInSession, servers);
 }
 
 /// Concrete identity of one candidate route, as the route memory keys it.
@@ -2956,30 +3005,32 @@ private string routeIdentityLocked(const(MullvadProxy)* p, string ipv6BindAddr) 
     return "vpn|" ~ p.label ~ "|" ~ p.host ~ ":" ~ p.port.to!string ~ "|" ~ p.locationId ~ "|" ~ p.exitHostname;
 }
 
-/// Records one full-dial outcome for `selectedKey`, the identity the
-/// candidate had when it was ranked — unless the slot changed exit while
-/// the dial was in flight: then the evidence belongs to neither identity.
-private void noteRouteOutcome(string endpointKey, string hostLower, MullvadProxy* proxy,
-                              string ipv6BindAddr, string selectedKey, bool ok) nothrow {
+/// Records one full-dial outcome for the identity `route` had when it was
+/// ranked — unless the slot changed exit while the dial was in flight: then
+/// the evidence belongs to neither identity.
+private void noteRouteOutcome(string endpointKey, string hostLower, const ref RouteCandidate route, bool ok) nothrow {
     withPoolLock({
-        if (routeIdentityLocked(proxy, ipv6BindAddr) != selectedKey) return;
-        const banKey = proxy !is null ? slotBanKey(proxy).toLower()
-            : ipv6BindAddr.length ? "ipv6:" ~ ipv6BindAddr : DIRECT_EGRESS_LABEL;
-        gRouteMemory.record(endpointKey, hostLower, selectedKey, banKey, ok, nowMsSafe());
+        if (exitAddress(routeIdentityLocked(route.proxy, route.sourceAddress), route.family) != route.memoryKey) return;
+        gRouteMemory.record(endpointKey, hostLower, route.memoryKey, route.hostBanKey.toLower(), ok, nowMsSafe());
     });
 }
 
 /// The egress policy loop behind `happyEyeballsConnect`. `dial` performs one
 /// holder dial; it is the seam unit tests replace the holder transport with.
 /// `refused` records silent registration failures. Explicit bans stop the plan.
+/// With `servers` the plan has one route per exit and family, each to one of
+/// those addresses, and the DigitalOcean exit is a route like any other.
 private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string networkId, string host, ushort port,
                                                string tlsMode, RoutingPreferences routing, bool unauthenticated,
                                                string ipv6BindAddr, ConnectProgress progress,
                                                string avoidLabel, out EgressUsed used, out DialResult dr,
                                                scope bool delegate() mayDial = null,
-                                               const(long[string]) refused = null, bool bannedInSession = false) {
+                                               const(long[string]) refused = null, bool bannedInSession = false,
+                                               const ServerAddresses servers = ServerAddresses.init) {
     import std.string : toLower;
     auto hostLower = host.toLower();
+    const families = servers.families;
+    const registered = routing.inherit && !routing.preferredExit.length && hasIrcRegistration(hostLower);
     if (bannedInSession) throw new RoutingPolicyBlockedException("session_ban");
     requireRoutingOrder(hostLower, routing);
     auto healthyForHost = getHealthyProxiesForHost(hostLower);
@@ -3024,6 +3075,37 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     });
     RouteCandidate[] toTry, gatedLast;
     string[] unavailable;
+    /// Lists a route: once by name, or once per family by address.
+    void add(RouteCandidate route, bool gated, bool preferred = false) {
+        const byAddress = families.length && dialedByAddress(route.kind);
+        foreach (family; byAddress ? families : [""]) {
+            auto c = route;
+            c.family = family;
+            c.hostBanKey = exitAddress(route.hostBanKey, family);
+            c.memoryKey = exitAddress(route.memoryKey, family);
+            c.preferred = preferred;
+            // Where strangers cannot use up our places first: our own addresses
+            // and the VPN exits' IPv6 ones. Nord seats are scarce. An order the
+            // user chose stands.
+            c.tier = !routing.inherit ? cast(int) order.countUntil(route.kind)
+                : route.kind == RouteKind.direct && registered ? -1 : route.kind == RouteKind.nordvpn ? 2
+                : route.kind == RouteKind.mullvad && family == "ipv4" ? 1 : 0;
+            if (byAddress) {
+                if (isRouteBannedForHost(hostLower, c.hostBanKey)) {
+                    unavailable ~= c.hostBanKey ~ " [avoided]: host ban";
+                    continue;
+                }
+                withPoolLock({
+                    long okAt;
+                    c.failedLately = route.proxy !is null && route.proxy.label == avoidLabel
+                        || gRouteMemory.standing(endpointKey, c.memoryKey, orderNowMs, okAt) == RouteStanding.cooling;
+                });
+            }
+            if (gated || byAddress && unauthenticated && isEgressSaslGatedForHost(hostLower, c.hostBanKey))
+                gatedLast ~= c;
+            else toTry ~= c;
+        }
+    }
     foreach (kind; order) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped during routing");
         // Admission/location lookups may yield; never resolve a pin or retarget
@@ -3036,14 +3118,12 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                 continue;
             }
             const banKey = kind == RouteKind.ipv6 ? "ipv6:" ~ source : DIRECT_EGRESS_LABEL;
-            if (!isRouteBannedForHost(hostLower, banKey)) {
-                auto candidate = RouteCandidate(kind, null, source, banKey, false,
-                    routeIdentityLocked(null, source), unavailable.join("; "));
-                // A known SASL gate is ineligible until all ungated routes
-                // have failed; preserve configured order within each group.
-                if (unauthenticated && isEgressSaslGatedForHost(hostLower, banKey)) gatedLast ~= candidate;
-                else toTry ~= candidate;
-            }
+            // A known SASL gate is ineligible until all ungated routes
+            // have failed; preserve configured order within each group.
+            if (!isRouteBannedForHost(hostLower, banKey))
+                add(RouteCandidate(kind, null, source, banKey, false,
+                    routeIdentityLocked(null, source), unavailable.join("; ")),
+                    unauthenticated && isEgressSaslGatedForHost(hostLower, banKey));
             else unavailable ~= banKey ~ " [avoided]: host ban";
             continue;
         }
@@ -3106,11 +3186,9 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                     break;
                 }
             }
-            foreach (i, p; tier) {
-                auto candidate = RouteCandidate(kind, p, "", slotBanKey(p), recovery, keys[i], unavailable.join("; "));
-                if (!recovery && !rankMemory) gatedLast ~= candidate;
-                else toTry ~= candidate;
-            }
+            foreach (i, p; tier)
+                add(RouteCandidate(kind, p, "", slotBanKey(p), recovery, keys[i], unavailable.join("; ")),
+                    !recovery && !rankMemory, p is preferredSlot);
         }
         if (gMullvadLock !is null) synchronized (gMullvadLock) {
             appendTier(regular, false, true);
@@ -3131,16 +3209,16 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     bool nordBlocked;
     bool destinationFailed;
     const ircNetwork = limitedNetwork(hostLower);
-    const registered = routing.inherit && !routing.preferredExit.length && hasIrcRegistration(hostLower);
     bool capacityHit;
     bool transportFailed;
     // Routes that demand SASL come after everything else.
     while (toTry.length + gatedLast.length) {
         // Chosen for each dial and counted at once: networks that connect at
         // the same moment see each other and spread out.
-        auto candidate = toTry.length ? takeRoute(toTry, capacityHit, registered, refused)
-                                      : takeRoute(gatedLast, capacityHit, registered, refused);
-        if (candidate.kind == RouteKind.digitalocean &&
+        auto routes = toTry.length ? &toTry : &gatedLast;
+        auto candidate = families.length ? takeAddress(*routes, refused, ircNetwork)
+                                         : takeRoute(*routes, capacityHit, registered, refused);
+        if (candidate.kind == RouteKind.digitalocean && !families.length &&
                 (!transportFailed || capacityHit || nordBlocked || refused.length)) continue;
         const budget = budgetExit(candidate.hostBanKey, candidate.kind == RouteKind.nordvpn);
         if (!tryEnterExit(ircNetwork, budget)) {
@@ -3183,6 +3261,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             }
         }
         candidate.trialToken = trialToken;
+        candidate.address = nextServer(servers.of(candidate.family));
         try {
             // Admission and progress callbacks can yield. Check again after
             // the claim, immediately before the transport seam; the real
@@ -3190,10 +3269,12 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             requirePermittedRoute(hostLower, routing, kind);
             auto conn = dial(candidate, dr);
             // CONNECTED is observed transport evidence, not a reservation.
-            noteRouteOutcome(endpointKey, hostLower, proxy, candidate.sourceAddress, candidate.memoryKey, true);
+            noteRouteOutcome(endpointKey, hostLower, candidate, true);
+            noteServer(candidate.address, true);
             used = EgressUsed.init;
             used.kind = kind;
-            used.locationId = kind == RouteKind.ipv6 ? "ipv6:" ~ dr.localIp : candidate.hostBanKey;
+            used.locationId = kind == RouteKind.ipv6 ? "ipv6:" ~ dr.localIp : DIRECT_EGRESS_LABEL;
+            used.family = candidate.family;
             used.fallbackReason = candidate.skippedReason
                 ~ (candidate.skippedReason.length && failures.length ? "; " : "") ~ failures.join("; ");
             if (proxy !is null) {
@@ -3240,10 +3321,15 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             lastErr = e;
             continue;
         } catch (Exception e) {
-            if (!provenTerminalDnsTcp(e)) terminalDnsTcpOnly = false;
+            const serverFailed = isRouteDialFailure(e);
+            if (serverFailed) noteServer(candidate.address, false);
+            // One dead address says nothing about the server's other ones.
+            if (!provenTerminalDnsTcp(e) || candidate.address.length && !allFailed(servers.of(candidate.family)))
+                terminalDnsTcpOnly = false;
             lastErr = e;
-            logWarn("happyEyeballsConnect via %s failed for %s:%d: %s, trying next egress",
-                candidate.hostBanKey, host, port, e.msg);
+            logWarn("happyEyeballsConnect via %s failed for %s:%d%s: %s, trying next egress",
+                candidate.hostBanKey, host, port,
+                candidate.address.length ? " [" ~ candidate.address ~ "]" : "", e.msg);
             if (auto failed = cast(DialFailedException) e) {
                 // The provider's login may be shared across the entire tier.
                 // A refusal is not permission to try it against every label.
@@ -3254,22 +3340,21 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             }
             if (trialToken.length)
                 settleTrial(exitRef(proxy), trialToken,
-                    countsAgainstExitHealth(e) ? EgressTrialOutcome.failure : EgressTrialOutcome.abort,
+                    blamesExit(candidate, e) ? EgressTrialOutcome.failure : EgressTrialOutcome.abort,
                     "recovery trial dial failed [" ~ dialFailurePhase(e) ~ "]");
             // Recorded before the ban checks below: a ban forgets the
             // route's memos, so no stale cooling entry outlives it.
-            if (isRouteDialFailure(e))
-                noteRouteOutcome(endpointKey, hostLower, proxy, candidate.sourceAddress, candidate.memoryKey, false);
+            if (serverFailed) noteRouteOutcome(endpointKey, hostLower, candidate, false);
             failures ~= candidate.hostBanKey ~ " [" ~ dialFailurePhase(e) ~ "]: " ~ shortConnectError(e.msg);
             // On TLS timeout specifically, ban this egress for this host so the next proxy is tried immediately
-            // rather than re-cycling the same wedged exit.
-            if (e.msg.canFind("TLS handshake timed out")) {
+            // rather than re-cycling the same wedged exit. By address, the next dial goes to another server.
+            if (!candidate.address.length && e.msg.canFind("TLS handshake timed out")) {
                 banEgressForHost(host, candidate.hostBanKey);
             }
             // Plaintext on a TLS port can be an IRC refusal, not a transport
             // outage. Never walk the remaining addresses to get past it.
             if (e.msg.canFind("wrong version number")) throw e;
-            if (isRouteDialFailure(e)) transportFailed = true;
+            if (serverFailed) transportFailed = true;
             continue;
         }
     }
@@ -3398,7 +3483,8 @@ version (EgressPlanRegressionHarness) {
 
         TCPConnection fakeDial(RouteCandidate candidate, out DialResult r) {
             auto p = candidate.proxy;
-            const name = p !is null ? p.label : candidate.kind == RouteKind.ipv6 ? "ipv6" : "direct";
+            const name = exitAddress(p !is null ? p.label : candidate.kind == RouteKind.ipv6 ? "ipv6" : "direct",
+                candidate.family);
             dialed ~= name;
             candidates ~= candidate;
             if (onDial !is null) onDial(p);
@@ -3421,6 +3507,8 @@ version (EgressPlanRegressionHarness) {
         long[string] refused;
         /// The connecting network's host banned its user during a live session.
         bool bannedInSession;
+        /// Dialed instead of the host's name; routes are then "de/ipv6".
+        ServerAddresses servers;
 
         /// One connect; returns the routes dialed, in order. The Mullvad
         /// rotation restarts at its first slot every call.
@@ -3431,7 +3519,7 @@ version (EgressPlanRegressionHarness) {
             candidates = null;
             DialResult dr;
             try connectThroughEgressPlan(&fakeDial, "network-a", host, port, tls, routing, unauthenticated,
-                ipv6, null, avoid, used, dr, mayDial, refused, bannedInSession);
+                ipv6, null, avoid, used, dr, mayDial, refused, bannedInSession, servers);
             catch (Exception e) failed = e;
             return dialed;
         }
@@ -4126,6 +4214,281 @@ Ircv3Check[] sharedExitRouteChecks() {
         outlasts(misled, 300.msecs, { misled.isShutdownRequested = true; });
     }
     checks ~= Ircv3Check("a route that only looks open makes attempts rarer, not faster", misled.emptyPlans == 2);
+    return checks;
+}
+
+/// Undernet and DALnet: servers are dialed by address, because an exit's IPv4
+/// and IPv6 address have three places each there. A null `redis` skips the
+/// checks of the shared ledger.
+version (FiberMlsWireHarness)
+Ircv3Check[] serverAddressChecks(RedisStorage redis) {
+    import std.algorithm : all, count, uniq;
+    import std.array : array;
+    import vibe.core.net : listenTCP;
+    import vibe.data.json : parseJsonString;
+    import vibe.stream.operations : readLine;
+    import ircfiber.engine.session_snapshot : fromJSON;
+    import ircfiber.irc.server_addresses : forgetServers, scriptedDns;
+    enum host = "irc.undernet.org", network = "undernet.org", ocean = "do-us-sfo";
+    MullvadProxy digitalOcean;
+    digitalOcean.provider = RouteKind.digitalocean;
+    digitalOcean.label = ocean; digitalOcean.host = "192.0.2.61"; digitalOcean.port = 1055;
+    auto h = EgressPlanHarness.open(EgressPlanHarness.standardPool() ~ digitalOcean);
+    scope(exit) h.close();
+    h.policy.raw = `{"schema":1,"revision":0,"global":{"order":["mullvad","nordvpn","direct","digitalocean"],"blockedRoutes":[]},"hosts":[]}`;
+    scope(exit) { scriptedDns = null; forgetServers(); }
+    auto dns = [host: ["192.0.2.1", "192.0.2.2"], "irc6.undernet.org": ["2001:db8::1", "2001:db8::2"],
+        "irc.dal.net": ["192.0.2.3", "2001:db8::3"], "irc.example.org": ["192.0.2.4", "2001:db8::4"]];
+    scriptedDns = dns;
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    PersistentIRCClient client(string server = host, RedisStorage store = null, bool verified = false) {
+        NetworkConfig cfg;
+        cfg.id = randomUUID();
+        cfg.name = "Server address fixture";
+        cfg.host = server;
+        cfg.port = 6667;
+        cfg.verifyServerCertificates = verified;
+        return new PersistentIRCClient(cfg, events, store, "", randomUUID());
+    }
+    Ircv3Check[] checks;
+
+    checks ~= Ircv3Check("certificate checks and every other IRC network keep the server's name",
+        client(host, null, true).dialAddresses() == ServerAddresses.init
+        && client("irc.example.org").dialAddresses() == ServerAddresses.init
+        && client("irc.dal.net").dialAddresses().families == ["ipv6", "ipv4"]);
+    h.servers = client().dialAddresses();
+    checks ~= Ircv3Check("a server without an IPv6 address borrows the network's",
+        h.servers.ipv4 == dns[host] && h.servers.ipv6 == dns["irc6.undernet.org"]);
+
+    /// People connect one after another and stay, until one has to wait.
+    string[] fill(RoutingPreferences routing = RoutingPreferences.init) {
+        string[] routes;
+        while (routes.length < 50 && h.connect(host, routing).length && h.failed is null) {
+            routes ~= h.dialed[$ - 1];
+            enterExit(network, budgetExit(exitAddress(h.used.locationId, h.used.family), h.used.kind == RouteKind.nordvpn));
+        }
+        return routes;
+    }
+    void everyoneLeaves() {
+        foreach (exit; ["de-ber", "ch-zrh", "slot:" ~ ocean, DIRECT_EGRESS_LABEL, "nordvpn"])
+            foreach (address; [exit, exit ~ "/ipv4", exit ~ "/ipv6"])
+                foreach (_; 0 .. defaultExitLimit) leaveExit(network, address);
+    }
+    const everyone = fill();
+    int[string] people;
+    foreach (route; everyone) people[route]++;
+    checks ~= Ircv3Check("three people fit on each address of each exit and three on NordVPN; the next one waits",
+        everyone.length == 27 && people.length == 9 && people.byValue.all!(n => n == 3)
+        && h.failed !is null && h.failed.msg.canFind("Waiting for a free connection"));
+    checks ~= Ircv3Check("they spread over our own and the VPN's IPv6 addresses first",
+        everyone[0 .. 6].dup.sort.uniq.array.length == 6
+        && everyone[0 .. 18].all!(route => route != "de/ipv4" && route != "ch/ipv4" && route != "nord-se"));
+    checks ~= Ircv3Check("then use the VPN's IPv4 addresses, which strangers share, and NordVPN's seats last",
+        everyone[18 .. 24].all!(route => route == "de/ipv4" || route == "ch/ipv4")
+        && everyone[24 .. $] == ["nord-se", "nord-se", "nord-se"]);
+    auto waiting = client();
+    const full = !waiting.hasAllowedAlternative("");
+    leaveExit(network, "direct/ipv6");
+    checks ~= Ircv3Check("a place that frees up on one address is seen and taken",
+        full && waiting.hasAllowedAlternative("") && !waiting.hasAllowedAlternative("direct/ipv6")
+        && h.connect(host) == ["direct/ipv6"]);
+    everyoneLeaves();
+    const chosen = fill(testRouting([RouteKind.mullvad, RouteKind.direct]));
+    checks ~= Ircv3Check("an order the user chose stands, with both addresses of each exit",
+        chosen.length == 18 && chosen[0 .. 12].all!(route => !route.startsWith("direct"))
+        && chosen[12 .. $].all!(route => route.startsWith("direct/")));
+    everyoneLeaves();
+    RoutingPreferences pinned;
+    pinned.preferredExit = "ch-zrh";
+    checks ~= Ircv3Check("a pinned exit comes first", h.connect(host, pinned) == ["ch/ipv6"]);
+    enterExit(network, "ch-zrh");
+    checks ~= Ircv3Check("a connection dialed by name takes a place on both addresses",
+        exitShare(network, "ch-zrh/ipv4") == 1 && exitShare(network, "ch-zrh/ipv6") == 1);
+    leaveExit(network, "ch-zrh");
+
+    // Four of Undernet's seven IPv6 servers do not answer from the US.
+    enum dead = "2001:db8::1";
+    forgetServers();
+    gRouteMemory = RouteMemory.init;
+    h.onDial = (MullvadProxy*) {
+        if (h.candidates[$ - 1].address == dead) throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1");
+    };
+    const past = h.connect(host);
+    const afterwards = h.connect(host);
+    checks ~= Ircv3Check("a dead server address costs one try, then the others are used",
+        past == ["de/ipv6", "ch/ipv6"] && afterwards == ["ch/ipv6"] && h.failed is null
+        && h.candidates[0].address == "2001:db8::2");
+    auto holder = new HolderClient("fixture", "tcp://127.0.0.1:1");
+    DialRequest sent;
+    DialResult refuse(DialRequest req, DialProgress, RouteKind, string) {
+        sent = req;
+        throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1");
+    }
+    string timeline;
+    foreach (_; 0 .. 3) {
+        auto route = RouteCandidate(RouteKind.mullvad, h.proxy("de"), "", "de-ber/ipv6");
+        route.address = dead;
+        DialResult dr;
+        try happyEyeballsConnectWithProxy(holder, DialTag.init, host, 6667, "none", route, RoutingPreferences.init,
+            (ref DialEvent ev) nothrow { timeline ~= ev.text ~ "\n"; }, dr, &refuse);
+        catch (DialFailedException) {}
+    }
+    checks ~= Ircv3Check("it is not held against the exit, and the holder gets both address and name",
+        h.proxy("de").failCount == 0 && h.proxy("de").deadUntilMs == 0
+        && sent.address == dead && sent.host == host && sent.sni == host);
+    checks ~= Ircv3Check("the connection log names both",
+        timeline.canFind("Trying irc.undernet.org:6667 [2001:db8::1] via Mullvad exit de (up to 15s)")
+        && !timeline.canFind("resolves"));
+    h.onDial = (MullvadProxy*) { throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=1"); };
+    h.admission.set(ocean, "recovering");
+    h.admission.admitReplies[ocean] = EgressDialAdmit(true, "address-trial", "");
+    h.connect(host);
+    checks ~= Ircv3Check("nor does it fail an exit's recovery trial",
+        h.admission.verdicts.length && h.admission.verdicts.all!(verdict => verdict == ocean ~ ":abort"));
+    h.admission.set(ocean, "healthy");
+    h.admission.admitReplies.remove(ocean);
+    h.onDial = (MullvadProxy*) {
+        auto down = new DialFailedException("tcp", "All connection attempts failed");
+        down.terminalDnsTcp = true;
+        throw down;
+    };
+    forgetServers();
+    auto directOnly = testRouting([RouteKind.direct]);
+    h.connect(host, directOnly);
+    const someFailed = provenTerminalDnsTcp(h.failed);
+    h.connect(host, directOnly);
+    checks ~= Ircv3Check("a backup server is due once every address failed, not after the first",
+        !someFailed && provenTerminalDnsTcp(h.failed));
+    h.onDial = null;
+    gRouteMemory = RouteMemory.init;
+
+    scriptedDns = null;
+    forgetServers();
+    h.servers = client().dialAddresses();
+    const byName = fill();
+    checks ~= Ircv3Check("without DNS the name is dialed as before, and DigitalOcean stays the last resort",
+        byName.length == 12 && byName[0] == "de" && !byName.canFind(ocean) && !h.candidates.length);
+    everyoneLeaves();
+    scriptedDns = dns;
+    h.servers = client().dialAddresses();
+
+    // A new engine takes connections over. The holder reports what it dialed.
+    auto upstream = listenTCP(0, (TCPConnection peer) {
+        try while (!peer.empty) peer.readLine(65536, "\n"); catch (Exception) {}
+    }, "127.0.0.1");
+    scope(exit) upstream.stopListening();
+    PersistentIRCClient[] adopted;
+    PersistentIRCClient adopt(string server, string slot, string dialed, string peerIp, SessionSnapshot meta) {
+        AttachResult held;
+        held.stream = connectTCP("127.0.0.1", upstream.bindAddress.port);
+        held.entry.id = "held";
+        held.entry.host = dialed;
+        held.entry.peerIp = peerIp;
+        held.entry.tag.egressLabel = slot;
+        auto c = client(server);
+        c.attachHeld(held, meta, true);
+        adopted ~= c;
+        return c;
+    }
+    auto before = client();
+    before.state = ConnectionState.connected;
+    before.holderConnId = "held";
+    before.activeRoute = "mullvad";
+    before.activeEgressLabel = "de";
+    before.activeEgressLocationId = "de-ber";
+    before.activeEgressFamily = "ipv6";
+    before.observedUpstreamHost = host;
+    auto saved = before.snapshotSession(true, false);
+    auto after = adopt(host, "de", "2001:db8::2", "10.64.0.1", fromJSON(toJSON(saved)));
+    checks ~= Ircv3Check("a restart keeps the address a connection counts on and the server's name",
+        after.activeEgressKey() == "de-ber/ipv6" && after.getObservedUpstreamHost() == host
+        && exitShare(network, "de-ber/ipv6") == 1 && exitShare(network, "de-ber/ipv4") == 0);
+    SessionSnapshot older;
+    older.egressLocationId = "de-ber";
+    checks ~= Ircv3Check("one from before that: direct by its peer, by VPN when the name has IPv4 addresses only",
+        adopt(host, "", host, "2001:db8::2", SessionSnapshot.init).activeEgressKey() == "direct/ipv6"
+        && adopt(host, "de", host, "10.64.0.1", older).activeEgressKey() == "de-ber/ipv4"
+        && adopt("irc.dal.net", "de", "irc.dal.net", "10.64.0.1", older).activeEgressKey() == "de-ber"
+        && adopt("irc.example.org", "", "irc.example.org", "2001:db8::4", SessionSnapshot.init).activeEgressKey() == "direct"
+        && adopted[$ - 1].getObservedUpstreamHost() == "irc.example.org");
+    foreach (c; adopted) c.stop();
+    foreach (_; 0 .. 100)
+        if (exitShare(network, "de-ber") + exitShare(network, "direct") + exitShare("dal.net", "de-ber")) sleep(20.msecs);
+    checks ~= Ircv3Check("they leave no count behind",
+        exitShare(network, "de-ber") + exitShare(network, "direct") + exitShare("dal.net", "de-ber") == 0);
+    if (redis is null) return checks;
+
+    auto db = redis.getDb();
+    enum sid = "address-fixture";
+    scope(exit) {
+        foreach (name; [network, "dal.net"]) {
+            db.del(RedisKeys.connectionLeases(name));
+            db.hdel(RedisKeys.connectionHolds(), name);
+        }
+        db.del(RedisKeys.egressLimits(sid));
+    }
+    // After a holder swap everyone returns to the exit they were on.
+    string[] returned;
+    int waits;
+    foreach (_; 0 .. 7) {
+        auto c = client(host, redis);
+        c.frozenProvider = "mullvad";
+        c.frozenSlot = "de";
+        c.frozenExit = "de-ber";
+        DialResult owned(DialRequest req, DialProgress, RouteKind kind, string) {
+            c.reserveConnection(req, kind);
+            return DialResult.init;
+        }
+        EgressUsed used;
+        DialResult dr;
+        try {
+            c.dialFrozenRoute(holder, DialTag.init, "none", null, used, dr, &owned);
+            returned ~= exitAddress(used.locationId, used.family);
+        } catch (RoutingPolicyBlockedException e) if (e.code == "exit_full") waits++;
+    }
+    checks ~= Ircv3Check("five people on one exit all return after a holder swap; six fit, a seventh waits",
+        returned.length == 6 && returned.count("de-ber/ipv6") == 3 && returned.count("de-ber/ipv4") == 3 && waits == 1);
+    db.del(RedisKeys.connectionLeases(network));
+
+    DialRequest request;
+    request.host = host;
+    request.address = "2001:db8::2";
+    request.hasProxy = true;
+    request.tag.egressLabel = "ch";
+    auto refused = client(host, redis);
+    refused.reserveConnection(request, RouteKind.mullvad);
+    const countedOn = refused.connectionLease.exit;
+    refused.activeRoute = "mullvad";
+    refused.activeEgressLabel = "ch";
+    refused.activeEgressLocationId = "ch-zrh";
+    refused.activeEgressFamily = "ipv6";
+    refused.applyRegistrationRefusal("Closing Link: me by Miami.FL.US.Undernet.Org (Connection limit exceeded from 2001:db8::7)");
+    string paused;
+    request.address = "192.0.2.1";
+    request.hasProxy = false;
+    try client(host, redis).reserveConnection(request, RouteKind.direct);
+    catch (RoutingPolicyBlockedException e) paused = e.code;
+    checks ~= Ircv3Check("a refusal pauses the whole IRC network and marks only the refused address",
+        countedOn == "ch-zrh/ipv6" && paused == "connection_limit"
+        && isRouteBannedForHost(host, "ch-zrh/ipv6") && !isRouteBannedForHost(host, "ch-zrh/ipv4")
+        && !isRouteBannedForHost(host, "ch-zrh"));
+
+    ConnectionUsage usage;
+    foreach (exit; ["de-ber", "de-ber", "de-ber/ipv6"]) {
+        auto lease = ConnectionLease("dal.net", exit, randomUUID().toString());
+        claimConnection(redis, lease, defaultExitLimit, true);
+        usage.add(lease, "", 0);
+    }
+    db.hset(RedisKeys.connectionHolds(), "dal.net", `{"exit":"ch-zrh/ipv4","blockedUntilMs":0,"limit":1,`
+        ~ `"learnedUntilMs":4102444800000,"limits":{"ch-zrh/ipv4":{"limit":1,"untilMs":4102444800000}}}`);
+    usage.publish(redis, sid, unixMsNow());
+    string[string] rows;
+    foreach (row; parseJsonString(db.get(RedisKeys.egressLimits(sid)).idup)["rows"])
+        if (row["network"].get!string == "dal.net")
+            rows[row["exit"].get!string] = row["used"].get!long.to!string ~ "/" ~ row["limit"].get!long.to!string;
+    checks ~= Ircv3Check("the admin table lists each address with its own limit",
+        rows == ["de-ber": "2/3", "de-ber/ipv6": "3/3", "ch-zrh/ipv4": "0/1"]);
     return checks;
 }
 
@@ -7503,6 +7866,9 @@ final class PersistentIRCClient {
         /// ("de-ber") or `slot:<label>`. Survives a disconnect so the ban
         /// policy in the reconnect loop can still attribute the failure.
         string              activeEgressLocationId;
+        /// Which address of that exit the server sees: "ipv4"/"ipv6", or ""
+        /// when it was dialed by name (activeEgressKey).
+        string              activeEgressFamily;
         /// Human-readable location of the active egress ("Berlin, Germany").
         /// "" for direct or an unknown location. This is what the UI shows.
         string              activeEgressLocation;
@@ -7996,6 +8362,8 @@ final class PersistentIRCClient {
         s.egressIp = activeEgressIp;
         s.egressLocationId = activeEgressLocationId;
         s.egressLocationText = activeEgressLocation;
+        s.egressFamily = activeEgressFamily;
+        s.upstreamHost = observedUpstreamHost;
         s.egressTrialToken = egressTrialToken;
         s.egressTrialHost = egressTrialExit.host;
         s.egressTrialPort = egressTrialExit.port;
@@ -8237,7 +8605,7 @@ final class PersistentIRCClient {
         // Socket / TLS facts come from the holder (it owns the socket).
         activePeerIp = r.entry.peerIp;
         activeLocalIp = r.entry.localIp;
-        observedUpstreamHost = r.entry.host;
+        observedUpstreamHost = s.upstreamHost.length ? s.upstreamHost : r.entry.host;
         observedUpstreamPort = r.entry.port;
         observedUpstreamTls = r.entry.observedTls;
         tlsInfoValid = r.entry.tlsOk;
@@ -8304,6 +8672,7 @@ final class PersistentIRCClient {
         if (activeRoute == "ipv6")
             activeEgressLocationId = "ipv6:" ~ r.entry.localIp;
         else if (activeRoute == "direct") activeEgressLocationId = DIRECT_EGRESS_LABEL;
+        activeEgressFamily = s.egressFamily.length ? s.egressFamily : heldFamily();
         egressSlotLabel = activeEgressLabel;
         egressSlotHeld = activeEgressLabel.length > 0;
         if (egressSlotHeld) holdSlot(activeEgressLabel);
@@ -8708,10 +9077,30 @@ final class PersistentIRCClient {
         });
         if (frozenSlot.length && candidate.proxy is null)
             throw new RoutingPolicyBlockedException("maintenance_affinity_blocked", "frozen slot disappeared");
-        auto stream = happyEyeballsConnectWithProxy(holder, tag, config.host, config.port,
-            tlsMode, candidate, config.routing, progress, result, ownedDial, false);
+        // The same exit, on whichever of its addresses has room.
+        const servers = dialAddresses();
+        string[] families = dialedByAddress(candidate.kind) ? servers.families : null;
+        if (!families.length) families = [""];
+        TCPConnection stream;
+        foreach (i, family; families) {
+            candidate.family = family;
+            candidate.address = nextServer(servers.of(family));
+            try {
+                stream = happyEyeballsConnectWithProxy(holder, tag, config.host, config.port,
+                    tlsMode, candidate, config.routing, progress, result, ownedDial, false);
+                noteServer(candidate.address, true);
+                break;
+            } catch (Exception e) {
+                auto blocked = cast(RoutingPolicyBlockedException) e;
+                const full = blocked !is null && blocked.code == "exit_full";
+                if (isRouteDialFailure(e)) noteServer(candidate.address, false);
+                else if (!full) throw e;
+                if (i + 1 == families.length) throw e;
+            }
+        }
         used = EgressUsed.init;
         used.kind = candidate.kind;
+        used.family = candidate.family;
         if (candidate.proxy !is null) {
             auto proxy = candidate.proxy;
             used.label = proxy.label;
@@ -10370,7 +10759,8 @@ final class PersistentIRCClient {
             });
             if (!exit.length) throw new HolderUnavailableException("no concrete connection budget");
         }
-        auto lease = ConnectionLease(network, budgetExit(exit, kind == RouteKind.nordvpn),
+        auto lease = ConnectionLease(network,
+            exitAddress(budgetExit(exit, kind == RouteKind.nordvpn), addressFamily(req.address)),
             config.id.toString(), "", ownerId.toString());
         string verdict;
         try verdict = claimConnection(redis, lease, defaultExitLimit);
@@ -10843,7 +11233,26 @@ final class PersistentIRCClient {
     private bool hasAllowedAlternative(string banKey, bool unauthenticated = false, bool mayRetarget = true) {
         const source = nativeIpv6Prefix(holder).length ? resolveIpv6Bind() : "";
         return hasAlternativeEgressForHost(config.host.toLower(), banKey, unauthenticated, config.routing, source,
-            mayRetarget, bannedInSession());
+            mayRetarget, bannedInSession(), dialAddresses().families);
+    }
+
+    /// Addresses to dial instead of the server's name, on the networks where an
+    /// exit's IPv4 and IPv6 places are used separately. Certificate checks need
+    /// the name.
+    private ServerAddresses dialAddresses() {
+        const ipv6Name = ipv6ServerName(ircNetworkOf(config.host));
+        return ipv6Name.length && !config.verifyServerCertificates
+            ? serverAddresses(config.host, ipv6Name) : ServerAddresses.init;
+    }
+
+    /// Which address of its exit a held connection uses when its snapshot does
+    /// not say, because it was dialed by name. Behind a proxy only the name can
+    /// tell, by having no IPv6 address. "" counts on both addresses.
+    private string heldFamily() {
+        if (!ipv6ServerName(ircNetworkOf(config.host)).length) return "";
+        if (activeRoute == "direct") return addressFamily(activePeerIp);
+        return activeRoute != "nordvpn" && isProxyRoute(activeRoute)
+            && serverAddresses(config.host, "").families == ["ipv4"] ? "ipv4" : "";
     }
 
     private string sessionBanKey() const {
@@ -11181,7 +11590,7 @@ final class PersistentIRCClient {
                     recordCounter("ircfiber.tls_handshake.timeout_disconnect", 1, ["host": config.host]);
                     // Ban the egress this network used for this host so the next attempt tries a different exit.
                     if (hadSelectedTransport && activeEgressLocationId.length > 0)
-                        banEgressForHost(config.host, activeEgressLocationId);
+                        banEgressForHost(config.host, activeEgressKey());
                     recordHostFailure(config.host, config.port);
                 }
                 // Keep Mullvad's existing accounting for silent drops. Static
@@ -11189,7 +11598,7 @@ final class PersistentIRCClient {
                 if (hadSelectedTransport && (reason.canFind("PONG timeout")
                     || reason.canFind("transport not alive") || reason.canFind("transport dead"))) {
                     recordCounter("ircfiber.keepalive.timeout_disconnect", 1, ["host": config.host, "egress": activeEgressLabel]);
-                    recordSilentEgressLoss(config.host, activeEgressLabel, activeEgressLocationId);
+                    recordSilentEgressLoss(config.host, activeEgressLabel, activeEgressKey());
                 }
                 // A repeated TLS close can be a plaintext rejection rather
                 // than a transport outage. Wait instead of switching exits.
@@ -12122,7 +12531,7 @@ final class PersistentIRCClient {
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
                     config.routing, lacksLogin,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
-                    &mayDial, &ownedDial, refusedRoutes);
+                    &mayDial, &ownedDial, refusedRoutes, false, dialAddresses());
             }
             holderConnId = dr.id;
             routeDialed = true;
@@ -12143,6 +12552,7 @@ final class PersistentIRCClient {
             activeEgressHost = used.host;
             activeEgressIp = used.ip;
             activeEgressLocationId = used.locationId;
+            activeEgressFamily = used.family;
             activeEgressLocation = used.locationText;
             egressSlotLabel = used.label;
             egressSlotHeld = used.label.length > 0;
@@ -13510,10 +13920,11 @@ private void processEvents() {
             : "the direct host IP" ~ (activeLocalIp.length ? " (" ~ activeLocalIp ~ ")" : "");
     }
 
-    /// The egress key of the current connection in the per-host ban and
+    /// The egress key of the current connection in the per-host ban, budget and
     /// SASL-gate tables.
     private string activeEgressKey() const {
-        return activeEgressLocationId.length > 0 ? activeEgressLocationId : DIRECT_EGRESS_LABEL;
+        return exitAddress(activeEgressLocationId.length > 0 ? activeEgressLocationId : DIRECT_EGRESS_LABEL,
+            activeEgressFamily);
     }
 
     /// A refusal while registering (465, or ERROR before 001). SASL demands

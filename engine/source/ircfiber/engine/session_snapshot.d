@@ -12,7 +12,8 @@
  * Wire form: JSON object with `schemaTag == "IRCFv1"`; every other key is
  * optional on read (absent == empty). Newer optional keys: `graceful`,
  * `metaAtMs`, `usersDropped`, the `egress*` (including `egressTrial*`)/
- * `peerIp`/`localIp`, `activeRoute` and `routingFallbackReason` block.
+ * `peerIp`/`localIp`/`upstreamHost`, `activeRoute` and
+ * `routingFallbackReason` block.
  */
 module ircfiber.engine.session_snapshot;
 
@@ -306,6 +307,10 @@ struct SessionSnapshot {
     string egressLocationId;
     /// Human location text ("Berlin, Germany"); "" when unknown.
     string egressLocationText;
+    /// "ipv4"/"ipv6" of a server dialed by address; "" when dialed by name.
+    string egressFamily;
+    /// The server's name. The holder reports what it dialed, maybe an address.
+    string upstreamHost;
     /// Remote IP the upstream socket connected to.
     string peerIp;
     /// Local source IP of the upstream socket.
@@ -466,6 +471,8 @@ Json toJSON(ref SessionSnapshot s) {
     j["egressIp"] = s.egressIp;
     j["egressLocationId"] = s.egressLocationId;
     j["egressLocationText"] = s.egressLocationText;
+    j["egressFamily"] = s.egressFamily;
+    j["upstreamHost"] = s.upstreamHost;
     j["peerIp"] = s.peerIp;
     j["localIp"] = s.localIp;
     j["egressTrialToken"] = s.egressTrialToken;
@@ -1041,6 +1048,8 @@ SessionSnapshot fromJSON(Json j) {
     s.egressIp = str(j["egressIp"]);
     s.egressLocationId = str(j["egressLocationId"]);
     s.egressLocationText = str(j["egressLocationText"]);
+    s.egressFamily = str(j["egressFamily"]);
+    s.upstreamHost = str(j["upstreamHost"]);
     s.peerIp = str(j["peerIp"]);
     s.localIp = str(j["localIp"]);
     s.egressTrialToken = str(j["egressTrialToken"]);
@@ -1067,6 +1076,8 @@ unittest {
     s.ackedCaps = ["sasl", "multi-prefix"];
     s.pendingLabels["abc"] = 42;
     s.egressLabel = "de";
+    s.egressFamily = "ipv6";
+    s.upstreamHost = "irc.example";
     s.egressTrialToken = "nonce:7";
     s.egressTrialHost = "socks.example";
     s.egressTrialPort = 1080;
@@ -1080,6 +1091,7 @@ unittest {
     assert(back.ackedCaps == ["sasl", "multi-prefix"]);
     assert(back.pendingLabels["abc"] == 42);
     assert(back.egressLabel == "de" && back.outboundQueue == ["PRIVMSG #staff :hi"]);
+    assert(back.egressFamily == "ipv6" && back.upstreamHost == "irc.example");
     assert(back.egressTrialToken == "nonce:7" && back.egressTrialHost == "socks.example"
         && back.egressTrialPort == 1080);
     // A hot swap must not forget who each DM partner is, or every

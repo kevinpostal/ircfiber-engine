@@ -8,7 +8,7 @@
 /// directly.
 module ircfiber.irc.exit_share;
 
-import ircfiber.irc.connection_limits : budgetExit, defaultExitLimit, ircNetworkOf;
+import ircfiber.irc.connection_limits : budgetExit, defaultExitLimit, ircNetworkOf, sameAddress;
 import ircfiber.netaddr : canonicalHost;
 import ircfiber.default_network : DEFAULT_FIBER_HOST;
 
@@ -17,24 +17,28 @@ string limitedNetwork(string host) {
     return canonicalHost(host) == canonicalHost(DEFAULT_FIBER_HOST) ? "" : ircNetworkOf(host);
 }
 
-private __gshared int[string] gShares;
+/// IRC network → exit address → connections.
+private __gshared int[string][string] gShares;
 private __gshared Object gLock;
 
 shared static this() { gLock = new Object(); }
 
-private string key(string ircNetwork, string exit) @safe pure nothrow {
-    return ircNetwork ~ "|" ~ budgetExit(exit);
+/// Caller holds gLock.
+private int countLocked(string ircNetwork, string exit) {
+    int count;
+    if (auto exits = ircNetwork in gShares)
+        foreach (other, connections; *exits) if (sameAddress(other, exit)) count += connections;
+    return count;
 }
 
 /// Reserve before any yielding admission or transport call. Existing sockets
 /// use enterExit instead: a reduced limit must never evict them.
 bool tryEnterExit(string network, string exit) {
     if (!network.length) return true;
-    const k = key(network, exit);
+    exit = budgetExit(exit);
     synchronized (gLock) {
-        const used = gShares.get(k, 0);
-        if (used >= defaultExitLimit) return false;
-        gShares[k] = used + 1;
+        if (countLocked(network, exit) >= defaultExitLimit) return false;
+        gShares[network][exit]++;
         return true;
     }
 }
@@ -42,25 +46,27 @@ bool tryEnterExit(string network, string exit) {
 /// Counts one more connection to `ircNetwork` through `exit`.
 void enterExit(string ircNetwork, string exit) {
     if (!ircNetwork.length) return;
-    const k = key(ircNetwork, exit);
-    synchronized (gLock) gShares[k] = gShares.get(k, 0) + 1;
+    synchronized (gLock) gShares[ircNetwork][budgetExit(exit)]++;
 }
 
 /// Undoes one `enterExit`.
 void leaveExit(string ircNetwork, string exit) {
-    if (!ircNetwork.length) return;
-    const k = key(ircNetwork, exit);
+    exit = budgetExit(exit);
     synchronized (gLock) {
-        const left = gShares.get(k, 0) - 1;
-        if (left > 0) gShares[k] = left;
-        else gShares.remove(k);
+        auto exits = ircNetwork in gShares;
+        auto count = exits is null ? null : exit in *exits;
+        if (count is null) return;
+        if (--*count > 0) return;
+        (*exits).remove(exit);
+        if (!exits.length) gShares.remove(ircNetwork);
     }
 }
 
-/// Connections to `ircNetwork` through `exit`, those being set up included.
+/// Connections to `ircNetwork` that count against `exit`, those being set up
+/// included.
 int exitShare(string ircNetwork, string exit) {
-    const k = key(ircNetwork, exit);
-    synchronized (gLock) return gShares.get(k, 0);
+    exit = budgetExit(exit);
+    synchronized (gLock) return countLocked(ircNetwork, exit);
 }
 
 @("exit share: counts per IRC network and exit until the last connection ends")
@@ -79,6 +85,20 @@ unittest {
     assert(exitShare("a.example", exit) == 1);
     leaveExit("a.example", exit);
     leaveExit("b.example", exit);
+}
+
+@("exit share: an exit's two addresses have three places each, a dial by name takes one on both")
+unittest {
+    enum network = "families.example";
+    foreach (exit; ["se-sto/ipv4", "se-sto/ipv6"]) {
+        foreach (_; 0 .. defaultExitLimit) assert(tryEnterExit(network, exit));
+        assert(!tryEnterExit(network, exit));
+    }
+    assert(!tryEnterExit(network, "se-sto") && tryEnterExit(network, "de-ber"));
+    assert(exitShare(network, "de-ber/ipv4") == 1 && exitShare(network, "de-ber/ipv6") == 1);
+    foreach (exit; ["se-sto/ipv4", "se-sto/ipv6", "de-ber"])
+        while (exitShare(network, exit)) leaveExit(network, exit);
+    assert(network !in gShares);
 }
 
 @("exit share: servers of one IRC network count together")
