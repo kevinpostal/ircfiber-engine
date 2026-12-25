@@ -4494,6 +4494,49 @@ Ircv3Check[] serverAddressChecks(RedisStorage redis) {
     checks ~= Ircv3Check("the admin table lists each address with its own limit",
         rows == ["de-ber": "2/3", "de-ber/ipv6": "3/3", "ch-zrh/ipv4": "0/1"]);
 
+    // A pre-address hold survives the move from by-name to IPv4/IPv6
+    // accounting. The watchdog keys a refusal by the exit in this snapshot.
+    void checkHold(string exit, string[] sockets) {
+        const now = unixMsNow();
+        auto hold = parseJsonString(`{"limit":0,"learnedUntilMs":0,"limits":{"direct/ipv6":{"limit":0,"untilMs":4102444800000}}}`);
+        hold["exit"] = exit;
+        hold["blockedUntilMs"] = now + 3_600_000L;
+        db.hset(RedisKeys.connectionHolds(), "dal.net", hold.toString());
+        auto waiter = client("irc.dal.net", redis);
+        waiter.capacityWaitSince = now - 600_000;
+        ConnectionUsage sample;
+        foreach (address; sockets) {
+            auto lease = ConnectionLease("dal.net", address, randomUUID().toString());
+            claimConnection(redis, lease, defaultExitLimit, true);
+            sample.add(lease, "", 0);
+        }
+        waiter.collectUsage(sample);
+        sample.publish(redis, sid, now);
+        waiter.refreshCapacityWait(sample);
+        const snapshot = parseJsonString(db.get(RedisKeys.egressLimits(sid)).idup);
+        string[] refusals;
+        bool closedAddress;
+        foreach (row; snapshot["rows"]) {
+            if (row["network"].get!string != "dal.net") continue;
+            if (row["refusedHere"].get!bool) refusals ~= row["exit"].get!string;
+            if (row["exit"].get!string == "direct/ipv6") closedAddress = row["limit"].get!long == 0;
+        }
+        checks ~= Ircv3Check("one refusal on " ~ exit ~ " regardless of the surviving sockets' families",
+            refusals == [exit] && closedAddress);
+        checks ~= Ircv3Check("the queue keeps its age and skips planning only until the hold expires",
+            snapshot["waiting"][0]["sinceMs"].get!long == now - 600_000
+            && waiter.waitingForPause(now + 15_000) && !waiter.waitingForPause(now + 3_600_000));
+        db.hdel(RedisKeys.connectionHolds(), "dal.net");
+        ConnectionUsage cleared;
+        waiter.collectUsage(cleared);
+        cleared.publish(redis, sid, now);
+        waiter.refreshCapacityWait(cleared);
+        checks ~= Ircv3Check("lifting the hold releases the wait without an engine restart",
+            !waiter.waitingForPause(now + 15_000));
+    }
+    checkHold("direct", ["direct/ipv4", "direct/ipv4"]);
+    checkHold("direct/ipv6", ["direct", "direct/ipv4"]);
+
     // DALnet's wording for an address it bans, which no ban keyword matches.
     foreach (name; [network, "dal.net"]) {
         db.del(RedisKeys.connectionLeases(name));
@@ -7939,6 +7982,7 @@ final class PersistentIRCClient {
         ConnectionLease     connectionLease;
         IdentBinding        identBinding;
         long                capacityWaitSince;
+        long                capacityPauseUntil;
         /// Full proxy host that won (e.g. "tailscale-mullvad-de:1055").
         string              activeEgressHost;
         /// Resolved Tailnet IP of the active proxy (e.g. "100.117.47.8").
@@ -10886,6 +10930,16 @@ final class PersistentIRCClient {
         usage.add(connectionLease, capacityWaitSince ? limitedNetwork(config.host) : "", capacityWaitSince);
     }
 
+    /// The heartbeat already reads network holds. This hint only postpones
+    /// planning; admission must still authorize every dial when the wait ends.
+    package(ircfiber) void refreshCapacityWait(ref const ConnectionUsage usage) {
+        if (capacityWaitSince) capacityPauseUntil = usage.pausedUntil(limitedNetwork(config.host));
+    }
+
+    private bool waitingForPause(long now) const {
+        return capacityWaitSince && capacityPauseUntil > now;
+    }
+
     private void endConnectionLease(bool uncertain = false) nothrow {
         auto previous = connectionLease;
         connectionLease = ConnectionLease.init;
@@ -11579,7 +11633,10 @@ final class PersistentIRCClient {
                     lastEmittedReason = policy.msg;
                     const waiting = policy.code == "connection_limit" || policy.code == "exit_full";
                     if (!waiting) capacityWaitSince = 0;
-                    else if (!capacityWaitSince) capacityWaitSince = unixMsNow();
+                    else if (!capacityWaitSince) {
+                        capacityWaitSince = unixMsNow();
+                        capacityPauseUntil = 0;
+                    }
                     waitOutClosedRoutes(policy.msg, waiting || policy.code == "session_ban");
                     continue;
                 }
@@ -11998,7 +12055,12 @@ final class PersistentIRCClient {
             try return hasAllowedAlternative("", lacksLogin);
             catch (Exception) return false;
         }
-        if (timed) { pause(15); return; }
+        if (timed) {
+            // Vacancies can open at any time. During a network-wide hold
+            // stay queued instead of announcing and planning another attempt.
+            while (pause(15) && waitingForPause(unixMsNow())) {}
+            return;
+        }
         if (maintenanceActive()) { pause(5); return; } // a frozen route has its own rules
         if (open()) {
             // Planning found nothing all the same, for example an idle exit

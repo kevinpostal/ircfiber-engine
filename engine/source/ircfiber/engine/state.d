@@ -170,10 +170,10 @@ void writeStateSnapshots(ref EngineContext ctx) {
     // Egress slots + location catalog for `GET /api/egress`. Done here
     // because this task is off every connection fiber: refreshEgressState()
     // shells out to each slot's tailscaled.
+    import ircfiber.irc.connection_usage : ConnectionUsage;
     auto networks = ctx.connManager.getNetworks();
+    ConnectionUsage usage;
     try {
-        import ircfiber.irc.connection_usage : ConnectionUsage;
-        ConnectionUsage usage;
         foreach (net; networks)
             if (auto client = ctx.connManager.getClient(net.config.id)) client.collectUsage(usage);
         usage.publish(ctx.redis, serverId, Clock.currTime.toUnixTime!long * 1000);
@@ -184,8 +184,10 @@ void writeStateSnapshots(ref EngineContext ctx) {
     sampleAwayLeases(ctx, networks);
     foreach (net; networks) {
         try {
-            if (auto client = ctx.connManager.getClient(net.config.id))
+            if (auto client = ctx.connManager.getClient(net.config.id)) {
+                client.refreshCapacityWait(usage);
                 client.flushHistoryCoverage();
+            }
             writeStateSnapshotForNetwork(ctx, net, serverId);
         } catch (Exception e) {
             logWarn("Failed to snapshot network %s: %s", net.config.name, e.msg);
