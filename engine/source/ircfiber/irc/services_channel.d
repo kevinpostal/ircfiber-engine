@@ -267,6 +267,7 @@ private enum string K_RELAY_NETWORK = "Network";
 private enum string K_RELAY_CONNECTION = "Connection";
 private enum string K_RELAY_STATE = "State";
 private enum string K_RELAY_ROOM = "Linked to";
+private enum string K_RELAY_PAIRED_BY = "Code used by";
 private enum string K_RELAY_DIRECTION = "Direction";
 private enum string K_RELAY_REQUESTED = "Asked for";
 private enum string K_RELAY_REPLIES = "Replies";
@@ -277,13 +278,16 @@ private enum string K_RELAY_CODE_EXPIRES = "Code expires in";
 private enum string K_RELAY_CONTACT = "Contact";
 private enum string K_RELAY_INVITE = "Invite link";
 private enum string K_RELAY_RELAYED = "Relayed";
+private enum string K_RELAY_DROPPED = "Dropped";
+private enum string K_RELAY_LAST_IN = "Last in";
+private enum string K_RELAY_LAST_OUT = "Last out";
 private enum string K_RELAY_WAITING = "Waiting lines";
 private enum string K_RELAY_PROBLEM = "Problem";
 /// Every row `RELAY STATUS` can have.
 private immutable string[] RELAY_ROWS = [K_RELAY_BOT, K_RELAY_NETWORK, K_RELAY_CONNECTION, K_RELAY_STATE,
-    K_RELAY_ROOM, K_RELAY_DIRECTION, K_RELAY_REQUESTED, K_RELAY_REPLIES, K_RELAY_APPROVED_THERE,
+    K_RELAY_ROOM, K_RELAY_PAIRED_BY, K_RELAY_DIRECTION, K_RELAY_REQUESTED, K_RELAY_REPLIES, K_RELAY_APPROVED_THERE,
     K_RELAY_APPROVED_HERE, K_RELAY_CODE, K_RELAY_CODE_EXPIRES, K_RELAY_CONTACT, K_RELAY_INVITE, K_RELAY_RELAYED,
-    K_RELAY_WAITING, K_RELAY_PROBLEM];
+    K_RELAY_DROPPED, K_RELAY_LAST_IN, K_RELAY_LAST_OUT, K_RELAY_WAITING, K_RELAY_PROBLEM];
 private enum string M_RELAY_NO_BOT = "There is no relay bot assigned to \x02%s\x02.";
 private enum string M_RELAY_CODE = "The code for \x02%s\x02 is \x02%s\x02. It works once, for %u minutes.";
 private enum string M_RELAY_ON = "The relay is on: \x02%s\x02 is linked with \x02%s\x02.";
@@ -3509,6 +3513,8 @@ private struct RelayState {
     string connection;
     string state;
     string room;
+    /// Who used the code, as the other room knows them.
+    string pairedBy;
     string direction;
     /// The other room has not answered a request to allow replies.
     bool bothRequested;
@@ -3523,6 +3529,11 @@ private struct RelayState {
     bool counted;
     uint relayedIn;
     uint relayedOut;
+    bool droppedKnown;
+    uint dropped;
+    /// Unix seconds; 0 = nothing copied that way yet, or unknown.
+    long lastIn;
+    long lastOut;
     bool waitingKnown;
     uint waiting;
     /// `Problem` as a code, or the raw sentence when it is not a known one.
@@ -3535,6 +3546,18 @@ private struct RelayState {
 private bool parseCount(string text, string suffix, out uint value) {
     return text.endsWith(suffix) && text.length > suffix.length && isDigit(text[0])
         && parseUint(text[0 .. $ - suffix.length], value);
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` exactly, as Unix seconds; 0 for anything else.
+private long parseUtc(string text) {
+    import std.datetime : DateTime, DateTimeException, SysTime, UTC;
+
+    enum FORM = "0000-00-00 00:00:00 UTC";
+    if (text.length != FORM.length) return 0;
+    foreach (i, c; FORM)
+        if (c == '0' ? !isDigit(text[i]) : text[i] != c) return 0;
+    try return SysTime(DateTime.fromISOExtString(text[0 .. 10] ~ "T" ~ text[11 .. 19]), UTC()).toUnixTime;
+    catch (DateTimeException) return 0;
 }
 
 /// STATUS reply into `r`; `r.problem`/`r.denied` say why it is unusable.
@@ -3573,6 +3596,7 @@ private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, c
     r.nick = nick;
     r.replies = replies == "available";
     r.room = row(K_RELAY_ROOM);
+    r.pairedBy = row(K_RELAY_PAIRED_BY);
     r.direction = wordValue(RELAY_DIRECTIONS, row(K_RELAY_DIRECTION));
     r.bothRequested = wordValue(RELAY_DIRECTIONS, row(K_RELAY_REQUESTED)) == "both";
     r.approvedThere = row(K_RELAY_APPROVED_THERE);
@@ -3586,6 +3610,9 @@ private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, c
     auto relayed = row(K_RELAY_RELAYED).split(", ");
     r.counted = relayed.length == 2 && parseCount(relayed[0], " in", r.relayedIn)
         && parseCount(relayed[1], " out", r.relayedOut);
+    r.droppedKnown = parseCount(row(K_RELAY_DROPPED), "", r.dropped);
+    r.lastIn = parseUtc(row(K_RELAY_LAST_IN));
+    r.lastOut = parseUtc(row(K_RELAY_LAST_OUT));
     r.waitingKnown = parseCount(row(K_RELAY_WAITING), "", r.waiting);
     auto trouble = row(K_RELAY_PROBLEM);
     auto known = wordValue(RELAY_PROBLEMS, trouble);
@@ -3623,8 +3650,8 @@ private void readRelay(ServicesTransaction txn, AnopeGrammar g, string channel,
     });
 }
 
-/// What the review depends on. The connection, the counters, the remaining
-/// time, the contact details and the problem change by themselves.
+/// What the review depends on. The connection, the counters and times, the
+/// contact details and the problem change by themselves.
 private Json relayBasis(string channel, const ref RelayState r) {
     auto j = Json.emptyObject;
     j["kind"] = Json("relay");
@@ -3638,6 +3665,7 @@ private Json relayBasis(string channel, const ref RelayState r) {
     j["network"] = Json(r.network);
     j["state"] = Json(r.state);
     if (r.room.length) j["room"] = Json(r.room);
+    if (r.pairedBy.length) j["pairedBy"] = Json(r.pairedBy);
     if (r.direction.length) j["direction"] = Json(r.direction);
     if (r.bothRequested) j["requestedDirection"] = Json("both");
     j["replies"] = Json(r.replies);
@@ -3658,6 +3686,9 @@ private Json relayView(string channel, const ref RelayState r) {
         j["relayedIn"] = Json(r.relayedIn);
         j["relayedOut"] = Json(r.relayedOut);
     }
+    if (r.droppedKnown) j["dropped"] = Json(r.dropped);
+    if (r.lastIn) j["lastIn"] = Json(r.lastIn);
+    if (r.lastOut) j["lastOut"] = Json(r.lastOut);
     if (r.waitingKnown) j["waiting"] = Json(r.waiting);
     if (r.trouble.length) j["problem"] = Json(r.trouble);
     return j;
@@ -4617,17 +4648,18 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         ["Replies", "available"], ["Code", "8N3-K7P"], ["Code expires in", "540 seconds"],
         ["Invite link", "https://discord.com/oauth2/authorize?client_id=1"]];
     static immutable string[2][] APPROVAL = [["Bot", "SignalRelay"], ["Network", "Signal"], ["Connection", "connected"],
-        ["State", "waiting for approval"], ["Linked to", "Night Owls"], ["Direction", "into IRC only"],
-        ["Replies", "available"], ["Approved there by", "Maya R."]];
+        ["State", "waiting for approval"], ["Linked to", "Night Owls"], ["Code used by", "Kit"],
+        ["Direction", "into IRC only"], ["Replies", "available"], ["Approved there by", "Maya R."]];
     static immutable string[2][] ON = [["Bot", "DiscordRelay"], ["Network", "Discord"], ["Connection", "connected"],
         ["State", "on"], ["Linked to", "#observing (Skywatch: Club)"], ["Direction", "into IRC only"],
         ["Asked for", "both ways"], ["Replies", "available"], ["Approved there by", "Sam"],
-        ["Approved here by", "alice"], ["Relayed", "1204 in, 87 out"], ["Waiting lines", "3"],
+        ["Approved here by", "alice"], ["Relayed", "1204 in, 87 out"], ["Dropped", "5"],
+        ["Last in", "2026-12-25 05:32:12 UTC"], ["Last out", "2026-02-28 23:59:59 UTC"], ["Waiting lines", "3"],
         ["Problem", "The relay may not post there."]];
     static immutable string[2][] PAUSED = [["Bot", "SignalRelay"], ["Network", "Signal"], ["Connection", "switched off"],
         ["State", "paused"], ["Linked to", "Night Owls"], ["Direction", "both ways"], ["Replies", "available"],
         ["Approved there by", "Maya R."], ["Approved here by", "alice"], ["Relayed", "0 in, 0 out"],
-        ["Problem", "Something new."]];
+        ["Dropped", "0"], ["Last in", "never"], ["Last out", "never"], ["Problem", "Something new."]];
 
     ChannelSnapshot reg;
     reg.registered = reg.infoRead = true;
@@ -4657,20 +4689,24 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         auto a = status(infoRows(STATUS_HEADER, APPROVAL, flexible));
         v = relayView("#c", a);
         ok("relay status: waiting for approval" ~ layout, a.read && v["state"].get!string == "approval"
-            && v["room"].get!string == "Night Owls" && v["direction"].get!string == "in"
-            && v["approvedThere"].get!string == "Maya R." && v["approvedHere"].type == Json.Type.undefined);
+            && v["room"].get!string == "Night Owls" && v["pairedBy"].get!string == "Kit"
+            && v["direction"].get!string == "in" && v["approvedThere"].get!string == "Maya R."
+            && v["approvedHere"].type == Json.Type.undefined && v["dropped"].type == Json.Type.undefined);
         auto on = status(infoRows(STATUS_HEADER, ON, flexible));
         v = relayView("#c", on);
         ok("relay status: on" ~ layout, on.read && v["state"].get!string == "on"
             && v["room"].get!string == "#observing (Skywatch: Club)" && v["requestedDirection"].get!string == "both"
             && v["direction"].get!string == "in" && v["approvedHere"].get!string == "alice"
-            && v["relayedIn"].get!uint == 1204 && v["relayedOut"].get!uint == 87 && v["waiting"].get!uint == 3
-            && v["problem"].get!string == "cannot_post");
+            && v["relayedIn"].get!uint == 1204 && v["relayedOut"].get!uint == 87 && v["dropped"].get!uint == 5
+            && v["lastIn"].get!long == 1_798_176_732 && v["lastOut"].get!long == 1_772_323_199
+            && v["waiting"].get!uint == 3 && v["problem"].get!string == "cannot_post"
+            && v["pairedBy"].type == Json.Type.undefined);
         auto p = status(infoRows(STATUS_HEADER, PAUSED, flexible));
         v = relayView("#c", p);
         ok("relay status: paused, an unknown problem is passed through" ~ layout, p.read
             && v["state"].get!string == "paused" && v["connection"].get!string == "off"
-            && v["direction"].get!string == "both" && v["relayedIn"].get!uint == 0
+            && v["direction"].get!string == "both" && v["relayedIn"].get!uint == 0 && v["dropped"].get!uint == 0
+            && v["lastIn"].type == Json.Type.undefined && v["lastOut"].type == Json.Type.undefined
             && v["waiting"].type == Json.Type.undefined && v["problem"].get!string == "Something new.");
 
         bool missing = true;
@@ -4682,14 +4718,17 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         }
         ok("relay status: each missing mandatory row makes the read unusable" ~ layout, missing);
         string[2][] odd;
-        foreach (r; ON) if (r[0] != "Relayed" && r[0] != "Waiting lines") odd ~= r;
+        foreach (r; ON) if (!["Relayed", "Dropped", "Last in", "Last out", "Waiting lines"].canFind(r[0])) odd ~= r;
         odd ~= [["Code expires in", "soon"], ["Invite link", "javascript:alert(1)"],
-            ["Relayed", "many in, 87 out"], ["Waiting lines", "3 lines"]];
+            ["Relayed", "many in, 87 out"], ["Dropped", "-1"], ["Last in", "2026-02-30 05:32:12 UTC"],
+            ["Last out", "2026-12-25 05:32:12"], ["Waiting lines", "3 lines"]];
         auto unparsable = status(infoRows(STATUS_HEADER, odd, flexible));
         v = relayView("#c", unparsable);
-        ok("relay status: unparsable numbers and links leave their fields out" ~ layout,
+        ok("relay status: unparsable numbers, times and links leave their fields out" ~ layout,
             v["state"].get!string == "on" && v["relayedIn"].type == Json.Type.undefined
-            && v["relayedOut"].type == Json.Type.undefined && v["waiting"].type == Json.Type.undefined
+            && v["relayedOut"].type == Json.Type.undefined && v["dropped"].type == Json.Type.undefined
+            && v["lastIn"].type == Json.Type.undefined && v["lastOut"].type == Json.Type.undefined
+            && v["waiting"].type == Json.Type.undefined
             && v["codeSeconds"].type == Json.Type.undefined && v["inviteLink"].type == Json.Type.undefined);
     }
     // The link does not fit on its line, which LineWrapper breaks at its last
@@ -4707,6 +4746,20 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
             ? ", with a code" : "") ~ (flexible ? " (flexible layout)" : " (fixed layout)"), wrapped.read
             && v["inviteLink"].get!string == LINK && v["replies"].get!bool
             && (!waiting || v["codeSeconds"].get!uint == 540));
+    }
+    // The same for the name of a person, which the other network lets them
+    // make as long as they like.
+    foreach (flexible; [false, true]) {
+        enum NAME = "Maximiliana Alexandrovna of the Greater Night Owls Observation Society";
+        auto lines = infoRows(STATUS_HEADER, APPROVAL, flexible);
+        const at = lines.countUntil!(line => line.canFind("Code used by"));
+        lines = lines[0 .. at] ~ [lines[at][0 .. $ - "Kit".length - 1], NAME] ~ lines[at + 1 .. $];
+        auto wrapped = status(lines);
+        auto v = relayView("#c", wrapped);
+        ok("relay status: a long name on a line of its own is read, and spoils no other row"
+            ~ (flexible ? " (flexible layout)" : " (fixed layout)"), wrapped.read && v["pairedBy"].get!string == NAME
+            && v["room"].get!string == "Night Owls" && v["direction"].get!string == "in"
+            && v["approvedThere"].get!string == "Maya R.");
     }
     ok("relay status: another channel's reply is refused",
         status(infoRows("Relay for channel \x02#d\x02:", ON, false)).problem == "relay_unrecognised");
@@ -4789,13 +4842,17 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         later.codeSeconds = 12;
         later.contact = "x.01";
         later.inviteLink = "";
-        later.counted = later.waitingKnown = true;
-        later.relayedIn = later.waiting = 9;
+        later.counted = later.droppedKnown = later.waitingKnown = true;
+        later.relayedIn = later.dropped = later.waiting = 9;
+        later.lastIn = later.lastOut = 1_798_176_732;
         later.trouble = "moderated";
         auto recoded = c;
         recoded.code = "AAA-BBB";
-        ok("relay revision: ignores what changes by itself, keeps the code",
-            relayBasis("#c", later) == basis && relayBasis("#c", recoded) != basis);
+        auto used = c;
+        used.pairedBy = "Kit";
+        ok("relay revision: ignores what changes by itself, keeps the code and who used it",
+            relayBasis("#c", later) == basis && relayBasis("#c", recoded) != basis
+            && relayBasis("#c", used) != basis);
     }
 
     // Acknowledgements.
