@@ -82,6 +82,10 @@ private ServiceSyntaxSpec syntax(string command, string suffix = "",
     return ServiceSyntaxSpec(command, suffix, suffix.length ? kind : ServiceSyntaxKind.argumentless, shown);
 }
 
+private ServiceSyntaxSpec[] relaySyntax(bool v21, string form) {
+    return v21 ? [syntax("RELAY", "channel " ~ form, ServiceSyntaxKind.literal)] : null;
+}
+
 /// Alternatives are OR. Provider names and tier names come from the existing
 /// provider parser / semantic XOP proof, never an outgoing command body.
 ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provider = "", string tier = "") {
@@ -140,6 +144,14 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.botUnassign: return [syntax("UNASSIGN", "channel")];
         case ServiceAction.botGreet: return [syntax("SET GREET", "channel {ON|OFF}")];
         case ServiceAction.botFantasy: return [syntax("SET FANTASY", "channel {ON|OFF}")];
+        // Our own Anope 2.1 module: none of these forms is in a shipped catalog.
+        case ServiceAction.relayStatus: return relaySyntax(v21, "STATUS");
+        case ServiceAction.relayPair: return relaySyntax(v21, "PAIR [IN | BOTH]");
+        case ServiceAction.relayApprove: return relaySyntax(v21, "APPROVE");
+        case ServiceAction.relayDirection: return relaySyntax(v21, "DIRECTION {IN | BOTH}");
+        case ServiceAction.relayPause: return relaySyntax(v21, "PAUSE");
+        case ServiceAction.relayResume: return relaySyntax(v21, "RESUME");
+        case ServiceAction.relayDisconnect: return relaySyntax(v21, "DISCONNECT");
         case ServiceAction.hostRequest: return [syntax("REQUEST", "vhost")];
         case ServiceAction.hostOn: return [syntax("ON")];
         case ServiceAction.hostOff: return [syntax("OFF")];
@@ -758,7 +770,7 @@ Json serviceCapability(string state, string reasonCode = "") {
 bool serviceCheckedAction(ServiceAction action) {
     import std.algorithm.searching : startsWith;
     const name = action.to!string;
-    return name.startsWith("channel") || name.startsWith("bot");
+    return name.startsWith("channel") || name.startsWith("bot") || name.startsWith("relay");
 }
 
 /// Sets `capabilities[action]` (creating the object).

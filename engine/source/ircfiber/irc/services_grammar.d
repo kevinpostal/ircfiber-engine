@@ -1003,10 +1003,13 @@ final class AnopeGrammar {
      * row key, flexible bold key, or the fixed layout's value column);
      * they are joined by one space. Absent, duplicated or contested keys
      * give `found = false`. One INFO block per frame: for a frame carrying
-     * several bodies use `infoValueIn` on one block's lines.
+     * several bodies use `infoValueIn` on one block's lines. `ownKeys` are the
+     * rows of a block which no catalog has: only by its name can a row be told
+     * from a continuation when its whole value went to the next line.
      */
-    string infoValue(string englishKey, const ref ServiceFrame frame, out bool found) {
-        return info(englishKey, frameLines(frame), true, found);
+    string infoValue(string englishKey, const ref ServiceFrame frame, out bool found,
+            const string[] ownKeys = null) {
+        return info(englishKey, frameLines(frame), true, found, ownKeys);
     }
 
     /// `infoValue` over one block's plain lines.
@@ -1251,7 +1254,8 @@ final class AnopeGrammar {
         return result;
     }
 
-    private string info(string englishKey, const LineView[] lines, bool meta, out bool found) {
+    private string info(string englishKey, const LineView[] lines, bool meta, out bool found,
+            const string[] ownKeys = null) {
         if (!supported) return null;
         const groups = groupsOf([englishKey]);
         const keys = variants(englishKey);
@@ -1283,7 +1287,7 @@ final class AnopeGrammar {
                 const l = lines[j];
                 if (!trimSpaces(l.plain).length) break;
                 if (meta && (l.replyTo != lines[at].replyTo || l.command != lines[at].command)) break;
-                if (infoRow(l, fixedColumn, valueColumn)) break;
+                if (infoRow(l, fixedColumn, valueColumn, ownKeys)) break;
                 value ~= " " ~ l.plain;
             }
         }
@@ -1291,14 +1295,14 @@ final class AnopeGrammar {
         return trimRight(value);
     }
 
-    private bool infoRow(const LineView l, bool fixedColumn, size_t valueColumn) const {
+    private bool infoRow(const LineView l, bool fixedColumn, size_t valueColumn, const string[] ownKeys) const {
         if (flexibleRow(l.raw)) return true;
         const s = trimLeft(l.plain);
         const colon = findBytes(s, ":", 0);
         if (colon <= 0) return false;
         const c = cast(size_t) colon;
         if (c + 1 < s.length && s[c + 1] != ' ') return false;
-        if ((s[0 .. c] in cat.rowKeys) !is null) return true;
+        if ((s[0 .. c] in cat.rowKeys) !is null || ownKeys.canFind(s[0 .. c])) return true;
         if (!fixedColumn || l.plain.length != s.length) return false;
         size_t v = c + 1;
         while (v < s.length && s[v] == ' ') ++v;

@@ -42,7 +42,7 @@
  */
 module ircfiber.irc.services_channel;
 
-import std.algorithm : all, any, canFind, countUntil, endsWith, sort, startsWith;
+import std.algorithm : all, any, canFind, countUntil, endsWith, find, sort, startsWith;
 import std.array : array, join, split;
 import std.ascii : isAlpha, isDigit;
 import std.conv : to;
@@ -256,6 +256,72 @@ private enum string M_GREET_ON = "Greet mode is now \x02on\x02 on channel %s.";
 private enum string M_GREET_OFF = "Greet mode is now \x02off\x02 on channel %s.";
 private enum string M_FANTASY_ON = "Fantasy mode is now \x02on\x02 on channel %s.";
 private enum string M_FANTASY_OFF = "Fantasy mode is now \x02off\x02 on channel %s.";
+
+// botserv: our relay and hosted-bot modules. Never in a shipped catalog, so
+// always English.
+private enum string K_RELAY = "Relay";
+private enum string K_PRESENCE = "Presence";
+private enum string M_RELAY_HEADER = "Relay for channel \x02%s\x02:";
+private enum string K_RELAY_BOT = "Bot";
+private enum string K_RELAY_NETWORK = "Network";
+private enum string K_RELAY_CONNECTION = "Connection";
+private enum string K_RELAY_STATE = "State";
+private enum string K_RELAY_ROOM = "Linked to";
+private enum string K_RELAY_DIRECTION = "Direction";
+private enum string K_RELAY_REQUESTED = "Asked for";
+private enum string K_RELAY_REPLIES = "Replies";
+private enum string K_RELAY_APPROVED_THERE = "Approved there by";
+private enum string K_RELAY_APPROVED_HERE = "Approved here by";
+private enum string K_RELAY_CODE = "Code";
+private enum string K_RELAY_CODE_EXPIRES = "Code expires in";
+private enum string K_RELAY_CONTACT = "Contact";
+private enum string K_RELAY_INVITE = "Invite link";
+private enum string K_RELAY_RELAYED = "Relayed";
+private enum string K_RELAY_WAITING = "Waiting lines";
+private enum string K_RELAY_PROBLEM = "Problem";
+/// Every row `RELAY STATUS` can have.
+private immutable string[] RELAY_ROWS = [K_RELAY_BOT, K_RELAY_NETWORK, K_RELAY_CONNECTION, K_RELAY_STATE,
+    K_RELAY_ROOM, K_RELAY_DIRECTION, K_RELAY_REQUESTED, K_RELAY_REPLIES, K_RELAY_APPROVED_THERE,
+    K_RELAY_APPROVED_HERE, K_RELAY_CODE, K_RELAY_CODE_EXPIRES, K_RELAY_CONTACT, K_RELAY_INVITE, K_RELAY_RELAYED,
+    K_RELAY_WAITING, K_RELAY_PROBLEM];
+private enum string M_RELAY_NO_BOT = "There is no relay bot assigned to \x02%s\x02.";
+private enum string M_RELAY_CODE = "The code for \x02%s\x02 is \x02%s\x02. It works once, for %u minutes.";
+private enum string M_RELAY_ON = "The relay is on: \x02%s\x02 is linked with \x02%s\x02.";
+private enum string M_RELAY_APPROVED = "Approved. Now waiting for \x02%s\x02 to agree.";
+private enum string M_RELAY_INTO_IRC = "The relay for \x02%s\x02 now only brings messages into IRC.";
+private enum string M_RELAY_ASKED =
+    "Asked \x02%s\x02 to allow messages from \x02%s\x02. Nothing changes until someone there agrees.";
+private enum string M_RELAY_PAUSED = "The relay for \x02%s\x02 is paused.";
+private enum string M_RELAY_RESUMED =
+    "The relay for \x02%s\x02 is on again. Messages sent while it was paused are not copied.";
+private enum string M_RELAY_DISCONNECTED = "The relay for \x02%s\x02 is disconnected.";
+private enum string M_RELAY_ALREADY_LINKED = "\x02%s\x02 is already linked with \x02%s\x02. Disconnect it first.";
+private enum string M_RELAY_NOT_LINKED = "\x02%s\x02 is not linked.";
+private enum string M_RELAY_NOTHING = "There is nothing to approve for \x02%s\x02.";
+private enum string M_RELAY_ALREADY_APPROVED = "The link for \x02%s\x02 is already approved here.";
+private enum string M_RELAY_ALREADY_PAUSED = "The relay for \x02%s\x02 is already paused.";
+private enum string M_RELAY_NOT_PAUSED = "The relay for \x02%s\x02 is not paused.";
+private enum string M_RELAY_UNCHANGED = "The relay for \x02%s\x02 already works that way.";
+private enum string M_RELAY_REPLIES_OFF = "Messages from IRC can't be sent to %s on this network.";
+private enum string M_RELAY_OFF = "%s relays are switched off on this network.";
+private enum string M_RELAY_OFFLINE = "The relay can't reach %s right now. Try again later.";
+
+/// Service words and the values the browser receives for them.
+private immutable string[2][] RELAY_STATES = [["not linked", "unlinked"], ["waiting for the code", "code"],
+    ["waiting for approval", "approval"], ["on", "on"], ["paused", "paused"]];
+private immutable string[2][] BOT_PRESENCES = [["in the channel", "here"], ["offline", "offline"],
+    ["kicked", "kicked"], ["not in the channel", "absent"]];
+private immutable string[2][] RELAY_NETWORKS = [["Signal", "signal"], ["Discord", "discord"]];
+private immutable string[2][] RELAY_CONNECTIONS = [["connected", "connected"], ["not connected", "disconnected"],
+    ["switched off", "off"]];
+private immutable string[2][] RELAY_DIRECTIONS = [["into IRC only", "in"], ["both ways", "both"]];
+private immutable string[2][] RELAY_REPLIES = [["available", "available"], ["switched off", "off"]];
+private immutable string[2][] RELAY_PROBLEMS = [
+    ["Disappearing messages are on there, so they are not copied.", "disappearing"],
+    ["The relay may not post there.", "cannot_post"],
+    ["The relay may not read that channel.", "cannot_read"],
+    ["This channel is moderated, so people there can't speak here.", "moderated"],
+];
 
 /// XOP command names queried for provider resolution and availability.
 /// Read-only discovery: the actual configured tiers are those that do not
@@ -1910,6 +1976,9 @@ private void completeChannel(ServicesTransaction txn, ServiceStatus status, stri
         ServiceAction.channelModeLockChange, ServiceAction.channelAkickAdd,
         ServiceAction.channelAkickRemove, ServiceAction.botAssign,
         ServiceAction.botUnassign, ServiceAction.botGreet, ServiceAction.botFantasy,
+        ServiceAction.relayStatus, ServiceAction.relayPair, ServiceAction.relayApprove,
+        ServiceAction.relayDirection, ServiceAction.relayPause, ServiceAction.relayResume,
+        ServiceAction.relayDisconnect,
     ];
     const generation = txn.capabilityGeneration();
     void finish(Json resultView, Json resultCaps) {
@@ -2355,7 +2424,7 @@ private final class ChannelTopicSetOperation : ChannelOperation {
                     txn.complete(ServiceStatus.unavailable, "bot_assignment_unknown");
                     return;
                 }
-                auto b = parseBotInfo(g, txn, channel, servicePlainLines(bf));
+                auto b = parseBotInfo(g, (string n) => sameChannel(txn, n, channel), bf);
                 if (!b.read || !b.registered) {
                     // Denied BotServ INFO (no INFO privilege) or unrecognised
                     // text: the sender cannot be proven, so nothing is sent.
@@ -3012,6 +3081,12 @@ private struct BotState {
     bool optionsRead;
     bool greet;
     bool fantasy;
+    /// INFO has a `Relay` row: the assigned bot is a relay.
+    bool relayBot;
+    /// `RELAY_STATES` value; "" without the row or for an unknown word.
+    string relay;
+    /// `BOT_PRESENCES` value (hosted bot only); "" as above.
+    string presence;
     string problem;
 }
 
@@ -3038,13 +3113,30 @@ private bool isBotListNone(AnopeGrammar g, const string[] lines, size_t i, out s
     return multiLineAt(g, g.v21 ? M_BOTLIST_NONE_21 : M_BOTLIST_NONE_20, lines, i, used);
 }
 
+/// The browser's value for one service word, "" for an unknown word.
+private string wordValue(const string[2][] words, string text) {
+    foreach (w; words) if (w[0] == text) return w[1];
+    return "";
+}
+
+/// The reply lines `from .. to` of a frame as one block. `infoValue` needs
+/// them with formatting: the keys of our own modules are not in the catalogs,
+/// so in the flexible layout only the bold key separates two rows.
+private ServiceFrame frameBlock(const ref ServiceFrame frame, size_t from, size_t to) {
+    ServiceFrame block;
+    block.lines = frame.lines[from .. to].dup;
+    return block;
+}
+
 /// bs_info.cpp channel form: CHAN_INFO_HEADER, "Bot nick", Options with
-/// the translated "Greet"/"Fantasy" option names (greet.cpp/fantasy.cpp).
-private BotState parseBotInfo(AnopeGrammar g, ServicesTransaction txn, string channel, const string[] seg) {
+/// the translated "Greet"/"Fantasy" option names (greet.cpp/fantasy.cpp),
+/// and the "Relay"/"Presence" rows of our relay and hosted-bot modules.
+private BotState parseBotInfo(AnopeGrammar g, bool delegate(string) isChannel, const ServiceFrame block) {
     BotState b;
+    const seg = servicePlainLines(block);
     if (!seg.length) { b.problem = "no_reply"; return b; }
     string[] caps;
-    if (lineIs(g, M_BS_NOT_VALID, seg[0], caps) && caps.length && sameChannel(txn, caps[0].strip, channel)) {
+    if (lineIs(g, M_BS_NOT_VALID, seg[0], caps) && caps.length && isChannel(caps[0].strip)) {
         if (seg.length == 1) { b.read = true; b.registered = false; }
         else b.problem = "botinfo_unexpected_lines";
         return b;
@@ -3057,17 +3149,18 @@ private BotState parseBotInfo(AnopeGrammar g, ServicesTransaction txn, string ch
     auto fail = commonFailure(g, seg, 0);
     if (fail.length) { b.problem = "botinfo_" ~ fail; return b; }
     if (!lineIs(g, g.v21 ? M_CHAN_INFO_HEADER_21 : M_CHAN_INFO_HEADER_20, seg[0], caps)
-            || !caps.length || !sameChannel(txn, caps[0].strip, channel)) {
+            || !caps.length || !isChannel(caps[0].strip)) {
         b.problem = "botinfo_unrecognised";
         return b;
     }
-    auto rest = seg[1 .. $];
     bool found;
-    auto bot = g.infoValueIn(K_BOT_NICK, rest, found);
+    auto bot = g.infoValue(K_BOT_NICK, block, found);
     if (!found) { b.problem = "botinfo_unrecognised"; return b; }
     b.registered = true;
     b.assigned = isVariant(g, M_BOT_NOT_ASSIGNED_YET, bot) ? "" : bot.strip;
-    auto options = g.infoValueIn(K_OPTIONS, rest, found);
+    b.relay = wordValue(RELAY_STATES, g.infoValue(K_RELAY, block, b.relayBot));
+    b.presence = wordValue(BOT_PRESENCES, g.infoValue(K_PRESENCE, block, found));
+    auto options = g.infoValue(K_OPTIONS, block, found);
     b.optionsRead = true;
     if (found) {
         foreach (o; options.split(',')) {
@@ -3081,23 +3174,33 @@ private BotState parseBotInfo(AnopeGrammar g, ServicesTransaction txn, string ch
 
 /// bs_botlist.cpp: "Bot list:", rows (2.1 Nick/Mask/Real name or FLEXIBLE;
 /// 2.0 Nick/Mask with "* " for operator-only bots), "%d bots available."
+/// 2.1 wraps a row with a long mask or real name; the count at the end
+/// refuses a list in which that was misread.
 private bool parseBotList(AnopeGrammar g, const string[] seg, out BotEntry[] bots) {
     size_t used;
     if (isBotListNone(g, seg, 0, used)) return used == seg.length;
     if (!seg.length || !lineIs(g, M_BOTLIST_HEADER, seg[0])) return false;
     string[] caps;
-    foreach (i; 1 .. seg.length) {
+    for (size_t i = 1; i < seg.length; i += used) {
         auto l = seg[i];
+        used = 1;
         if (lineIs(g, M_BOTLIST_COUNT, l, caps)) {
             uint n;
             return i + 1 == seg.length && caps.length && parseUint(caps[0], n) && n == bots.length;
         }
+        if (i == 1 && isHeaderRow(g, "Nick", l)) continue;
         BotEntry e;
-        if (flexibleRow(g, F_BOTLIST_ROW, l, caps) && caps.length == 3) {
+        if (g.v21 && matchAt(g, F_BOTLIST_ROW, seg, i, caps, used) && caps.length == 3) {
             e.nick = caps[0].strip;
             e.realName = caps[2].strip;
         } else {
-            if (i == 1 && isHeaderRow(g, "Nick", l)) continue;
+            used = 1;
+            // Columns are at least two spaces apart; without that gap this
+            // is the rest of the real name above.
+            if (g.v21 && bots.length && !l.strip.find(' ').startsWith("  ")) {
+                bots[$ - 1].realName = (bots[$ - 1].realName ~ " " ~ l).strip;
+                continue;
+            }
             auto t = tokens(l);
             if (!g.v21 && t.length && t[0] == "*") t = t[1 .. $];
             if (t.length < 2) return false;
@@ -3153,7 +3256,8 @@ private void readBot(ServicesTransaction txn, AnopeGrammar g, string channel, bo
             done(b, bots, false, f);
             return;
         }
-        b = parseBotInfo(g, txn, channel, segs[0]);
+        // Segments are consecutive from the frame's first line.
+        b = parseBotInfo(g, (string n) => sameChannel(txn, n, channel), frameBlock(f, 0, segs[0].length));
         if (withList) listOk = parseBotList(g, segs[1], bots);
         done(b, bots, listOk, f);
     });
@@ -3170,6 +3274,8 @@ private Json botView(string channel, const ref BotState b) {
             j["greet"] = Json(b.greet);
             j["fantasy"] = Json(b.fantasy);
         }
+        if (b.relay.length) j["relay"] = Json(b.relay);
+        if (b.presence.length) j["presence"] = Json(b.presence);
     }
     return j;
 }
@@ -3192,6 +3298,8 @@ private Json botCapabilities(const ref ChannelSnapshot s, const ref Authority a,
     auto set = botPriv(s, a, b, "SET");
     putCap(caps, ServiceAction.botGreet, set);
     putCap(caps, ServiceAction.botFantasy, set);
+    putCap(caps, ServiceAction.relayStatus, b.denied ? Cap("denied", "service_denied")
+        : b.read && b.registered && !b.relayBot ? Cap("unsupported", "no_relay_bot") : assign);
     return caps;
 }
 
@@ -3250,6 +3358,12 @@ private final class BotInfoOperation : ChannelOperation {
 
 private enum BotChange { assign, unassign, greet, fantasy }
 
+/// Choosing the bot that is already chosen changes nothing, except that it
+/// brings a hosted bot back after a kick or when it is not in the channel.
+private bool alreadyAssigned(const ref BotState b) {
+    return b.presence != "kicked" && b.presence != "absent";
+}
+
 private final class BotChangeOperation : ChannelOperation {
     private BotChange change;
 
@@ -3287,7 +3401,7 @@ private final class BotChangeOperation : ChannelOperation {
                         bool known;
                         foreach (e; bots) if (txn.sameNick(e.nick, bot)) { known = true; break; }
                         if (!known) { txn.complete(ServiceStatus.rejected, "bot_unknown"); return; }
-                        if (b.assigned.length && txn.sameNick(b.assigned, bot)) {
+                        if (b.assigned.length && txn.sameNick(b.assigned, bot) && alreadyAssigned(b)) {
                             txn.complete(ServiceStatus.rejected, "already_assigned");
                             return;
                         }
@@ -3365,9 +3479,391 @@ private final class BotChangeOperation : ChannelOperation {
     }
 }
 
+// ── BotServ RELAY ─────────────────────────────────────────────────────────
+
+private enum RelayChange { pair, approve, direction, pause, resume, disconnect }
+
+private ServiceAction relayAction(RelayChange change) {
+    final switch (change) {
+        case RelayChange.pair: return ServiceAction.relayPair;
+        case RelayChange.approve: return ServiceAction.relayApprove;
+        case RelayChange.direction: return ServiceAction.relayDirection;
+        case RelayChange.pause: return ServiceAction.relayPause;
+        case RelayChange.resume: return ServiceAction.relayResume;
+        case RelayChange.disconnect: return ServiceAction.relayDisconnect;
+    }
+}
+
+/// `INFO #c` and, when a relay bot is assigned, `RELAY #c STATUS`.
+private struct RelayState {
+    BotState bot;
+    /// Everything asked for was answered and understood.
+    bool read;
+    /// BotServ refused INFO or STATUS.
+    bool denied;
+    /// `HELP RELAY` did not prove the STATUS form, so it was never sent.
+    Cap blocked;
+    /// Relay bot nick; "" = none assigned (only meaningful when `read`).
+    string nick;
+    string network;
+    string connection;
+    string state;
+    string room;
+    string direction;
+    /// The other room has not answered a request to allow replies.
+    bool bothRequested;
+    bool replies;
+    string approvedThere;
+    string approvedHere;
+    string code;
+    bool codeTimed;
+    uint codeSeconds;
+    string contact;
+    string inviteLink;
+    bool counted;
+    uint relayedIn;
+    uint relayedOut;
+    bool waitingKnown;
+    uint waiting;
+    /// `Problem` as a code, or the raw sentence when it is not a known one.
+    string trouble;
+    /// Machine reason for an unusable reply.
+    string problem;
+}
+
+/// `<number><suffix>` exactly.
+private bool parseCount(string text, string suffix, out uint value) {
+    return text.endsWith(suffix) && text.length > suffix.length && isDigit(text[0])
+        && parseUint(text[0 .. $ - suffix.length], value);
+}
+
+/// STATUS reply into `r`; `r.problem`/`r.denied` say why it is unusable.
+private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, const ServiceFrame block,
+        ref RelayState r) {
+    const lines = servicePlainLines(block);
+    if (!lines.length) { r.problem = "no_reply"; return; }
+    string[] caps;
+    size_t used;
+    if (matchAt(g, M_RELAY_NO_BOT, lines, 0, caps, used) && caps.length && isChannel(caps[0].strip)) {
+        // Unassigned between the two reads.
+        r.read = true;
+        return;
+    }
+    auto fail = commonFailure(g, lines, 0);
+    if (fail == "denied" && lines.length == 1) { r.denied = true; return; }
+    if (fail.length) { r.problem = "relay_" ~ fail; return; }
+    if (!matchAt(g, M_RELAY_HEADER, lines, 0, caps, used) || !caps.length || !isChannel(caps[0].strip)) {
+        r.problem = "relay_unrecognised";
+        return;
+    }
+    string row(string key) {
+        bool found;
+        auto value = g.infoValue(key, block, found, RELAY_ROWS);
+        return found ? value.strip : "";
+    }
+    auto nick = row(K_RELAY_BOT);
+    r.network = wordValue(RELAY_NETWORKS, row(K_RELAY_NETWORK));
+    r.connection = wordValue(RELAY_CONNECTIONS, row(K_RELAY_CONNECTION));
+    r.state = wordValue(RELAY_STATES, row(K_RELAY_STATE));
+    auto replies = wordValue(RELAY_REPLIES, row(K_RELAY_REPLIES));
+    if (!nick.length || !r.network.length || !r.connection.length || !r.state.length || !replies.length) {
+        r.problem = "relay_unrecognised";
+        return;
+    }
+    r.nick = nick;
+    r.replies = replies == "available";
+    r.room = row(K_RELAY_ROOM);
+    r.direction = wordValue(RELAY_DIRECTIONS, row(K_RELAY_DIRECTION));
+    r.bothRequested = wordValue(RELAY_DIRECTIONS, row(K_RELAY_REQUESTED)) == "both";
+    r.approvedThere = row(K_RELAY_APPROVED_THERE);
+    r.approvedHere = row(K_RELAY_APPROVED_HERE);
+    r.code = row(K_RELAY_CODE);
+    r.codeTimed = parseCount(row(K_RELAY_CODE_EXPIRES), " seconds", r.codeSeconds);
+    r.contact = row(K_RELAY_CONTACT);
+    // The browser makes this a link.
+    auto invite = row(K_RELAY_INVITE);
+    if (invite.startsWith("https://")) r.inviteLink = invite;
+    auto relayed = row(K_RELAY_RELAYED).split(", ");
+    r.counted = relayed.length == 2 && parseCount(relayed[0], " in", r.relayedIn)
+        && parseCount(relayed[1], " out", r.relayedOut);
+    r.waitingKnown = parseCount(row(K_RELAY_WAITING), "", r.waiting);
+    auto trouble = row(K_RELAY_PROBLEM);
+    auto known = wordValue(RELAY_PROBLEMS, trouble);
+    r.trouble = known.length ? known : trouble;
+    r.read = true;
+}
+
+/// STATUS follows INFO only when INFO shows a relay bot: no other bot has
+/// anything to report and the command may not exist at all.
+private void readRelay(ServicesTransaction txn, AnopeGrammar g, string channel,
+        void delegate(RelayState r, ServiceFrame f) done) {
+    readBot(txn, g, channel, false, (BotState b, BotEntry[] bots, bool listOk, ServiceFrame f) {
+        RelayState r;
+        r.bot = b;
+        r.denied = b.denied;
+        r.problem = b.problem;
+        if (!b.read || !b.relayBot) {
+            r.read = b.read;
+            done(r, f);
+            return;
+        }
+        void status() {
+            txn.frame(readSpec(["RELAY " ~ channel ~ " STATUS"]), (ServiceFrame sf) {
+                if (frameComplete(sf))
+                    parseRelayStatus(g, (string n) => sameChannel(txn, n, channel), sf, r);
+                done(r, sf);
+            });
+        }
+        if (anopeRelease(txn.endpoint.version_) != AnopeRelease.unknown) { status(); return; }
+        readServicesActionHelp(txn, txn.endpoint.service, ServiceAction.relayStatus, (HelpEvidence help) {
+            if (help.state == "allowed") { status(); return; }
+            r.blocked = Cap(help.state, help.reasonCode);
+            done(r, f);
+        });
+    });
+}
+
+/// What the review depends on. The connection, the counters, the remaining
+/// time, the contact details and the problem change by themselves.
+private Json relayBasis(string channel, const ref RelayState r) {
+    auto j = Json.emptyObject;
+    j["kind"] = Json("relay");
+    j["channel"] = Json(channel);
+    j["registered"] = Json(r.bot.registered);
+    if (!r.nick.length) {
+        j["bot"] = Json(null);
+        return j;
+    }
+    j["bot"] = Json(r.nick);
+    j["network"] = Json(r.network);
+    j["state"] = Json(r.state);
+    if (r.room.length) j["room"] = Json(r.room);
+    if (r.direction.length) j["direction"] = Json(r.direction);
+    if (r.bothRequested) j["requestedDirection"] = Json("both");
+    j["replies"] = Json(r.replies);
+    if (r.approvedThere.length) j["approvedThere"] = Json(r.approvedThere);
+    if (r.approvedHere.length) j["approvedHere"] = Json(r.approvedHere);
+    if (r.code.length) j["code"] = Json(r.code);
+    return j;
+}
+
+private Json relayView(string channel, const ref RelayState r) {
+    auto j = relayBasis(channel, r);
+    if (!r.nick.length) return j;
+    j["connection"] = Json(r.connection);
+    if (r.codeTimed) j["codeSeconds"] = Json(r.codeSeconds);
+    if (r.contact.length) j["contact"] = Json(r.contact);
+    if (r.inviteLink.length) j["inviteLink"] = Json(r.inviteLink);
+    if (r.counted) {
+        j["relayedIn"] = Json(r.relayedIn);
+        j["relayedOut"] = Json(r.relayedOut);
+    }
+    if (r.waitingKnown) j["waiting"] = Json(r.waiting);
+    if (r.trouble.length) j["problem"] = Json(r.trouble);
+    return j;
+}
+
+/// Why the relay would refuse `change` in its present state, "" when it
+/// would not. Independent of the requested direction.
+private string relayRefusal(const ref RelayState r, RelayChange change) {
+    if (!r.nick.length) return "no_relay_bot";
+    const linked = r.state == "on" || r.state == "paused";
+    final switch (change) {
+        case RelayChange.pair: return linked ? "already_linked" : "";
+        case RelayChange.approve:
+            if (r.state != "approval") return "nothing_to_approve";
+            return r.approvedHere.length ? "already_approved" : "";
+        case RelayChange.direction:
+        case RelayChange.disconnect: return r.state == "unlinked" ? "not_linked" : "";
+        case RelayChange.pause:
+            if (!linked) return "not_linked";
+            return r.state == "paused" ? "already_paused" : "";
+        case RelayChange.resume:
+            if (r.state == "unlinked") return "not_linked";
+            return r.state == "paused" ? "" : "not_paused";
+    }
+}
+
+/// Why this particular direction would be refused, "" when it would not.
+private string directionRefusal(const ref RelayState r, RelayChange change, bool both) {
+    if (change != RelayChange.pair && change != RelayChange.direction) return "";
+    if (both && !r.replies) return "replies_off";
+    if (change == RelayChange.direction && relayShows(r, change, both)) return "unchanged";
+    return "";
+}
+
+/// The state `change` asks for is what the relay reports.
+private bool relayShows(const ref RelayState r, RelayChange change, bool both) {
+    final switch (change) {
+        case RelayChange.pair: return r.state == "code" && r.code.length > 0;
+        case RelayChange.approve: return r.approvedHere.length > 0 || r.state == "on";
+        case RelayChange.direction:
+            return both ? r.bothRequested || r.direction == "both" : r.direction == "in" && !r.bothRequested;
+        case RelayChange.pause: return r.state == "paused";
+        case RelayChange.resume: return r.state == "on";
+        case RelayChange.disconnect: return r.state == "unlinked";
+    }
+}
+
+/// ASSIGN evidence, narrowed by what the relay's state allows.
+private Cap relayCap(const ref ChannelSnapshot s, const ref Authority a, const ref RelayState r, RelayChange change) {
+    if (r.denied) return Cap("denied", "service_denied");
+    if (r.bot.registered && !r.nick.length) return Cap("unsupported", "no_relay_bot");
+    auto assign = botPriv(s, a, r.bot, "ASSIGN");
+    if (!channelCapRequestable(assign)) return assign;
+    auto refusal = relayRefusal(r, change);
+    return refusal.length ? Cap("unsupported", refusal) : assign;
+}
+
+private Json relayCapabilities(const ref ChannelSnapshot s, const ref Authority a, const ref RelayState r) {
+    auto caps = Json.emptyObject;
+    putCap(caps, ServiceAction.relayStatus, r.denied ? Cap("denied", "service_denied") : Cap("allowed", ""));
+    foreach (change; [RelayChange.pair, RelayChange.approve, RelayChange.direction, RelayChange.pause,
+            RelayChange.resume, RelayChange.disconnect])
+        putCap(caps, relayAction(change), relayCap(s, a, r, change));
+    return caps;
+}
+
+/// Answers a relay request whose state is not known, except a denial, which
+/// each caller answers itself. Never with raw lines: STATUS may carry the
+/// pairing code in a reply that was not understood.
+private bool completeRelayUnread(ServicesTransaction txn, const ref RelayState r, ServiceFrame f) {
+    if (!frameComplete(f)) {
+        f.lines = null;
+        completeIncomplete(txn, f);
+        return true;
+    }
+    if (r.blocked.state.length) { completeCap(txn, r.blocked); return true; }
+    if (r.denied || r.read) return false;
+    txn.complete(ServiceStatus.unconfirmed, r.problem.length ? r.problem : "unrecognised_reply");
+    return true;
+}
+
+private AckRule[] relayRules(RelayChange change, bool both) {
+    AckRule[] r;
+    final switch (change) {
+        case RelayChange.pair: r = [AckRule(M_RELAY_CODE, AckKind.accepted, "")]; break;
+        case RelayChange.approve:
+            r = [AckRule(M_RELAY_ON, AckKind.accepted, ""), AckRule(M_RELAY_APPROVED, AckKind.accepted, "")];
+            break;
+        case RelayChange.direction: r = [AckRule(both ? M_RELAY_ASKED : M_RELAY_INTO_IRC, AckKind.accepted, "")]; break;
+        case RelayChange.pause: r = [AckRule(M_RELAY_PAUSED, AckKind.accepted, "")]; break;
+        case RelayChange.resume: r = [AckRule(M_RELAY_RESUMED, AckKind.accepted, "")]; break;
+        case RelayChange.disconnect: r = [AckRule(M_RELAY_DISCONNECTED, AckKind.accepted, "")]; break;
+    }
+    return r ~ [
+        AckRule(M_RELAY_NO_BOT, AckKind.rejected, "no_relay_bot"),
+        AckRule(M_RELAY_ALREADY_LINKED, AckKind.rejected, "already_linked"),
+        AckRule(M_RELAY_NOT_LINKED, AckKind.rejected, "not_linked"),
+        AckRule(M_RELAY_NOTHING, AckKind.rejected, "nothing_to_approve"),
+        AckRule(M_RELAY_ALREADY_APPROVED, AckKind.rejected, "already_approved"),
+        AckRule(M_RELAY_ALREADY_PAUSED, AckKind.rejected, "already_paused"),
+        AckRule(M_RELAY_NOT_PAUSED, AckKind.rejected, "not_paused"),
+        AckRule(M_RELAY_UNCHANGED, AckKind.rejected, "unchanged"),
+        AckRule(M_RELAY_REPLIES_OFF, AckKind.rejected, "replies_off"),
+        AckRule(M_RELAY_OFF, AckKind.rejected, "relay_off"),
+        AckRule(M_RELAY_OFFLINE, AckKind.rejected, "relay_offline"),
+    ];
+}
+
+/// Pairing codes of one write: never in generic details.
+private string[] relaySecrets(RelayChange change, const ref Ack ack, const ref RelayState before,
+        const ref RelayState after) {
+    string[] hidden = [before.code, after.code];
+    if (change == RelayChange.pair) foreach (caps; ack.accepted) if (caps.length > 1) hidden ~= caps[1].strip;
+    return hidden;
+}
+
+private string relayBody(string channel, RelayChange change, bool both) {
+    auto body = "RELAY " ~ channel;
+    final switch (change) {
+        case RelayChange.pair: return body ~ (both ? " PAIR BOTH" : " PAIR IN");
+        case RelayChange.approve: return body ~ " APPROVE";
+        case RelayChange.direction: return body ~ (both ? " DIRECTION BOTH" : " DIRECTION IN");
+        case RelayChange.pause: return body ~ " PAUSE";
+        case RelayChange.resume: return body ~ " RESUME";
+        case RelayChange.disconnect: return body ~ " DISCONNECT";
+    }
+}
+
+private final class RelayStatusOperation : ChannelOperation {
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        readAuthorized(txn, g, channel, 0, true, (ChannelSnapshot s, Authority a, ServiceFrame cf) {
+            readRelay(txn, g, channel, (RelayState r, ServiceFrame f) {
+                if (completeRelayUnread(txn, r, f)) return;
+                auto caps = relayCapabilities(s, a, r);
+                if (r.denied) {
+                    completeChannel(txn, ServiceStatus.rejected, "denied", Json.undefined, "", caps);
+                    return;
+                }
+                completeChannel(txn, ServiceStatus.confirmed, "", relayView(channel, r),
+                    servicesRevision(txn, relayBasis(channel, r)), caps);
+            });
+        });
+    }
+}
+
+private final class RelayChangeOperation : ChannelOperation {
+    private RelayChange change;
+
+    this(RelayChange change) { this.change = change; }
+
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        const both = serviceParam(txn, "direction") == "both";
+        readAuthorized(txn, g, channel, 0, true, (ChannelSnapshot s, Authority a, ServiceFrame cf) {
+            if (!frameComplete(cf) || !s.infoRead) { readFailed(txn, s, cf); return; }
+            readRelay(txn, g, channel, (RelayState r, ServiceFrame f) {
+                if (completeRelayUnread(txn, r, f)) return;
+                if (r.denied) {
+                    // As for the other bot changes: nothing to review and no
+                    // read-back path.
+                    txn.complete(ServiceStatus.unavailable, "bot_state_unreadable");
+                    return;
+                }
+                if (!requireChannelRevision(txn, servicesRevision(txn, relayBasis(channel, r)),
+                        relayView(channel, r), relayCapabilities(s, a, r))) return;
+                auto cap = relayCap(s, a, r, change);
+                if (cap.state == "unsupported") { txn.complete(ServiceStatus.rejected, cap.reason); return; }
+                if (!channelCapRequestable(cap)) { completeCap(txn, cap); return; }
+                auto refusal = directionRefusal(r, change, both);
+                if (refusal.length) { txn.complete(ServiceStatus.rejected, refusal); return; }
+                auto body = relayBody(channel, change, both);
+                if (!txn.fits(body)) { txn.complete(ServiceStatus.rejected, "line_too_long"); return; }
+                channelWrite(txn, relayAction(change), "", "", body, ServiceFrameKind.ordinary, (ServiceFrame w) {
+                    if (!frameComplete(w)) {
+                        // A cut-off PAIR reply may still show the code.
+                        w.lines = null;
+                        completeIncomplete(txn, w);
+                        return;
+                    }
+                    auto ack = classify(g, servicePlainLines(w), relayRules(change, both));
+                    readRelay(txn, g, channel, (RelayState rb, ServiceFrame rf) {
+                        const ok = frameComplete(rf) && rb.read && rb.bot.registered;
+                        // An unrecognised PAIR reply may hold a code nothing
+                        // here can name.
+                        auto details = change == RelayChange.pair && ack.state == "unknown" ? null
+                            : safeDetails(txn, w.lines, relaySecrets(change, ack, r, rb));
+                        // A refusal changes nothing, and the other room can move
+                        // the state at any time: a difference is not a partial write.
+                        completeWrite(txn, ack, ok, ok && relayShows(rb, change, both), false,
+                            relayView(channel, rb), servicesRevision(txn, relayBasis(channel, rb)),
+                            relayCapabilities(s, a, rb), details);
+                    });
+                });
+            });
+        });
+    }
+}
+
 // ── Registration ──────────────────────────────────────────────────────────
 
-/// Installs every channel* and bot* adapter.
+/// Installs every channel*, bot* and relay* adapter.
 void registerChannelServicesOperations() {
     registerServicesOperation(ServiceAction.channelInfo, new ChannelInfoOperation);
     registerServicesOperation(ServiceAction.channelRegister, new ChannelRegisterOperation);
@@ -3388,6 +3884,13 @@ void registerChannelServicesOperations() {
     registerServicesOperation(ServiceAction.botUnassign, new BotChangeOperation(BotChange.unassign));
     registerServicesOperation(ServiceAction.botGreet, new BotChangeOperation(BotChange.greet));
     registerServicesOperation(ServiceAction.botFantasy, new BotChangeOperation(BotChange.fantasy));
+    registerServicesOperation(ServiceAction.relayStatus, new RelayStatusOperation);
+    registerServicesOperation(ServiceAction.relayPair, new RelayChangeOperation(RelayChange.pair));
+    registerServicesOperation(ServiceAction.relayApprove, new RelayChangeOperation(RelayChange.approve));
+    registerServicesOperation(ServiceAction.relayDirection, new RelayChangeOperation(RelayChange.direction));
+    registerServicesOperation(ServiceAction.relayPause, new RelayChangeOperation(RelayChange.pause));
+    registerServicesOperation(ServiceAction.relayResume, new RelayChangeOperation(RelayChange.resume));
+    registerServicesOperation(ServiceAction.relayDisconnect, new RelayChangeOperation(RelayChange.disconnect));
 }
 
 // ── Source-backed parser/transition checks ────────────────────────────────
@@ -3396,6 +3899,9 @@ void registerChannelServicesOperations() {
 /// (bots.cpp: 2.1 `Anope-<ver> <build> -- …`, 2.0 `VERSION Anope-<ver> …`).
 enum string CHANNEL_CHECK_VERSION_21 = "Anope-2.1.27-git build #1, compiled Thu Nov 5 2026, flags R -- inspircd -- enc_bcrypt";
 enum string CHANNEL_CHECK_VERSION_20 = "VERSION Anope-2.0.20 services.test :inspircd3 - (enc_bcrypt) -- build #1";
+
+/// Production: 2.1.28 is not one of the exactly trusted releases.
+enum string RELAY_CHECK_VERSION = "Anope-2.1.28 (7ffb520) build #1, compiled Thu Dec 24 2026, flags R -- InspIRCd 4+ -- enc_bcrypt";
 
 /// Entry `i` of a parsed snapshot, or a sentinel so a failed parse reports
 /// as a failed check instead of a range error.
@@ -3629,6 +4135,8 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
         ok("botlist: count mismatch is not a complete inventory", !parseBotList(g21, ["Bot list:",
             "Nick  Mask  Real name", "Helper  h@s  Helper", "2 bots available."], wrong));
     }
+
+    relayServicesChecks(ok, g21, g20);
 
     // 2.0 (no +reply, no LineWrapper): INFO's last row must not join the
     // following STATUS founder line into one "%s is the founder of %s."
@@ -3980,6 +4488,407 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
     ok("topic: Anope-normalised spacing refused before sending",
         canonicalSpacing("a b") && canonicalSpacing("") && !canonicalSpacing("a  b") && !canonicalSpacing(" a")
         && !canonicalSpacing("a "));
+}
+
+/// BotServ INFO/BOTLIST additions of our modules and `RELAY`.
+private void relayServicesChecks(void delegate(string name, bool cond) ok, AnopeGrammar g21, AnopeGrammar g20) {
+    ServiceFrame block(const string[] texts...) {
+        ServiceFrame f;
+        f.outcome = ServiceFrameOutcome.completed;
+        f.startFenced = f.endFenced = true;
+        foreach (t; texts) {
+            ServiceReplyLine l;
+            l.command = "NOTICE";
+            l.text = t;
+            l.plain = stripIrcFormatting(t);
+            f.lines ~= l;
+        }
+        return f;
+    }
+    string[] plainLines(const string[] texts) {
+        const f = block(texts);
+        return servicePlainLines(f);
+    }
+    bool isC(string n) { return n == "#c"; }
+    /// InfoFormatter: fixed layout pads to the longest key, flexible bolds it.
+    string[] infoRows(string header, const string[2][] rows, bool flexible) {
+        size_t longest;
+        foreach (r; rows) if (r[0].length > longest) longest = r[0].length;
+        string[] lines = [header];
+        foreach (r; rows) {
+            if (flexible) { lines ~= "\x02" ~ r[0] ~ "\x02: " ~ r[1]; continue; }
+            auto pad = "";
+            foreach (_; r[0].length .. longest) pad ~= " ";
+            lines ~= r[0] ~ ": " ~ pad ~ r[1];
+        }
+        return lines;
+    }
+    enum INFO_HEADER = "Information about channel \x02#c\x02:";
+    enum STATUS_HEADER = "Relay for channel \x02#c\x02:";
+
+    foreach (flexible; [false, true]) {
+        const layout = flexible ? " (flexible layout)" : " (fixed layout)";
+        bool relays = true;
+        foreach (w; RELAY_STATES) {
+            auto b = parseBotInfo(g21, &isC, block(infoRows(INFO_HEADER,
+                [["Bot nick", "SignalRelay"], ["Relay", w[0]], ["Options", "Fantasy, Greet"]], flexible)));
+            auto view = botView("#c", b);
+            relays = relays && b.read && b.assigned == "SignalRelay" && b.relayBot && b.greet && b.fantasy
+                && view["relay"].get!string == w[1] && view["presence"].type == Json.Type.undefined;
+        }
+        ok("botinfo: Relay row gives every relay state and keeps the bot nick and options" ~ layout, relays);
+        bool presences = true;
+        foreach (w; BOT_PRESENCES) {
+            auto b = parseBotInfo(g21, &isC, block(infoRows(INFO_HEADER,
+                [["Bot nick", "GURU"], ["Presence", w[0]]], flexible)));
+            auto view = botView("#c", b);
+            presences = presences && b.read && b.assigned == "GURU" && !b.relayBot
+                && view["presence"].get!string == w[1] && view["relay"].type == Json.Type.undefined
+                && alreadyAssigned(b) == (w[1] == "here" || w[1] == "offline");
+        }
+        ok("botinfo: Presence row gives every GURU state, kicked and absent can be assigned again" ~ layout, presences);
+        auto odd = parseBotInfo(g21, &isC, block(infoRows(INFO_HEADER,
+            [["Bot nick", "SignalRelay"], ["Relay", "resting"], ["Presence", "asleep"]], flexible)));
+        auto oddView = botView("#c", odd);
+        ok("botinfo: unknown Relay and Presence words leave the fields out" ~ layout, odd.read && odd.relayBot
+            && oddView["relay"].type == Json.Type.undefined && oddView["presence"].type == Json.Type.undefined
+            && alreadyAssigned(odd));
+    }
+    {
+        auto plain = parseBotInfo(g21, &isC, block(INFO_HEADER, "Bot nick: Helper", "Options:  Greet"));
+        auto view = botView("#c", plain);
+        ok("botinfo: an ordinary bot has neither field and stays already assigned", plain.read && !plain.relayBot
+            && plain.assigned == "Helper" && view["relay"].type == Json.Type.undefined
+            && view["presence"].type == Json.Type.undefined && alreadyAssigned(plain));
+        auto old = parseBotInfo(g20, &isC, block("Information for channel \x02#c\x02:", "       Bot nick: Helper",
+            "        Options: Greet"));
+        ok("botinfo: 2.0 left-padded rows still parse", old.read && old.assigned == "Helper" && old.greet && !old.fantasy);
+    }
+
+    foreach (rows; [["Nick         Mask                  Real name", "GURU         -                     The channel guru",
+            "SignalRelay  signal@signal.bridge  Links a Signal group"],
+            ["\x02GURU\x02 (-) [The channel guru]", "\x02SignalRelay\x02 (signal@signal.bridge) [Links a Signal group]"]]) {
+        BotEntry[] bots;
+        ok("botlist: a bot without a mask is an ordinary row" ~ (rows.length == 3 ? " (fixed layout)" : " (flexible layout)"),
+            parseBotList(g21, plainLines(["Bot list:"] ~ rows ~ ["2 bots available."]), bots)
+            && bots.length == 2 && bots[0].nick == "GURU" && bots[0].realName == "The channel guru"
+            && bots[1].nick == "SignalRelay");
+    }
+    // The mask of a connected bot can be long enough to have its row wrapped.
+    foreach (rows; [["Nick         Mask                                    Real name",
+            "GURU         GURU@jfw7xd3j.wifeo4sc.yy6gafng.hidden  The channel guru: search, weather, ANSI",
+            "art and more", "SignalRelay  signal@signal.bridge                    Links a Signal group"],
+            ["Nick         Mask                                    Real name",
+            "GURU         GURU@jfw7xd3j.wifeo4sc.yy6gafng.hidden ", "The channel guru: search, weather, ANSI art and more",
+            "SignalRelay  signal@signal.bridge                    Links a Signal group"],
+            ["  Nick         Mask                                    Real name",
+            "  GURU         GURU@jfw7xd3j.wifeo4sc.yy6gafng.hidden  The channel guru: search, weather,", "ANSI art and",
+            "more", "  SignalRelay  signal@signal.bridge                    Links a Signal group"],
+            ["\x02GURU\x02 (GURU@jfw7xd3j.wifeo4sc.yy6gafng.hidden) [The channel guru: search,", "weather, ANSI art and more]",
+            "\x02SignalRelay\x02 (signal@signal.bridge) [Links a Signal group]"]]) {
+        BotEntry[] bots;
+        ok("botlist: a wrapped row is one bot: " ~ rows[$ - 2],
+            parseBotList(g21, plainLines(["Bot list:"] ~ rows ~ ["2 bots available."]), bots)
+            && bots.length == 2 && bots[0].nick == "GURU"
+            && bots[0].realName == "The channel guru: search, weather, ANSI art and more"
+            && bots[1].nick == "SignalRelay" && bots[1].realName == "Links a Signal group");
+        ok("botlist: a wrapped row does not count twice: " ~ rows[$ - 2],
+            !parseBotList(g21, plainLines(["Bot list:"] ~ rows ~ ["3 bots available."]), bots));
+    }
+    {
+        BotEntry[] bots;
+        ok("botlist: a rest of a row which looks like columns is refused, not guessed",
+            !parseBotList(g21, ["Bot list:", "Nick  Mask  Real name", "Helper  h@s  A bot", "with  a@gap inside",
+                "1 bots available."], bots));
+        ok("botlist: a list cannot start with the rest of a row",
+            !parseBotList(g21, ["Bot list:", "Nick  Mask  Real name", "and", "Helper  h@s  Helper", "1 bots available."], bots));
+    }
+
+    RelayState status(const string[] lines) {
+        RelayState r;
+        r.bot.read = r.bot.registered = r.bot.relayBot = true;
+        parseRelayStatus(g21, &isC, block(lines), r);
+        return r;
+    }
+    static immutable string[2][] UNLINKED = [["Bot", "SignalRelay"], ["Network", "Signal"], ["Connection", "connected"],
+        ["State", "not linked"], ["Replies", "switched off"], ["Contact", "ircfiber.01"]];
+    static immutable string[2][] CODE = [["Bot", "DiscordRelay"], ["Network", "Discord"],
+        ["Connection", "not connected"], ["State", "waiting for the code"], ["Direction", "both ways"],
+        ["Replies", "available"], ["Code", "8N3-K7P"], ["Code expires in", "540 seconds"],
+        ["Invite link", "https://discord.com/oauth2/authorize?client_id=1"]];
+    static immutable string[2][] APPROVAL = [["Bot", "SignalRelay"], ["Network", "Signal"], ["Connection", "connected"],
+        ["State", "waiting for approval"], ["Linked to", "Night Owls"], ["Direction", "into IRC only"],
+        ["Replies", "available"], ["Approved there by", "Maya R."]];
+    static immutable string[2][] ON = [["Bot", "DiscordRelay"], ["Network", "Discord"], ["Connection", "connected"],
+        ["State", "on"], ["Linked to", "#observing (Skywatch: Club)"], ["Direction", "into IRC only"],
+        ["Asked for", "both ways"], ["Replies", "available"], ["Approved there by", "Sam"],
+        ["Approved here by", "alice"], ["Relayed", "1204 in, 87 out"], ["Waiting lines", "3"],
+        ["Problem", "The relay may not post there."]];
+    static immutable string[2][] PAUSED = [["Bot", "SignalRelay"], ["Network", "Signal"], ["Connection", "switched off"],
+        ["State", "paused"], ["Linked to", "Night Owls"], ["Direction", "both ways"], ["Replies", "available"],
+        ["Approved there by", "Maya R."], ["Approved here by", "alice"], ["Relayed", "0 in, 0 out"],
+        ["Problem", "Something new."]];
+
+    ChannelSnapshot reg;
+    reg.registered = reg.infoRead = true;
+    Authority founder;
+    founder.identified = founder.founder = true;
+    string reasonOf(const RelayState r, RelayChange change) {
+        auto c = relayCap(reg, founder, r, change);
+        return channelCapRequestable(c) ? "" : c.state ~ "/" ~ c.reason;
+    }
+
+    foreach (flexible; [false, true]) {
+        const layout = flexible ? " (flexible layout)" : " (fixed layout)";
+        auto u = status(infoRows(STATUS_HEADER, UNLINKED, flexible));
+        auto v = relayView("#c", u);
+        ok("relay status: not linked" ~ layout, u.read && v["bot"].get!string == "SignalRelay"
+            && v["network"].get!string == "signal" && v["connection"].get!string == "connected"
+            && v["state"].get!string == "unlinked" && !v["replies"].get!bool
+            && v["contact"].get!string == "ircfiber.01" && v["direction"].type == Json.Type.undefined
+            && v["code"].type == Json.Type.undefined && v["relayedIn"].type == Json.Type.undefined);
+        auto c = status(infoRows(STATUS_HEADER, CODE, flexible));
+        v = relayView("#c", c);
+        ok("relay status: waiting for the code" ~ layout, c.read && v["network"].get!string == "discord"
+            && v["connection"].get!string == "disconnected" && v["state"].get!string == "code"
+            && v["direction"].get!string == "both" && v["replies"].get!bool && v["code"].get!string == "8N3-K7P"
+            && v["codeSeconds"].get!uint == 540
+            && v["inviteLink"].get!string == "https://discord.com/oauth2/authorize?client_id=1");
+        auto a = status(infoRows(STATUS_HEADER, APPROVAL, flexible));
+        v = relayView("#c", a);
+        ok("relay status: waiting for approval" ~ layout, a.read && v["state"].get!string == "approval"
+            && v["room"].get!string == "Night Owls" && v["direction"].get!string == "in"
+            && v["approvedThere"].get!string == "Maya R." && v["approvedHere"].type == Json.Type.undefined);
+        auto on = status(infoRows(STATUS_HEADER, ON, flexible));
+        v = relayView("#c", on);
+        ok("relay status: on" ~ layout, on.read && v["state"].get!string == "on"
+            && v["room"].get!string == "#observing (Skywatch: Club)" && v["requestedDirection"].get!string == "both"
+            && v["direction"].get!string == "in" && v["approvedHere"].get!string == "alice"
+            && v["relayedIn"].get!uint == 1204 && v["relayedOut"].get!uint == 87 && v["waiting"].get!uint == 3
+            && v["problem"].get!string == "cannot_post");
+        auto p = status(infoRows(STATUS_HEADER, PAUSED, flexible));
+        v = relayView("#c", p);
+        ok("relay status: paused, an unknown problem is passed through" ~ layout, p.read
+            && v["state"].get!string == "paused" && v["connection"].get!string == "off"
+            && v["direction"].get!string == "both" && v["relayedIn"].get!uint == 0
+            && v["waiting"].type == Json.Type.undefined && v["problem"].get!string == "Something new.");
+
+        bool missing = true;
+        foreach (skip; ["Bot", "Network", "Connection", "State", "Replies"]) {
+            string[2][] rows;
+            foreach (r; ON) if (r[0] != skip) rows ~= r;
+            auto bad = status(infoRows(STATUS_HEADER, rows, flexible));
+            missing = missing && !bad.read && bad.problem == "relay_unrecognised";
+        }
+        ok("relay status: each missing mandatory row makes the read unusable" ~ layout, missing);
+        string[2][] odd;
+        foreach (r; ON) if (r[0] != "Relayed" && r[0] != "Waiting lines") odd ~= r;
+        odd ~= [["Code expires in", "soon"], ["Invite link", "javascript:alert(1)"],
+            ["Relayed", "many in, 87 out"], ["Waiting lines", "3 lines"]];
+        auto unparsable = status(infoRows(STATUS_HEADER, odd, flexible));
+        v = relayView("#c", unparsable);
+        ok("relay status: unparsable numbers and links leave their fields out" ~ layout,
+            v["state"].get!string == "on" && v["relayedIn"].type == Json.Type.undefined
+            && v["relayedOut"].type == Json.Type.undefined && v["waiting"].type == Json.Type.undefined
+            && v["codeSeconds"].type == Json.Type.undefined && v["inviteLink"].type == Json.Type.undefined);
+    }
+    // The link does not fit on its line, which LineWrapper breaks at its last
+    // space and sends without that space.
+    foreach (flexible; [false, true]) foreach (waiting; [false, true]) {
+        enum LINK = "https://discord.com/oauth2/authorize?client_id=1180000000000000100&scope=bot&permissions=536939584";
+        static immutable string[2][] FRESH = [["Bot", "DiscordRelay"], ["Network", "Discord"],
+            ["Connection", "connected"], ["State", "not linked"], ["Replies", "available"]];
+        static immutable string[2] INVITE = ["Invite link", LINK];
+        auto lines = infoRows(STATUS_HEADER, (waiting ? CODE[0 .. $ - 1] : FRESH) ~ INVITE, flexible);
+        lines = lines[0 .. $ - 1] ~ [lines[$ - 1][0 .. $ - LINK.length - 1], LINK];
+        auto wrapped = status(lines);
+        auto v = relayView("#c", wrapped);
+        ok("relay status: an invite link on a line of its own is read, and spoils no other row" ~ (waiting
+            ? ", with a code" : "") ~ (flexible ? " (flexible layout)" : " (fixed layout)"), wrapped.read
+            && v["inviteLink"].get!string == LINK && v["replies"].get!bool
+            && (!waiting || v["codeSeconds"].get!uint == 540));
+    }
+    ok("relay status: another channel's reply is refused",
+        status(infoRows("Relay for channel \x02#d\x02:", ON, false)).problem == "relay_unrecognised");
+    ok("relay status: a wrapped room name cannot replace the State row",
+        !status(infoRows(STATUS_HEADER, ON, true) ~ ["State: paused"]).read);
+    {
+        auto refused = status(["Access denied."]);
+        ok("relay status: a denial denies every relay action", refused.denied && !refused.read
+            && reasonOf(refused, RelayChange.pair) == "denied/service_denied"
+            && relayCapabilities(reg, founder, refused)["relayStatus"]["state"].get!string == "denied");
+        auto gone = status(["There is no relay bot assigned to \x02#c\x02."]);
+        auto v = relayView("#c", gone);
+        bool none = gone.read && v["bot"].type == Json.Type.null_ && v["registered"].get!bool
+            && v["state"].type == Json.Type.undefined && v["connection"].type == Json.Type.undefined;
+        foreach (change; [RelayChange.pair, RelayChange.approve, RelayChange.direction, RelayChange.pause,
+                RelayChange.resume, RelayChange.disconnect])
+            none = none && reasonOf(gone, change) == "unsupported/no_relay_bot";
+        ok("relay status: no relay bot is a readable state without any relay write", none);
+    }
+
+    // Capabilities follow the state.
+    {
+        auto u = status(infoRows(STATUS_HEADER, UNLINKED, false));
+        ok("relay capabilities: not linked offers only pairing", reasonOf(u, RelayChange.pair) == ""
+            && reasonOf(u, RelayChange.approve) == "unsupported/nothing_to_approve"
+            && reasonOf(u, RelayChange.direction) == "unsupported/not_linked"
+            && reasonOf(u, RelayChange.pause) == "unsupported/not_linked"
+            && reasonOf(u, RelayChange.resume) == "unsupported/not_linked"
+            && reasonOf(u, RelayChange.disconnect) == "unsupported/not_linked");
+        auto c = status(infoRows(STATUS_HEADER, CODE, false));
+        ok("relay capabilities: a waiting code can be replaced or cancelled, not approved",
+            reasonOf(c, RelayChange.pair) == "" && reasonOf(c, RelayChange.disconnect) == ""
+            && reasonOf(c, RelayChange.approve) == "unsupported/nothing_to_approve");
+        auto a = status(infoRows(STATUS_HEADER, APPROVAL, false));
+        auto approved = a;
+        approved.approvedHere = "alice";
+        ok("relay capabilities: approval is offered once", reasonOf(a, RelayChange.approve) == ""
+            && reasonOf(approved, RelayChange.approve) == "unsupported/already_approved");
+        auto on = status(infoRows(STATUS_HEADER, ON, false));
+        ok("relay capabilities: a working relay can be paused, redirected or ended",
+            reasonOf(on, RelayChange.pair) == "unsupported/already_linked"
+            && reasonOf(on, RelayChange.pause) == "" && reasonOf(on, RelayChange.resume) == "unsupported/not_paused"
+            && reasonOf(on, RelayChange.direction) == "" && reasonOf(on, RelayChange.disconnect) == "");
+        auto p = status(infoRows(STATUS_HEADER, PAUSED, false));
+        ok("relay capabilities: a paused relay can be resumed, not paused again",
+            reasonOf(p, RelayChange.pair) == "unsupported/already_linked"
+            && reasonOf(p, RelayChange.pause) == "unsupported/already_paused" && reasonOf(p, RelayChange.resume) == "");
+        ok("relay direction: refused only for the direction that cannot be had",
+            directionRefusal(u, RelayChange.pair, true) == "replies_off"
+            && directionRefusal(u, RelayChange.pair, false) == ""
+            && directionRefusal(on, RelayChange.direction, true) == "unchanged"
+            && directionRefusal(on, RelayChange.direction, false) == ""
+            && directionRefusal(p, RelayChange.direction, true) == "unchanged"
+            && directionRefusal(a, RelayChange.direction, false) == "unchanged");
+        Authority sop;
+        sop.identified = true;
+        sop.allowed["ASSIGN"] = true;
+        Authority other;
+        other.identified = true;
+        auto caps = relayCapabilities(reg, sop, on);
+        ok("relay capabilities: ASSIGN evidence is service_checked, none stays unknown",
+            caps["relayPause"]["state"].get!string == "service_checked"
+            && caps["relayStatus"]["state"].get!string == "allowed"
+            && relayCap(reg, other, on, RelayChange.pause).state == "unknown");
+        BotState relayBot;
+        relayBot.read = relayBot.registered = relayBot.relayBot = true;
+        auto helper = relayBot;
+        helper.relayBot = false;
+        ok("botinfo: relayStatus is offered for a relay bot only",
+            botCapabilities(reg, founder, relayBot)["relayStatus"]["state"].get!string == "allowed"
+            && botCapabilities(reg, founder, helper)["relayStatus"]["reasonCode"].get!string == "no_relay_bot");
+    }
+
+    // Revision basis.
+    {
+        auto c = status(infoRows(STATUS_HEADER, CODE, false));
+        auto basis = relayBasis("#c", c);
+        auto later = c;
+        later.connection = "connected";
+        later.codeSeconds = 12;
+        later.contact = "x.01";
+        later.inviteLink = "";
+        later.counted = later.waitingKnown = true;
+        later.relayedIn = later.waiting = 9;
+        later.trouble = "moderated";
+        auto recoded = c;
+        recoded.code = "AAA-BBB";
+        ok("relay revision: ignores what changes by itself, keeps the code",
+            relayBasis("#c", later) == basis && relayBasis("#c", recoded) != basis);
+    }
+
+    // Acknowledgements.
+    {
+        Ack ack(RelayChange change, bool both, string[] lines...) {
+            return classify(g21, plainLines(lines), relayRules(change, both));
+        }
+        auto paired = ack(RelayChange.pair, true,
+            "The code for \x02#c\x02 is \x028N3-K7P\x02. It works once, for 10 minutes.", "Add ircfiber.01 to the group.");
+        RelayState before, after;
+        before.code = "OLD-ONE";
+        after.code = "8N3-K7Q";
+        ok("relay ack: PAIR is accepted, both codes and the replaced one are hidden", paired.state == "accepted"
+            && paired.accepted[0][1] == "8N3-K7P"
+            && relaySecrets(RelayChange.pair, paired, before, after) == ["OLD-ONE", "8N3-K7Q", "8N3-K7P"]);
+        ok("relay ack: every accepted reply",
+            ack(RelayChange.approve, false, "The relay is on: \x02#c\x02 is linked with \x02Night Owls\x02.").state == "accepted"
+            && ack(RelayChange.approve, false, "Approved. Now waiting for \x02Night Owls\x02 to agree.").state == "accepted"
+            && ack(RelayChange.direction, false, "The relay for \x02#c\x02 now only brings messages into IRC.").state == "accepted"
+            && ack(RelayChange.direction, true, "Asked \x02Night Owls\x02 to allow messages from \x02#c\x02. "
+                ~ "Nothing changes until someone there", "agrees.").state == "accepted"
+            && ack(RelayChange.pause, false, "The relay for \x02#c\x02 is paused.", "2 waiting lines dropped.").state == "accepted"
+            && ack(RelayChange.resume, false, "The relay for \x02#c\x02 is on again. "
+                ~ "Messages sent while it was paused are not copied.").state == "accepted"
+            && ack(RelayChange.disconnect, false, "The relay for \x02#c\x02 is disconnected.").state == "accepted");
+        ok("relay ack: the other direction's reply is not success",
+            ack(RelayChange.direction, false, "Asked \x02Night Owls\x02 to allow messages from \x02#c\x02. "
+                ~ "Nothing changes until someone there agrees.").state == "unknown");
+        static immutable string[2][] refusals = [
+            ["Services are temporarily in read-only mode.", "read_only"],
+            ["Channel \x02#c\x02 isn't registered.", "channel_unregistered"],
+            ["Access denied.", "denied"],
+            ["There is no relay bot assigned to \x02#c\x02.", "no_relay_bot"],
+            ["\x02#c\x02 is already linked with \x02Night Owls\x02. Disconnect it first.", "already_linked"],
+            ["\x02#c\x02 is not linked.", "not_linked"],
+            ["There is nothing to approve for \x02#c\x02.", "nothing_to_approve"],
+            ["The link for \x02#c\x02 is already approved here.", "already_approved"],
+            ["The relay for \x02#c\x02 is already paused.", "already_paused"],
+            ["The relay for \x02#c\x02 is not paused.", "not_paused"],
+            ["The relay for \x02#c\x02 already works that way.", "unchanged"],
+            ["Messages from IRC can't be sent to Signal on this network.", "replies_off"],
+            ["Signal relays are switched off on this network.", "relay_off"],
+            ["The relay can't reach Discord right now. Try again later.", "relay_offline"],
+        ];
+        foreach (r; refusals) {
+            bool mapped = true;
+            foreach (change; [RelayChange.pair, RelayChange.approve, RelayChange.direction, RelayChange.pause,
+                    RelayChange.resume, RelayChange.disconnect]) {
+                auto a = ack(change, true, r[0]);
+                mapped = mapped && a.state == "rejected" && a.reason == r[1];
+            }
+            ok("relay ack: refusal " ~ r[1], mapped);
+        }
+    }
+
+    // Production is a candidate release: every form must be proved literally.
+    {
+        auto candidate = grammarFor(RELAY_CHECK_VERSION);
+        static immutable string[] forms = ["PAIR [IN | BOTH]", "APPROVE", "STATUS", "DIRECTION {IN | BOTH}", "PAUSE",
+            "RESUME", "DISCONNECT"];
+        static immutable ServiceAction[] actions = [ServiceAction.relayPair, ServiceAction.relayApprove,
+            ServiceAction.relayStatus, ServiceAction.relayDirection, ServiceAction.relayPause,
+            ServiceAction.relayResume, ServiceAction.relayDisconnect];
+        ServiceFrame help(bool flexible, size_t changed = size_t.max) {
+            string[] lines;
+            foreach (i, form; forms)
+                lines ~= (i && !flexible ? "        " : "Syntax: ") ~ "\x02RELAY \x1Fchannel\x1F "
+                    ~ (i == changed ? form ~ " now" : form) ~ "\x02";
+            return block(lines ~ [" ", "Links this channel with a Signal group or a Discord channel."]);
+        }
+        bool proves(ServiceAction action, ServiceFrame f) {
+            auto specs = servicesSyntax(action, true);
+            return specs.length == 1 && classifyServicesCommandHelp(candidate, specs[0], f).state == "allowed";
+        }
+        ok("relay syntax: production Anope is a candidate release",
+            anopeRelease(RELAY_CHECK_VERSION) == AnopeRelease.unknown && candidate.supported && candidate.v21);
+        foreach (flexible; [false, true]) {
+            const layout = flexible ? " (flexible layout)" : " (fixed layout)";
+            bool every = true, only = true;
+            foreach (i, action; actions) {
+                every = every && proves(action, help(flexible));
+                foreach (j, other; actions) only = only && proves(other, help(flexible, i)) == (i != j);
+            }
+            ok("relay syntax: HELP RELAY proves all seven actions" ~ layout, every);
+            ok("relay syntax: a changed line refuses exactly its own action" ~ layout, only);
+        }
+        bool none = true;
+        foreach (action; actions) none = none && servicesSyntax(action, false) is null;
+        ok("relay syntax: 2.0 has no relay form", none);
+        Json caps;
+        foreach (action; actions) putCap(caps, action, Cap("service_checked", "service_authorization_required"));
+        ok("relay capabilities: service_checked is valid for relay actions", caps.length == actions.length);
+    }
 }
 
 unittest {

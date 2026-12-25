@@ -1119,6 +1119,135 @@ void fingerprintChecks() {
             r.last.status == ServiceStatus.confirmed
             && !requestable(r.last.capabilities, ServiceAction.channelKeepTopic));
     }
+    // ── BotServ relay and hosted bot on production's candidate release ──
+    {
+        import ircfiber.irc.services_channel : RELAY_CHECK_VERSION;
+        string bot = "SignalRelay";
+        string presence;
+        string state = "not linked";
+        string code, room, approvedHere;
+        string statusForm = "STATUS";
+        string pairReply;
+        string[] rows(string header, string[2][] values) {
+            string[] lines = [header];
+            foreach (v; values) lines ~= "\x02" ~ v[0] ~ "\x02: " ~ v[1];
+            return lines;
+        }
+        string[] relayReply(string service, string body) {
+            if (service != "BotServ") return channelReply(service, body);
+            if (body == "INFO #c") return rows("Information about channel \x02#c\x02:", [["Bot nick", bot],
+                presence.length ? ["Presence", presence] : ["Relay", state]]);
+            if (body == "BOTLIST") return ["Bot list:", "\x02GURU\x02 (-) [The channel guru]", "1 bots available."];
+            if (body == "HELP ASSIGN") return ["Syntax: \x02ASSIGN \x1Fchannel\x1F \x1Fnick\x1F\x02"];
+            if (body == "ASSIGN #c GURU") {
+                presence = "in the channel";
+                return ["Bot \x02GURU\x02 has been assigned to #c."];
+            }
+            if (body == "HELP RELAY") return ["Syntax: \x02RELAY \x1Fchannel\x1F PAIR [IN | BOTH]\x02",
+                "        \x02RELAY \x1Fchannel\x1F APPROVE\x02", "        \x02RELAY \x1Fchannel\x1F " ~ statusForm ~ "\x02",
+                "        \x02RELAY \x1Fchannel\x1F DIRECTION {IN | BOTH}\x02", "        \x02RELAY \x1Fchannel\x1F PAUSE\x02",
+                "        \x02RELAY \x1Fchannel\x1F RESUME\x02", "        \x02RELAY \x1Fchannel\x1F DISCONNECT\x02", " ",
+                "Links this channel with a Signal group."];
+            if (body == "RELAY #c STATUS") {
+                string[2][] values = [["Bot", bot], ["Network", "Signal"], ["Connection", "connected"], ["State", state]];
+                if (room.length) values ~= ["Linked to", room];
+                if (state != "not linked") values ~= ["Direction", "both ways"];
+                values ~= ["Replies", "available"];
+                if (approvedHere.length) values ~= ["Approved here by", approvedHere];
+                if (code.length) values ~= [["Code", code], ["Code expires in", "600 seconds"]];
+                return rows("Relay for channel \x02#c\x02:", values);
+            }
+            if (body == "RELAY #c PAIR BOTH") {
+                state = "waiting for the code";
+                code = "8N3-K7P";
+                return [pairReply, "Send it in the Signal group."];
+            }
+            if (body == "RELAY #c APPROVE") {
+                state = "on";
+                approvedHere = "acct";
+                return ["The relay is on: \x02#c\x02 is linked with \x02Night Owls\x02."];
+            }
+            return ["Unknown command " ~ body ~ ". Type /msg BotServ HELP for help."];
+        }
+        auto r = Rig.make();
+        size_t cursor;
+        void drive(ServiceAction action, string params, string revision = "") {
+            auto q = r.request(action, params);
+            q.expectedRevision = revision;
+            r.run(q);
+            answer(r, cursor, &relayReply, RELAY_CHECK_VERSION, false, RELAY_CHECK_VERSION);
+        }
+        enum CHANNEL = `{"channel":"#c"}`;
+        enum BOTH = `{"channel":"#c","direction":"both"}`;
+
+        drive(ServiceAction.botInfo, CHANNEL);
+        ok("relay wire: BotServ INFO shows the relay and offers its status",
+            r.last.status == ServiceStatus.confirmed && r.last.data["relay"].get!string == "unlinked"
+            && r.last.data["assignedBot"].get!string == bot
+            && requestable(r.last.capabilities, ServiceAction.relayStatus));
+        drive(ServiceAction.relayStatus, CHANNEL);
+        const unlinked = r.last.revision;
+        ok("relay wire: STATUS of an unlinked relay offers pairing only", r.last.status == ServiceStatus.confirmed
+            && r.last.data["state"].get!string == "unlinked" && unlinked.length
+            && requestable(r.last.capabilities, ServiceAction.relayPair)
+            && !requestable(r.last.capabilities, ServiceAction.relayApprove)
+            && !requestable(r.last.capabilities, ServiceAction.relayDisconnect));
+        pairReply = "The code for \x02#c\x02 is \x028N3-K7P\x02. It works once, for 10 minutes.";
+        drive(ServiceAction.relayPair, BOTH, unlinked);
+        const paired = r.last.revision;
+        ok("relay wire: PAIR is confirmed by STATUS and hands over the code",
+            r.last.status == ServiceStatus.confirmed && r.last.data["state"].get!string == "code"
+            && r.last.data["code"].get!string == "8N3-K7P" && countBody(r, "RELAY #c PAIR BOTH") == 1);
+        ok("relay wire: the code is not in the details, other lines are",
+            r.last.details.length == 1 && r.last.details[0].canFind("Signal group"));
+
+        state = "waiting for approval";
+        room = "Night Owls";
+        code = null;
+        drive(ServiceAction.relayApprove, CHANNEL, paired);
+        const approval = r.last.revision;
+        ok("relay wire: APPROVE of an outdated review is stale, returns the room and sends nothing",
+            r.last.status == ServiceStatus.stale && r.last.reasonCode == "revision_changed"
+            && r.last.data["room"].get!string == "Night Owls" && countBody(r, "RELAY #c APPROVE") == 0);
+        drive(ServiceAction.relayApprove, CHANNEL, approval);
+        ok("relay wire: APPROVE of the shown room is confirmed", r.last.status == ServiceStatus.confirmed
+            && r.last.data["state"].get!string == "on" && r.last.data["approvedHere"].get!string == "acct"
+            && countBody(r, "RELAY #c APPROVE") == 1);
+        drive(ServiceAction.relayPair, BOTH, r.last.revision);
+        ok("relay wire: PAIR of a linked channel is refused without sending it",
+            r.last.status == ServiceStatus.rejected && r.last.reasonCode == "already_linked"
+            && countBody(r, "RELAY #c PAIR BOTH") == 1);
+
+        state = "not linked";
+        room = approvedHere = null;
+        drive(ServiceAction.relayStatus, CHANNEL);
+        pairReply = "Ihr Code: 8N3-K7P";
+        drive(ServiceAction.relayPair, BOTH, r.last.revision);
+        ok("relay wire: an unrecognised PAIR reply is unconfirmed and never repeats the code",
+            r.last.status == ServiceStatus.unconfirmed && r.last.reasonCode == "observed_without_ack"
+            && !r.last.details.length);
+
+        statusForm = "STATUS now";
+        const reads = countBody(r, "RELAY #c STATUS");
+        drive(ServiceAction.relayStatus, CHANNEL);
+        ok("relay wire: a changed STATUS syntax is never sent", r.last.status == ServiceStatus.unavailable
+            && r.last.reasonCode == "adapter_unavailable" && countBody(r, "RELAY #c STATUS") == reads);
+
+        bot = "GURU";
+        presence = "kicked";
+        drive(ServiceAction.relayStatus, CHANNEL);
+        ok("relay wire: another bot is a readable state without a STATUS query",
+            r.last.status == ServiceStatus.confirmed && r.last.data["bot"].type == Json.Type.null_
+            && r.last.capabilities["relayPair"]["reasonCode"].get!string == "no_relay_bot"
+            && countBody(r, "RELAY #c STATUS") == reads);
+        drive(ServiceAction.botInfo, CHANNEL);
+        drive(ServiceAction.botAssign, `{"channel":"#c","bot":"GURU"}`, r.last.revision);
+        ok("hosted wire: a kicked GURU is assigned again", r.last.status == ServiceStatus.confirmed
+            && r.last.data["presence"].get!string == "here" && countBody(r, "ASSIGN #c GURU") == 1);
+        drive(ServiceAction.botAssign, `{"channel":"#c","bot":"GURU"}`, r.last.revision);
+        ok("hosted wire: a present GURU is already assigned", r.last.reasonCode == "already_assigned"
+            && countBody(r, "ASSIGN #c GURU") == 1);
+    }
     foreach (recognized; [true, false]) {
         auto r = Rig.make();
         size_t cursor;
