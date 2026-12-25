@@ -140,15 +140,25 @@ starts no dial. `preferredExit` biases an eligible exit within its provider
 tier and cannot enable an omitted provider.
 
 IRC networks ban an address that too many connect from, and everyone on it. So
-once an exit carries three connections to one IRC network, the other permitted
-routes go first, even ahead of a preferred or remembered exit. NordVPN is left
-out of this, because all networks share its ten seats, and the last resort stays
-last. All servers under one domain count together, and so do dials in progress.
-When every route is that full, the emptiest is used. With no permitted route
-left, the user is told once and the network waits until a ban ends, an exit
-returns or its settings change.
+an exit carries at most three connections to one IRC network, and NordVPN three
+in all, because its hostnames can share addresses. All servers under one domain
+count together, and so do dials in progress. When every permitted route is full,
+the network waits for a place. With no permitted route left, the user is told
+once and the network waits until a ban ends, an exit returns or its settings
+change.
 
-`digitalocean` is the last resort: the address of a server IRC Fiber runs,
+Undernet and DALnet limit IPv4 and IPv6 addresses separately. The engine dials
+their servers by address instead of by name, so an exit's IPv4 and IPv6 address
+carry three connections each. A server name without an IPv6 address uses the
+ones from `irc6.undernet.org` or `ipv6.dal.net`. Our own addresses and the VPN
+exits' IPv6 addresses go first, then the VPN exits' IPv4 addresses, which
+strangers use too, then NordVPN. An order the user chose stands. A server
+address that cannot be reached goes behind the others for an hour and does not
+count against the exit. With certificate checks, or while DNS fails, the engine
+dials the name. That connection takes a place on both addresses of its exit.
+
+`digitalocean` is the last resort, except on Undernet and DALnet, where it is
+one of the regular exits. It is the address of a server IRC Fiber runs,
 behind a private SOCKS5 proxy (`IRCFIBER_DIGITALOCEAN_POOL`). An order may
 list it only last, after another route, and hard-blocking every other route
 blocks the network instead of moving it there. It is dialed once the routes

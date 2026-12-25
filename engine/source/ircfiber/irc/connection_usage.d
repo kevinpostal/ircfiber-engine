@@ -3,9 +3,10 @@
 module ircfiber.irc.connection_usage;
 
 import ircfiber.irc.connection_admission : ConnectionLease, refreshConnectionLeases;
-import ircfiber.irc.connection_limits : defaultExitLimit;
+import ircfiber.irc.connection_limits : defaultExitLimit, sameAddress;
 import ircfiber.redis.protocol : RedisKeys;
 import ircfiber.storage.redis : RedisStorage;
+import std.algorithm : any, max, min;
 import vibe.data.json : Json;
 
 struct ConnectionUsage {
@@ -29,20 +30,30 @@ struct ConnectionUsage {
         foreach (ref lease; leases) counts[lease.network][lease.exit]++;
         foreach (network, rule; rules) {
             const exit = rule["exit"].get!string;
-            if (network !in counts || exit !in counts[network]) counts[network][exit] = 0;
+            auto exits = network in counts;
+            if (exits is null || !exits.byKey.any!(other => sameAddress(other, exit))) counts[network][exit] = 0;
         }
         auto rows = Json.emptyArray;
         foreach (network, exits; counts) {
-            long learned, blocked;
-            long limit = defaultExitLimit;
+            long blocked;
             string blockedExit;
+            Json[string] limits;
             if (auto r = network in rules) {
-                learned = (*r)["learnedUntilMs"].get!long;
-                if (learned > now) limit = (*r)["limit"].get!long;
                 blocked = (*r)["blockedUntilMs"].get!long;
                 blockedExit = (*r)["exit"].get!string;
+                limits = (*r)["limits"].get!(Json[string]);
             }
-            foreach (exit, used; exits) {
+            foreach (exit, _; exits) {
+                long learned, limit = defaultExitLimit;
+                foreach (address, l; limits) if (sameAddress(address, exit)) {
+                    learned = max(learned, l["untilMs"].get!long);
+                    limit = min(limit, l["limit"].get!long);
+                }
+                // Connections dialed by name may be on either address of an
+                // exit: add them to both. Their own row shows just them.
+                int used;
+                foreach (other, count; exits)
+                    if (other == exit || other.length < exit.length && sameAddress(other, exit)) used += count;
                 auto row = Json.emptyObject;
                 row["network"] = network;
                 row["exit"] = exit;
@@ -50,7 +61,7 @@ struct ConnectionUsage {
                 row["limit"] = limit;
                 row["learnedUntilMs"] = learned;
                 row["blockedUntilMs"] = blocked;
-                row["refusedHere"] = exit == blockedExit && blocked > now;
+                row["refusedHere"] = blocked > now && sameAddress(exit, blockedExit);
                 rows ~= row;
             }
         }

@@ -39,6 +39,7 @@ import ircfiber.irc.reconnect;
 import ircfiber.irc.route_memory;
 import ircfiber.irc.host_breaker;
 import ircfiber.irc.exit_share;
+import ircfiber.irc.server_addresses;
 import ircfiber.irc.webirc_suppress;
 import ircfiber.irc.ipv6_config;
 import ircfiber.engine.session_snapshot;
@@ -85,6 +86,7 @@ int main() {
         ircfiber.irc.route_memory,
         ircfiber.irc.host_breaker,
         ircfiber.irc.exit_share,
+        ircfiber.irc.server_addresses,
         ircfiber.irc.webirc_suppress,
         ircfiber.irc.ipv6_config,
         ircfiber.irc.chathistory,
