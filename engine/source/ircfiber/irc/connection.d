@@ -3318,9 +3318,9 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             terminalDnsTcpOnly = false;
             if (e.code == "exit_full") { capacityHit = true; continue; }
             if (e.code != "routing_policy_blocked") throw e;
-            // Another explicitly permitted tier may remain. No route/health
-            // evidence is recorded for a policy refusal.
-            lastErr = e;
+            // A skipped tier is not evidence about the transport. Keep any
+            // actual dial failure for the reconnect backoff.
+            if (!transportFailed) lastErr = e;
             continue;
         } catch (Exception e) {
             const serverFailed = isRouteDialFailure(e);
@@ -3363,13 +3363,13 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
         }
     }
     used = EgressUsed.init;
-    if (capacityHit) throw new RoutingPolicyBlockedException("connection_limit");
-    // Every candidate failed once: say which phase each one died in (a TLS
-    // EOF on every route reads very differently from TCP refusals). The
-    // route memory only learned failures here, nothing is claimed to work.
+    // One full exit doesn't make failed dials on the others a capacity wait.
+    // Back off instead of retrying them on every queue poll. A skipped exit
+    // also means we can't prove terminal failure for a server switch.
+    if (capacityHit && !transportFailed) throw new RoutingPolicyBlockedException("connection_limit");
     if (failures.length > 0) {
         const summary = failures.join("; ");
-        logJsonMap("warn", "connection", "Every egress route failed",
+        logJsonMap("warn", "connection", "No egress route connected",
             ["host": hostLower, "port": port.to!string, "tls": tlsMode,
              "routes": summary, "event": "egress_all_failed"]);
         if (failures.length > 1)
@@ -3377,7 +3377,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                 ~ " — " ~ summary ~ ".");
     }
     if (auto failed = cast(DialFailedException) lastErr)
-        failed.terminalDnsTcp = failed.terminalDnsTcp && terminalDnsTcpOnly;
+        failed.terminalDnsTcp = failed.terminalDnsTcp && terminalDnsTcpOnly && !capacityHit;
     throw lastErr ? lastErr : new RoutingPolicyBlockedException("routing_policy_blocked");
 }
 
@@ -4058,9 +4058,36 @@ Ircv3Check[] sharedExitRouteChecks() {
     checks ~= Ircv3Check("a full route cannot be retried after a transport failure",
         h.connect(host) == ["direct", "nord-se"]);
     h.failWith = null;
-    gRouteMemory = RouteMemory.init;
+    h.onDial = (MullvadProxy*) {
+        auto down = new DialFailedException("tcp", "connection refused");
+        down.terminalDnsTcp = true;
+        throw down;
+    };
+    checks ~= Ircv3Check("a failed dial beside a full exit backs off without switching servers",
+        h.connect(host, testRouting([RouteKind.mullvad, RouteKind.direct])) == ["direct"]
+        && cast(DialFailedException) h.failed !is null && !provenTerminalDnsTcp(h.failed));
     drain("de-ber");
     drain("ch-zrh");
+
+    foreach (fullFirst; [true, false]) {
+        h.onDial = (MullvadProxy*) {
+            if ((h.dialed.length == 1) == fullFirst) throw new RoutingPolicyBlockedException("exit_full");
+            throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=5");
+        };
+        checks ~= Ircv3Check(fullFirst ? "a full lease cannot hide a later SOCKS failure"
+                                       : "a full lease cannot hide an earlier SOCKS failure",
+            h.connect(host, testRouting([RouteKind.mullvad])).length == 2
+            && cast(DialFailedException) h.failed !is null);
+    }
+    h.onDial = (MullvadProxy*) {
+        if (h.dialed.length == 1) throw new DialFailedException("socks5", "SOCKS5 CONNECT failed rep=5");
+        throw new RoutingPolicyBlockedException("connection_limit", "network paused");
+    };
+    checks ~= Ircv3Check("a network-wide pause still stops the plan after a failed dial",
+        h.connect(host).length == 2 && cast(RoutingPolicyBlockedException) h.failed !is null
+        && h.failed.msg == "network paused");
+    h.onDial = null;
+    gRouteMemory = RouteMemory.init;
     fill(DIRECT_EGRESS_LABEL, defaultExitLimit);
     foreach (key; ["de-ber", "ch-zrh"]) banEgressForHost(host, key);
     checks ~= Ircv3Check("and by a network with no Mullvad exit left, as before", h.connect(host) == ["nord-se"]);
