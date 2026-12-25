@@ -137,8 +137,17 @@ void checkAwayLeaseScript() {
     ok("a missing lease key samples unknown, never empty", sampleAwayLease(ctx, owner) == AwayLeaseState.unknown);
     db.zadd(key, 0, "seen");
     ok("a lone sentinel samples empty", sampleAwayLease(ctx, owner) == AwayLeaseState.empty);
+    foreach (untouched; ["w:u:conn-untouched", "b:u:session-untouched"]) {
+        db.zadd(key, live, untouched);
+        const unused = sampleAwayLeaseCount(ctx, owner);
+        ok("a client nobody has used yet samples unused, still counted: " ~ untouched,
+            unused.lease == AwayLeaseState.unused && unused.live == 1);
+        db.zadd(key, dead, untouched);
+    }
+    db.zadd(key, live, "w:u:conn-untouched");
     db.zadd(key, live, "w:conn-active");
     ok("a live web client samples active", sampleAwayLease(ctx, owner) == AwayLeaseState.active);
+    db.zadd(key, dead, "w:u:conn-untouched");
     db.zadd(key, dead, "w:conn-active");
     db.zadd(key, live, "b:session-attached");
     ok("a live bouncer client samples active", sampleAwayLease(ctx, owner) == AwayLeaseState.active);

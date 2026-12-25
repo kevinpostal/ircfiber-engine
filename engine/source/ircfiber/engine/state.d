@@ -23,22 +23,26 @@ import std.conv : to;
 import std.string : strip;
 import std.uuid : UUID, parseUUID;
 
-/// Samples one owner's client lease: unknown/active/idle/empty. Throws on
-/// Redis failure or an out-of-contract verdict; callers treat that as
-/// unknown (change nothing, drop the pending absence, retry next pass).
+private AwayLeaseState parseAwayLease(string verdict) {
+    switch (verdict) {
+        case "unknown": return AwayLeaseState.unknown;
+        case "active": return AwayLeaseState.active;
+        case "unused": return AwayLeaseState.unused;
+        case "idle": return AwayLeaseState.idle;
+        case "empty": return AwayLeaseState.empty;
+        default: throw new Exception("out-of-contract away-lease verdict: " ~ verdict);
+    }
+}
+
+/// Samples one owner's client lease. Throws on Redis failure or an
+/// out-of-contract verdict; callers treat that as unknown (change nothing,
+/// drop the pending absence, retry next pass).
 /// Public for the registration harness's live script test.
 AwayLeaseState sampleAwayLease(ref EngineContext ctx, string owner) {
     auto db = ctx.redis.getDb();
     auto reply = db.eval!string(AWAY_LEASE_SAMPLE_LUA, [RedisKeys.awayClients(owner)]);
     if (reply.empty) throw new Exception("empty away-lease sample reply");
-    const verdict = reply.front.idup;
-    switch (verdict) {
-        case "unknown": return AwayLeaseState.unknown;
-        case "active": return AwayLeaseState.active;
-        case "idle": return AwayLeaseState.idle;
-        case "empty": return AwayLeaseState.empty;
-        default: throw new Exception("out-of-contract away-lease verdict: " ~ verdict);
-    }
+    return parseAwayLease(reply.front.idup);
 }
 
 /// Counted lease sample: the verdict plus the live member count backing
@@ -60,19 +64,9 @@ AwayLeaseSample sampleAwayLeaseCount(ref EngineContext ctx, string owner) {
     import std.string : indexOf;
     const space = row.indexOf(' ');
     if (space <= 0) throw new Exception("missing away-lease count");
-    const verdict = row[0 .. space];
     const live = row[space + 1 .. $].to!long;
     if (live < 0) throw new Exception("invalid away-lease count");
-    AwayLeaseSample sample;
-    switch (verdict) {
-        case "unknown": sample.lease = AwayLeaseState.unknown; break;
-        case "active": sample.lease = AwayLeaseState.active; break;
-        case "idle": sample.lease = AwayLeaseState.idle; break;
-        case "empty": sample.lease = AwayLeaseState.empty; break;
-        default: throw new Exception("out-of-contract away-lease verdict: " ~ verdict);
-    }
-    sample.live = live;
-    return sample;
+    return AwayLeaseSample(parseAwayLease(row[0 .. space]), live);
 }
 
 /// One writer per IRC connection: sample each distinct owner's lease once and
