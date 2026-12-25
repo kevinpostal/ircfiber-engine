@@ -3311,9 +3311,11 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                 settleTrial(exitRef(proxy), trialToken, EgressTrialOutcome.abort, "");
             throw e;
         } catch (RoutingPolicyBlockedException e) {
-            terminalDnsTcpOnly = false;
             if (trialToken.length)
                 settleTrial(exitRef(proxy), trialToken, EgressTrialOutcome.abort, "");
+            // No place will free up there: as if it had not been planned.
+            if (e.code == "exit_banned") continue;
+            terminalDnsTcpOnly = false;
             if (e.code == "exit_full") { capacityHit = true; continue; }
             if (e.code != "routing_policy_blocked") throw e;
             // Another explicitly permitted tier may remain. No route/health
@@ -4514,7 +4516,7 @@ Ircv3Check[] serverAddressChecks(RedisStorage redis) {
     request.address = "192.0.2.3";
     client("irc.dal.net", redis).reserveConnection(request, RouteKind.direct);
     checks ~= Ircv3Check("a 465 is a ban whatever it says: a day's pause, then never that address again",
-        pause > 86_000_000 && next == "exit_full");
+        pause > 86_000_000 && next == "exit_banned");
     ConnectionUsage closed;
     closed.publish(redis, sid, unixMsNow());
     const listed = parseJsonString(db.get(RedisKeys.egressLimits(sid)).idup)["rows"];
@@ -4531,6 +4533,18 @@ Ircv3Check[] serverAddressChecks(RedisStorage redis) {
     h.onDial = null;
     checks ~= Ircv3Check("wrong TLS settings are not held against the server",
         !allFailed(h.servers.ipv4) && !allFailed(h.servers.ipv6));
+
+    // A banned address stays closed for weeks. It must not look like a full one.
+    h.onDial = (MullvadProxy*) {
+        if (h.candidates[$ - 1].family == "ipv6") throw new RoutingPolicyBlockedException("exit_banned");
+        auto down = new DialFailedException("tcp", "All connection attempts failed");
+        down.terminalDnsTcp = true;
+        throw down;
+    };
+    foreach (_; dns[host]) h.connect(host, directOnly);
+    h.onDial = null;
+    checks ~= Ircv3Check("a server that is down is reported as down while one address is banned",
+        provenTerminalDnsTcp(h.failed));
     return checks;
 }
 
@@ -9160,9 +9174,9 @@ final class PersistentIRCClient {
                 break;
             } catch (Exception e) {
                 auto blocked = cast(RoutingPolicyBlockedException) e;
-                const full = blocked !is null && blocked.code == "exit_full";
+                const closed = blocked !is null && (blocked.code == "exit_full" || blocked.code == "exit_banned");
                 if (isRouteDialFailure(e)) noteServer(candidate.address, false);
-                else if (!full) throw e;
+                else if (!closed) throw e;
                 if (i + 1 == families.length) throw e;
             }
         }
@@ -10837,6 +10851,7 @@ final class PersistentIRCClient {
                 "Waiting for connection limits to become available. We’ll retry automatically.");
         }
         if (verdict == "full") throw new RoutingPolicyBlockedException("exit_full");
+        if (verdict == "banned") throw new RoutingPolicyBlockedException("exit_banned");
         if (verdict != "ok") throw new RoutingPolicyBlockedException("connection_limit",
             verdict == "duplicate" ? "Waiting for your existing connection to this IRC network to close."
             : "This IRC network refused new connections. We’ll retry after the pause.");
@@ -14025,7 +14040,8 @@ private void processEvents() {
         if (isSaslRequiredRefusal(text)) {
             if (!maintenanceActive()) applySaslGatePolicy(text);
         } else if (isBanError(text) || isConnectionLimit(text)
-                || banned && !isThrottleError(text) && ipv6ServerName(ircNetworkOf(config.host)).length)
+                || banned && !isThrottleError(text) && !isUsernameRefusal(text)
+                    && ipv6ServerName(ircNetworkOf(config.host)).length)
             applyBanPolicy(text);
         else if (!maintenanceActive() && isThrottleError(text)) throttledUntil = unixMsNow() + 300_000;
     }
