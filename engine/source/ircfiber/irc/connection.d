@@ -8672,10 +8672,11 @@ final class PersistentIRCClient {
         if (activeRoute == "ipv6")
             activeEgressLocationId = "ipv6:" ~ r.entry.localIp;
         else if (activeRoute == "direct") activeEgressLocationId = DIRECT_EGRESS_LABEL;
-        activeEgressFamily = s.egressFamily.length ? s.egressFamily : heldFamily();
         egressSlotLabel = activeEgressLabel;
         egressSlotHeld = activeEgressLabel.length > 0;
         if (egressSlotHeld) holdSlot(activeEgressLabel);
+        // May wait for DNS, so not before the slot is held in place.
+        activeEgressFamily = s.egressFamily.length ? s.egressFamily : heldFamily();
         countExit();
         adoptHeldLease();
         // A recovery trial in flight keeps its owner token: this engine

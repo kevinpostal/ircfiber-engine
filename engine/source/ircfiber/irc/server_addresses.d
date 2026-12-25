@@ -47,14 +47,14 @@ ServerAddresses serverAddresses(string host, string ipv6Name, Duration wait = 5.
 
 private struct Answer {
     string[] addresses;
-    MonoTime at;
+    /// Not asked again before this.
+    MonoTime until;
 }
 private Answer[string] answers;
 private bool[string] lookups;
-/// Set when DNS did not answer in time: dials don't wait for it again until then.
-private MonoTime silentUntil;
 
 /// An answer up to ten minutes old, a new one, or the old one if there is none.
+/// After waiting for DNS in vain, dials don't wait for that name again for 30 s.
 private const(string)[] addressesOf(string name, Duration wait) {
     import std.parallelism : task;
     name = canonicalHost(name);
@@ -64,23 +64,23 @@ private const(string)[] addressesOf(string name, Duration wait) {
         while (name in lookups && MonoTime.currTime - start < wait) sleep(10.msecs);
         return answers.get(name, Answer.init).addresses;
     }
-    const known = answers.get(name, Answer.init).addresses;
-    if (known.length && start - answers[name].at < 10.minutes || start < silentUntil) return known;
+    auto known = answers.get(name, Answer.init);
+    if (start < known.until) return known.addresses;
     lookups[name] = true;
     scope(exit) lookups.remove(name);
     auto lookup = task!resolve(name);
     lookup.executeInNewThread();
     while (!lookup.done) {
         if (MonoTime.currTime - start >= wait) {
-            silentUntil = MonoTime.currTime + 30.seconds;
+            answers[name] = Answer(known.addresses, MonoTime.currTime + 30.seconds);
             logWarn("No DNS answer for %s in %s, dialing without it", name, wait);
-            return known;
+            return known.addresses;
         }
         sleep(10.msecs);
     }
     auto found = lookup.yieldForce;
-    if (!found.length) return known;
-    answers[name] = Answer(found, start);
+    if (!found.length) return known.addresses;
+    answers[name] = Answer(found, start + 10.minutes);
     return found;
 }
 
@@ -111,7 +111,6 @@ version (ScriptedDns) {
     void forgetServers() {
         answers = null;
         servers = null;
-        silentUntil = MonoTime.init;
     }
 } else private string[] systemLookup(string name) {
     import std.socket : getAddressInfo, SocketType;
@@ -173,14 +172,20 @@ unittest {
     // An answer is used for ten minutes, and longer while DNS fails.
     scriptedDns = null;
     assert(serverAddresses("irc.a.example", "irc6.a.example") == a);
-    foreach (ref answer; answers) answer.at -= 11.minutes;
+    foreach (ref answer; answers) answer.until -= 10.minutes;
     assert(serverAddresses("irc.a.example", "irc6.a.example") == a);
-    // DNS that does not answer costs one wait, not one per dial.
+    // DNS that does not answer costs one wait per name, not one per dial, and
+    // no other name is dialed without its addresses because of it.
     scriptedDnsDelay = 300.msecs;
     const start = MonoTime.currTime;
-    assert(serverAddresses("irc.a.example", "irc6.a.example", 50.msecs) == a);
-    assert(serverAddresses("irc.new.example", "irc6.new.example", 50.msecs) == ServerAddresses.init);
-    assert(MonoTime.currTime - start < 200.msecs);
+    foreach (_; 0 .. 6) {
+        assert(serverAddresses("irc.a.example", "irc6.a.example", 20.msecs) == a);
+        assert(serverAddresses("irc.new.example", "irc6.new.example", 20.msecs) == ServerAddresses.init);
+    }
+    assert(MonoTime.currTime - start < 300.msecs);
+    scriptedDnsDelay = Duration.zero;
+    scriptedDns = ["irc.c.example": ["192.0.2.4"]];
+    assert(serverAddresses("irc.c.example", "irc6.c.example").families == ["ipv4"]);
 }
 
 @("server addresses: rotation keeps unreachable servers for last")
