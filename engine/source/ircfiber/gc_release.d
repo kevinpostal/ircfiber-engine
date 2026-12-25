@@ -1,6 +1,8 @@
 /**
- * Returns whole idle GC pools to the OS after an allocation burst, for the
- * engine and the connection holder.
+ * Keeps the GC heap in proportion to live data. `releaseIdleGcPools` returns
+ * whole idle GC pools to the OS after an allocation burst, for the engine and
+ * the connection holder. `collectOverdueGarbage` limits how much garbage the
+ * holder lets pile up between two collections.
  *
  * druntime keeps every pool it has mapped. After a burst (a relay backlog in
  * the holder, a roster or snapshot spike in the engine) the high-water heap
@@ -47,6 +49,57 @@ void releaseIdleGcPools(string component, ref long lastMs) {
     logJsonMap("info", component, "Returned idle GC pools", ["event": "gc_pools_released",
         "freeBytesBefore": before.freeSize.to!string, "freeBytesAfter": after.freeSize.to!string,
         "usedBytesAfter": after.usedSize.to!string]);
+}
+
+/// What a thread may allocate between two collections. Quiet hours stay far
+/// below it: druntime collects small blocks about twice a minute by itself.
+enum ulong GC_GARBAGE_LIMIT = 128UL * 1024 * 1024;
+
+/// Where the calling thread stood at the last collection.
+struct GarbageMark {
+    private ulong allocated;
+    private size_t collections;
+}
+
+/// Collects once the calling thread has allocated `GC_GARBAGE_LIMIT` since the
+/// last collection. Call it often, with the same `mark`.
+///
+/// druntime's own trigger for large blocks (over 2 KiB) cannot be relied on in
+/// a process that runs for days. It counts the pages those blocks use and
+/// collects when the count passes `heapSizeFactor` times its value after the
+/// previous collection. But `GC.free`, and a `GC.realloc` that moves or shrinks
+/// a block, return pages without lowering the count (still so in 2.113), and
+/// reading a request line does that. The holder collected after 150 MB of relay
+/// buffers in its first hour, and after 2.6 GB in its 21st.
+void collectOverdueGarbage(ref GarbageMark mark) nothrow {
+    import core.memory : GC;
+    const allocated = GC.allocatedInCurrentThread;
+    auto collections = GC.profileStats().numCollections;
+    if (collections == mark.collections) {
+        if (allocated - mark.allocated < GC_GARBAGE_LIMIT) return;
+        GC.collect();
+        ++collections;
+    }
+    mark = GarbageMark(allocated, collections);
+}
+
+unittest {
+    import core.memory : GC;
+    // Blocks freed by hand put off druntime's own collections; the limit must hold anyway.
+    foreach (_; 0 .. 8_192) GC.free(GC.malloc(1 << 20, GC.BlkAttr.NO_SCAN));
+    GC.collect();
+    GarbageMark mark;
+    collectOverdueGarbage(mark);
+    const before = GC.profileStats().numCollections;
+    ubyte[] garbage;
+    foreach (_; 0 .. GC_GARBAGE_LIMIT / 16_384 / 2) garbage = new ubyte[16_384];
+    collectOverdueGarbage(mark);
+    assert(GC.profileStats().numCollections == before, "half the limit is not worth a pause");
+    foreach (_; 0 .. GC_GARBAGE_LIMIT / 16_384) garbage = new ubyte[16_384];
+    collectOverdueGarbage(mark);
+    assert(GC.profileStats().numCollections == before + 1, "garbage past the limit is collected");
+    collectOverdueGarbage(mark);
+    assert(GC.profileStats().numCollections == before + 1, "a collection starts the count again");
 }
 
 unittest {
