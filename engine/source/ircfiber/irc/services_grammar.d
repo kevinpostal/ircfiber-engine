@@ -120,6 +120,41 @@ AnopeRelease anopeCandidateRelease(string versionText) @safe pure nothrow @nogc 
     return minor == '0' ? AnopeRelease.v2_0_20 : AnopeRelease.v2_1_pinned;
 }
 
+/// The services package behind a CTCP VERSION text, as far as its commands go.
+enum ServicesFamily : ubyte { unknown, anope20, anope21, atheme }
+
+ServicesFamily servicesFamily(string versionText) @safe pure nothrow @nogc {
+    final switch (anopeCandidateRelease(versionText)) {
+        case AnopeRelease.v2_0_20: return ServicesFamily.anope20;
+        case AnopeRelease.v2_1_pinned: return ServicesFamily.anope21;
+        case AnopeRelease.unknown: return isAthemeVersion(versionText) ? ServicesFamily.atheme : ServicesFamily.unknown;
+    }
+}
+
+/// Atheme puts its package name first: `atheme 7.2.12. <server> …` or `atheme-7.3.0-rc2 <server> …`.
+/// Networks run patched builds under their own version, so only the name counts.
+bool isAthemeVersion(string versionText) @safe pure nothrow @nogc {
+    string s = trimVersionWhitespace(versionText);
+    enum head = "VERSION ";
+    if (startsWithBytes(s, head)) s = trimVersionWhitespace(s[head.length .. $]);
+    enum name = "atheme";
+    if (s.length < name.length) return false;
+    foreach (i, char c; name) if ((s[i] | 0x20) != c) return false;
+    return s.length == name.length || s[name.length] == ' ' || s[name.length] == '-' || s[name.length] == '/';
+}
+
+@("services grammar: the VERSION text names the package")
+unittest {
+    assert(servicesFamily("atheme 7.2.12. services.example :abc [solanum] [enc:pbkdf2v2] Build Date: Dec 1 2026")
+        == ServicesFamily.atheme);
+    assert(servicesFamily("VERSION atheme-7.3.0-rc2 services.example :abc AHcjln [InspIRCd]") == ServicesFamily.atheme);
+    assert(servicesFamily("Atheme") == ServicesFamily.atheme);
+    assert(servicesFamily("Anope-2.1.28 (7ffb520) build #1") == ServicesFamily.anope21);
+    assert(servicesFamily("Anope-2.0.20 services.test") == ServicesFamily.anope20);
+    assert(servicesFamily("athemes 1") == ServicesFamily.unknown);
+    assert(servicesFamily("") == ServicesFamily.unknown);
+}
+
 /// Constructs the advertised family's decoder without inventing a VERSION.
 AnopeGrammar candidateAnopeGrammar(string versionText) {
     return new AnopeGrammar(anopeCandidateRelease(versionText));

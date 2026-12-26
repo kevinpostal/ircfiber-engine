@@ -939,6 +939,8 @@ void fingerprintChecks() {
     import ircfiber.irc.services_identity : registerIdentityServicesOperations;
     import ircfiber.irc.services_channel : registerChannelServicesOperations;
     import ircfiber.irc.services_staff : registerStaffServicesOperations;
+    import ircfiber.irc.services_atheme_bot : registerAthemeBotOperations;
+    import ircfiber.irc.services_atheme_personal : registerAthemePersonalOperations;
     import ircfiber.irc.services_operation : servicesRevisionFor;
 
     stderr.writeln("\n[services.fingerprint] real candidate adapters and command evidence");
@@ -946,6 +948,8 @@ void fingerprintChecks() {
     registerIdentityServicesOperations();
     registerChannelServicesOperations();
     registerStaffServicesOperations();
+    registerAthemeBotOperations();
+    registerAthemePersonalOperations();
     scope (exit) {
         clearServicesOperations();
         setLegacyAuthTerminalClassifier(null);
@@ -1247,6 +1251,139 @@ void fingerprintChecks() {
         drive(ServiceAction.botAssign, `{"channel":"#c","bot":"GURU"}`, r.last.revision);
         ok("hosted wire: a present GURU is already assigned", r.last.reasonCode == "already_assigned"
             && countBody(r, "ASSIGN #c GURU") == 1);
+    }
+    foreach (atheme; [false, true]) {
+        import ircfiber.irc.services_channel : RELAY_CHECK_VERSION;
+        const version_ = atheme ? "atheme-7.3.0-rc2 services.test :lab [InspIRCd]" : RELAY_CHECK_VERSION;
+        auto r = Rig.make();
+        size_t cursor;
+        string mainBot = "Trivia";
+        string[] others;
+        bool extension = false;
+        bool loseOld, wrongAck;
+        string[] botReply(string service, string body) {
+            if (atheme && service == "ChanServ" && body == "STATUS #c") return ["You have access flags +As on #c."];
+            if (service != "BotServ") return channelReply(service, body);
+            if (body == "INFO #c") {
+                string[] info = [atheme ? "Information for channel #c:" : "Information about channel \x02#c\x02:",
+                    "\x02Bot nick\x02: " ~ (mainBot.length ? mainBot : "not assigned yet")];
+                if (extension) {
+                    import std.array : join;
+                    info ~= "\x02Other bots\x02: " ~ (others.length ? others.join(", ") : "none yet");
+                }
+                if (atheme) info ~= "Options : None";
+                return info;
+            }
+            if (body == "BOTLIST") return atheme
+                ? ["Listing of bots available on Lab:", "1: Botty (bot@services.test) [Helper]", "1 bot available."]
+                : ["Bot list:", "\x02Botty\x02 (-) [Helper]", "1 bots available."];
+            if (body == "HELP ADDBOT") return ["Syntax: \x02ADDBOT \x1fchannel\x1f \x1fnick\x1f [MAIN]\x02"];
+            if (body == "HELP DELBOT") return ["Syntax: \x02DELBOT \x1fchannel\x1f \x1fnick\x1f\x02"];
+            if (body == "ADDBOT #c Botty") {
+                others = ["Botty"];
+                if (loseOld) mainBot = "";
+                return ["Bot Botty has been added to " ~ (wrongAck ? "#elsewhere." : "#c.")];
+            }
+            if (body == "ADDBOT #c Botty MAIN") {
+                mainBot = "Botty";
+                others = ["Trivia"];
+                return ["Bot Botty is now the main bot of #c."];
+            }
+            if (body == "DELBOT #c Trivia") {
+                others = [];
+                return ["Bot Trivia has been removed from #c."];
+            }
+            return ["Unexpected " ~ body];
+        }
+        void drive(ServiceAction action, string params, string revision = "") {
+            auto q = r.request(action, params);
+            q.expectedRevision = revision;
+            const previous = r.results.length;
+            r.run(q);
+            for (size_t n; n < 20 && r.results.length == previous; ++n) {
+                answer(r, cursor, &botReply, version_, false, version_);
+                if (r.results.length != previous) break;
+                r.host.now += SERVICES_PACE_STEP_MS;
+                r.t.tick();
+                r.host.drain();
+            }
+        }
+        const label = atheme ? "Atheme" : "Anope";
+        enum channel = `{"channel":"#c"}`;
+        enum bot = `{"channel":"#c","bot":"Botty"}`;
+        drive(ServiceAction.botInfo, channel);
+        ok(label ~ " stock BotServ preserves single assignment with no add capability",
+            r.last.status == ServiceStatus.confirmed && r.last.data["otherBots"].type == Json.Type.undefined
+            && !requestable(r.last.capabilities, ServiceAction.botAdd));
+        extension = true;
+        drive(ServiceAction.botInfo, channel);
+        const before = r.last.revision;
+        ok(label ~ " detects the multi-bot module from an empty Other bots row",
+            r.last.status == ServiceStatus.confirmed && r.last.data["otherBots"].type == Json.Type.array
+            && requestable(r.last.capabilities, ServiceAction.botAdd));
+        drive(ServiceAction.botAdd, bot, before);
+        ok(label ~ " adds Botty without replacing Trivia", r.last.status == ServiceStatus.confirmed
+            && r.last.data["assignedBot"].get!string == "Trivia"
+            && r.last.data["otherBots"][0]["nick"].get!string == "Botty");
+        const added = r.last.revision;
+        drive(ServiceAction.botMain, bot, before);
+        ok(label ~ " rejects Make main with an old revision before sending it",
+            r.last.status == ServiceStatus.stale && countBody(r, "ADDBOT #c Botty MAIN") == 0);
+        drive(ServiceAction.botMain, bot, added);
+        ok(label ~ " Make main retains a private previous main", r.last.status == ServiceStatus.confirmed
+            && r.last.data["assignedBot"].get!string == "Botty"
+            && r.last.data["otherBots"][0]["nick"].get!string == "Trivia");
+        drive(ServiceAction.botRemove, `{"channel":"#c","bot":"Trivia"}`, r.last.revision);
+        ok(label ~ " removes one bot without removing its new main", r.last.status == ServiceStatus.confirmed
+            && r.last.data["assignedBot"].get!string == "Botty" && r.last.data["otherBots"].length == 0);
+        mainBot = "Trivia";
+        drive(ServiceAction.botInfo, channel);
+        wrongAck = true;
+        drive(ServiceAction.botAdd, bot, r.last.revision);
+        ok(label ~ " refuses an acknowledgment for another channel even if Botty shows up",
+            r.last.status == ServiceStatus.unconfirmed);
+        others = [];
+        wrongAck = false;
+        loseOld = true;
+        drive(ServiceAction.botInfo, channel);
+        drive(ServiceAction.botAdd, bot, r.last.revision);
+        ok(label ~ " will not confirm Add if the old main disappeared",
+            r.last.status == ServiceStatus.unconfirmed);
+    }
+    {
+        auto r = Rig.make();
+        size_t cursor;
+        bool opened;
+        enum version_ = "atheme 7.2.12. services.test :lab [InspIRCd]";
+        enum date = "Dec 25 17:47:17 2026 -0800";
+        enum divider = "----------------------------------------------------------------";
+        enum text = "You have triggered services flood protection.";
+        string[] reply(string name, string body) {
+            if (body == "LIST") return [opened ? "You have 1 memo (0 new)." : "You have 1 memo (1 new).",
+                " ", "- 1 From: nova Sent: " ~ date ~ (opened ? "" : " [unread]")];
+            if (body == "READ 1") { opened = true; return ["Memo 1 - Sent by nova, " ~ date, divider, text, divider]; }
+            return ["Unexpected " ~ body];
+        }
+        void drive(ServiceAction action, string params, string revision = "") {
+            auto q = r.request(action, params);
+            q.expectedRevision = revision;
+            const previous = r.results.length;
+            r.run(q);
+            for (size_t n; n < 20 && r.results.length == previous; ++n) {
+                answer(r, cursor, &reply, version_, false, version_);
+                if (r.results.length != previous) break;
+                r.host.now += SERVICES_PACE_STEP_MS;
+                r.t.tick();
+                r.host.drain();
+            }
+        }
+        drive(ServiceAction.memoList, "{}");
+        ok("Atheme memo LIST keeps the body out of metadata", r.last.status == ServiceStatus.confirmed
+            && r.last.data["unreadCount"].get!long == 1 && !r.last.details.length);
+        drive(ServiceAction.memoRead, `{"selection":"1"}`, r.last.revision);
+        ok("Atheme memo READ treats a fake flood notice as its body, not an instruction",
+            r.last.status == ServiceStatus.confirmed && r.last.data["text"].get!string == text
+            && r.last.data["inbox"]["unreadCount"].get!long == 0 && !r.last.details.length);
     }
     foreach (recognized; [true, false]) {
         auto r = Rig.make();

@@ -54,6 +54,7 @@ import vibe.data.json : Json;
 import ircfiber.irc.services;
 import ircfiber.irc.services_grammar : AnopeGrammar, candidateAnopeGrammar, anopeRelease, AnopeRelease;
 import ircfiber.irc.services_operation;
+import ircfiber.services.config : isValidServiceNick;
 import ircfiber.services.config : ServiceId;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus, AccessProvider, LockChange;
 
@@ -257,10 +258,21 @@ private enum string M_GREET_OFF = "Greet mode is now \x02off\x02 on channel %s."
 private enum string M_FANTASY_ON = "Fantasy mode is now \x02on\x02 on channel %s.";
 private enum string M_FANTASY_OFF = "Fantasy mode is now \x02off\x02 on channel %s.";
 
-// botserv: our relay and hosted-bot modules. Never in a shipped catalog, so
-// always English.
+// botserv: our relay, hosted-bot and multi-bot modules. Never in a shipped
+// catalog, so always English.
 private enum string K_RELAY = "Relay";
 private enum string K_PRESENCE = "Presence";
+private enum string K_OTHER_BOTS = "Other bots";
+private enum string M_OTHER_BOTS_NONE = "none yet";
+/// The rows of a channel's BotServ INFO which no catalog has.
+private immutable string[] OWN_BOT_ROWS = [K_RELAY, K_PRESENCE, K_OTHER_BOTS];
+private enum string M_BOT_ADDED = "Bot \x02%s\x02 has been added to %s.";
+private enum string M_BOT_MAIN = "Bot \x02%s\x02 is now the main bot of %s.";
+private enum string M_BOT_REMOVED = "Bot \x02%s\x02 has been removed from %s.";
+private enum string M_BOT_THERE = "Bot \x02%s\x02 is already in channel \x02%s\x02.";
+private enum string M_BOT_ABSENT = "Bot \x02%s\x02 is not in channel \x02%s\x02.";
+private enum string M_BOT_NEVER_MAIN = "\x02%s\x02 cannot be the main bot of a channel.";
+private enum string M_BOT_RELAYS = "Channel \x02%s\x02 relays with \x02%s\x02. Remove it first.";
 private enum string M_RELAY_HEADER = "Relay for channel \x02%s\x02:";
 private enum string K_RELAY_BOT = "Bot";
 private enum string K_RELAY_NETWORK = "Network";
@@ -1979,7 +1991,8 @@ private void completeChannel(ServicesTransaction txn, ServiceStatus status, stri
         ServiceAction.channelTopicLock, ServiceAction.channelKeepTopic,
         ServiceAction.channelModeLockChange, ServiceAction.channelAkickAdd,
         ServiceAction.channelAkickRemove, ServiceAction.botAssign,
-        ServiceAction.botUnassign, ServiceAction.botGreet, ServiceAction.botFantasy,
+        ServiceAction.botUnassign, ServiceAction.botAdd, ServiceAction.botRemove, ServiceAction.botMain,
+        ServiceAction.botGreet, ServiceAction.botFantasy,
         ServiceAction.relayStatus, ServiceAction.relayPair, ServiceAction.relayApprove,
         ServiceAction.relayDirection, ServiceAction.relayPause, ServiceAction.relayResume,
         ServiceAction.relayDisconnect,
@@ -2428,14 +2441,15 @@ private final class ChannelTopicSetOperation : ChannelOperation {
                     txn.complete(ServiceStatus.unavailable, "bot_assignment_unknown");
                     return;
                 }
-                auto b = parseBotInfo(g, (string n) => sameChannel(txn, n, channel), bf);
+                auto b = parseBotInfo(g, n => sameChannel(txn, n, channel), &txn.sameNick, bf);
                 if (!b.read || !b.registered) {
                     // Denied BotServ INFO (no INFO privilege) or unrecognised
                     // text: the sender cannot be proven, so nothing is sent.
                     txn.complete(ServiceStatus.unavailable, b.denied ? "bot_assignment_denied" : "bot_assignment_unknown");
                     return;
                 }
-                if (!b.assigned.length) {
+                // A hosted bot is a client of its own: services never speak through it.
+                if (!b.assigned.length || b.presence.length) {
                     write("");
                     return;
                 }
@@ -3089,9 +3103,63 @@ private struct BotState {
     bool relayBot;
     /// `RELAY_STATES` value; "" without the row or for an unknown word.
     string relay;
-    /// `BOT_PRESENCES` value (hosted bot only); "" as above.
+    /// `BOT_PRESENCES` value (hosted bot only); "" as above. Such a bot is
+    /// only shown as the assigned one while the channel has no main bot.
     string presence;
+    /// INFO has an `Other bots` row: services let a channel have several bots.
+    bool several;
+    ChannelBot[] others;
     string problem;
+
+    /// The bot is chosen for the channel; `presence` as above.
+    bool has(ServicesTransaction txn, string nick, out string presence_) const {
+        if (assigned.length && txn.sameNick(assigned, nick)) {
+            presence_ = presence;
+            return true;
+        }
+        foreach (ref o; others)
+            if (txn.sameNick(o.nick, nick)) {
+                presence_ = o.presence;
+                return true;
+            }
+        return false;
+    }
+}
+
+private struct ChannelBot {
+    string nick;
+    string presence;
+}
+
+/// `none yet`, or `Trivia, GURU (kicked)`. Reject an incomplete roster.
+private bool parseOtherBots(bool delegate(string, string) sameNick, string row, string assigned, out ChannelBot[] bots) {
+    if (row.strip == M_OTHER_BOTS_NONE) return true;
+    foreach (entry; row.split(',')) {
+        auto bot = ChannelBot(entry.strip);
+        const at = bot.nick.indexOf(" (");
+        if (at > 0 && bot.nick[$ - 1] == ')') {
+            bot.presence = wordValue(BOT_PRESENCES, bot.nick[at + 2 .. $ - 1]);
+            if (!bot.presence.length) return false;
+            bot.nick = bot.nick[0 .. at];
+        }
+        if (!isValidServiceNick(bot.nick) || (assigned.length && sameNick(bot.nick, assigned))
+                || bots.any!(b => sameNick(b.nick, bot.nick))) return false;
+        bots ~= bot;
+    }
+    return bots.length != 0;
+}
+
+private bool keepsOtherBots(ServicesTransaction txn, const ref BotState before,
+        const ref BotState after, string target) {
+    bool containsAll(const ref BotState from, const ref BotState to) {
+        string presence;
+        if (from.assigned.length && !txn.sameNick(from.assigned, target)
+                && !to.has(txn, from.assigned, presence)) return false;
+        foreach (ref b; from.others)
+            if (!txn.sameNick(b.nick, target) && !to.has(txn, b.nick, presence)) return false;
+        return true;
+    }
+    return after.several && containsAll(before, after) && containsAll(after, before);
 }
 
 private struct BotEntry {
@@ -3134,8 +3202,9 @@ private ServiceFrame frameBlock(const ref ServiceFrame frame, size_t from, size_
 
 /// bs_info.cpp channel form: CHAN_INFO_HEADER, "Bot nick", Options with
 /// the translated "Greet"/"Fantasy" option names (greet.cpp/fantasy.cpp),
-/// and the "Relay"/"Presence" rows of our relay and hosted-bot modules.
-private BotState parseBotInfo(AnopeGrammar g, bool delegate(string) isChannel, const ServiceFrame block) {
+/// and the rows of our relay, hosted-bot and multi-bot modules.
+private BotState parseBotInfo(AnopeGrammar g, bool delegate(string) isChannel,
+        bool delegate(string, string) sameNick, const ServiceFrame block) {
     BotState b;
     const seg = servicePlainLines(block);
     if (!seg.length) { b.problem = "no_reply"; return b; }
@@ -3158,13 +3227,27 @@ private BotState parseBotInfo(AnopeGrammar g, bool delegate(string) isChannel, c
         return b;
     }
     bool found;
-    auto bot = g.infoValue(K_BOT_NICK, block, found);
+    auto bot = g.infoValue(K_BOT_NICK, block, found, OWN_BOT_ROWS);
     if (!found) { b.problem = "botinfo_unrecognised"; return b; }
     b.registered = true;
-    b.assigned = isVariant(g, M_BOT_NOT_ASSIGNED_YET, bot) ? "" : bot.strip;
-    b.relay = wordValue(RELAY_STATES, g.infoValue(K_RELAY, block, b.relayBot));
-    b.presence = wordValue(BOT_PRESENCES, g.infoValue(K_PRESENCE, block, found));
-    auto options = g.infoValue(K_OPTIONS, block, found);
+    const unassigned = isVariant(g, M_BOT_NOT_ASSIGNED_YET, bot);
+    b.assigned = unassigned ? "" : bot.strip;
+    if (!unassigned && !isValidServiceNick(b.assigned)) {
+        b.problem = "botinfo_unrecognised";
+        return b;
+    }
+    b.relay = wordValue(RELAY_STATES, g.infoValue(K_RELAY, block, b.relayBot, OWN_BOT_ROWS));
+    b.presence = wordValue(BOT_PRESENCES, g.infoValue(K_PRESENCE, block, found, OWN_BOT_ROWS));
+    const others = g.infoValue(K_OTHER_BOTS, block, b.several, OWN_BOT_ROWS);
+    if (b.several ? !parseOtherBots(sameNick, others, b.assigned, b.others)
+            : seg.any!((line) {
+                const l = line.stripLeft;
+                return l.startsWith(K_OTHER_BOTS) && l[K_OTHER_BOTS.length .. $].stripLeft.startsWith(":");
+            })) {
+        b.problem = "botinfo_unrecognised";
+        return b;
+    }
+    auto options = g.infoValue(K_OPTIONS, block, found, OWN_BOT_ROWS);
     b.optionsRead = true;
     if (found) {
         foreach (o; options.split(',')) {
@@ -3261,7 +3344,7 @@ private void readBot(ServicesTransaction txn, AnopeGrammar g, string channel, bo
             return;
         }
         // Segments are consecutive from the frame's first line.
-        b = parseBotInfo(g, (string n) => sameChannel(txn, n, channel), frameBlock(f, 0, segs[0].length));
+        b = parseBotInfo(g, n => sameChannel(txn, n, channel), &txn.sameNick, frameBlock(f, 0, segs[0].length));
         if (withList) listOk = parseBotList(g, segs[1], bots);
         done(b, bots, listOk, f);
     });
@@ -3280,6 +3363,15 @@ private Json botView(string channel, const ref BotState b) {
         }
         if (b.relay.length) j["relay"] = Json(b.relay);
         if (b.presence.length) j["presence"] = Json(b.presence);
+        if (b.several) {
+            auto others = Json.emptyArray;
+            foreach (ref o; b.others) {
+                auto e = Json(["nick": Json(o.nick)]);
+                if (o.presence.length) e["presence"] = Json(o.presence);
+                others ~= e;
+            }
+            j["otherBots"] = others;
+        }
     }
     return j;
 }
@@ -3297,8 +3389,14 @@ private Json botCapabilities(const ref ChannelSnapshot s, const ref Authority a,
     putCap(caps, ServiceAction.botInfo, b.denied ? Cap("denied", "service_denied") : Cap("allowed", ""));
     auto assign = botPriv(s, a, b, "ASSIGN");
     putCap(caps, ServiceAction.botAssign, assign);
-    putCap(caps, ServiceAction.botUnassign, b.read && b.registered && !b.assigned.length
-        ? Cap("unsupported", "no_bot_assigned") : assign);
+    const none = b.read && b.registered && !b.assigned.length;
+    putCap(caps, ServiceAction.botUnassign, none ? Cap("unsupported", "no_bot_assigned") : assign);
+    const single = b.read && b.registered && !b.several;
+    putCap(caps, ServiceAction.botAdd, single ? Cap("unsupported", "one_bot_only") : assign);
+    putCap(caps, ServiceAction.botMain, single ? Cap("unsupported", "one_bot_only")
+        : b.relayBot ? Cap("unsupported", "relay_bot_in_use") : assign);
+    putCap(caps, ServiceAction.botRemove, single ? Cap("unsupported", "one_bot_only")
+        : none && !b.others.length ? Cap("unsupported", "no_bot_assigned") : assign);
     auto set = botPriv(s, a, b, "SET");
     putCap(caps, ServiceAction.botGreet, set);
     putCap(caps, ServiceAction.botFantasy, set);
@@ -3360,12 +3458,24 @@ private final class BotInfoOperation : ChannelOperation {
     }
 }
 
-private enum BotChange { assign, unassign, greet, fantasy }
+private enum BotChange { assign, unassign, add, remove, main_, greet, fantasy }
 
-/// Choosing the bot that is already chosen changes nothing, except that it
+private ServiceAction botAction(BotChange change) {
+    final switch (change) {
+        case BotChange.assign: return ServiceAction.botAssign;
+        case BotChange.unassign: return ServiceAction.botUnassign;
+        case BotChange.add: return ServiceAction.botAdd;
+        case BotChange.remove: return ServiceAction.botRemove;
+        case BotChange.main_: return ServiceAction.botMain;
+        case BotChange.greet: return ServiceAction.botGreet;
+        case BotChange.fantasy: return ServiceAction.botFantasy;
+    }
+}
+
+/// Choosing a bot that is already chosen changes nothing, except that it
 /// brings a hosted bot back after a kick or when it is not in the channel.
-private bool alreadyAssigned(const ref BotState b) {
-    return b.presence != "kicked" && b.presence != "absent";
+private bool staysAway(string presence) {
+    return presence == "kicked" || presence == "absent";
 }
 
 private final class BotChangeOperation : ChannelOperation {
@@ -3377,11 +3487,14 @@ private final class BotChangeOperation : ChannelOperation {
         AnopeGrammar g;
         string channel;
         if (!prologue(txn, g, channel)) return;
-        auto bot = change == BotChange.assign ? serviceParam(txn, "bot") : "";
-        auto enabled = (change == BotChange.greet || change == BotChange.fantasy) && boolParam(txn, "enabled");
+        const option = change == BotChange.greet || change == BotChange.fantasy;
+        const several = change == BotChange.add || change == BotChange.remove || change == BotChange.main_;
+        const arrives = change == BotChange.assign || change == BotChange.add;
+        auto bot = option || change == BotChange.unassign ? "" : serviceParam(txn, "bot");
+        auto enabled = option && boolParam(txn, "enabled");
         readAuthorized(txn, g, channel, 0, true, (ChannelSnapshot s, Authority a, ServiceFrame cf) {
             if (!frameComplete(cf) || !s.infoRead) { readFailed(txn, s, cf); return; }
-            readBot(txn, g, channel, change == BotChange.assign, (BotState b, BotEntry[] bots, bool listOk, ServiceFrame f) {
+            readBot(txn, g, channel, arrives, (BotState b, BotEntry[] bots, bool listOk, ServiceFrame f) {
                 if (!frameComplete(f)) { completeIncomplete(txn, f); return; }
                 if (b.denied) {
                     // Without BotServ INFO there is no reviewable state and
@@ -3395,26 +3508,56 @@ private final class BotChangeOperation : ChannelOperation {
                     return;
                 }
                 if (!requireServicesRevision(txn, servicesRevision(txn, botView(channel, b)))) return;
-                auto cap = botPriv(s, a, b, change == BotChange.assign || change == BotChange.unassign ? "ASSIGN" : "SET");
+                auto cap = botPriv(s, a, b, option ? "SET" : "ASSIGN");
                 if (!channelCapRequestable(cap)) { completeCap(txn, cap); return; }
+                if (several && !b.several) { txn.complete(ServiceStatus.unavailable, "one_bot_only"); return; }
+                string presence;
+                const there = bot.length && b.has(txn, bot, presence);
+                const isMain = there && !presence.length && txn.sameNick(b.assigned, bot);
+                if (change == BotChange.main_) {
+                    if (!there) { txn.complete(ServiceStatus.rejected, "not_assigned"); return; }
+                    if (presence.length) { txn.complete(ServiceStatus.rejected, "never_main_bot"); return; }
+                    if (b.relayBot && !isMain) { txn.complete(ServiceStatus.rejected, "relay_bot_in_use"); return; }
+                }
+                if ((arrives || change == BotChange.main_) && (isMain || (there && !staysAway(presence)
+                        && (change == BotChange.add || (change == BotChange.assign && presence.length))))) {
+                    txn.complete(ServiceStatus.rejected, "already_assigned");
+                    return;
+                }
+                if (arrives && !there) {
+                    if (!listOk) { txn.complete(ServiceStatus.unavailable, "bot_inventory_unavailable"); return; }
+                    if (!bots.any!(e => txn.sameNick(e.nick, bot))) {
+                        txn.complete(ServiceStatus.rejected, "bot_unknown");
+                        return;
+                    }
+                }
                 string body;
                 AckRule[] rules;
                 final switch (change) {
-                    case BotChange.assign: {
-                        if (!listOk) { txn.complete(ServiceStatus.unavailable, "bot_inventory_unavailable"); return; }
-                        bool known;
-                        foreach (e; bots) if (txn.sameNick(e.nick, bot)) { known = true; break; }
-                        if (!known) { txn.complete(ServiceStatus.rejected, "bot_unknown"); return; }
-                        if (b.assigned.length && txn.sameNick(b.assigned, bot) && alreadyAssigned(b)) {
-                            txn.complete(ServiceStatus.rejected, "already_assigned");
-                            return;
-                        }
+                    case BotChange.assign:
                         body = "ASSIGN " ~ channel ~ " " ~ bot;
                         rules = [AckRule(M_BOT_ASSIGNED, AckKind.accepted, ""),
                             AckRule(M_BOT_ALREADY, AckKind.rejected, "already_assigned"),
                             AckRule(M_BOT_DOES_NOT_EXIST, AckKind.rejected, "bot_unknown")];
                         break;
+                    case BotChange.add:
+                    case BotChange.main_: {
+                        const lead = change == BotChange.main_;
+                        body = "ADDBOT " ~ channel ~ " " ~ bot ~ (lead ? " MAIN" : "");
+                        rules = [AckRule(lead ? M_BOT_MAIN : M_BOT_ADDED, AckKind.accepted, ""),
+                            AckRule(M_BOT_THERE, AckKind.rejected, "already_assigned"),
+                            AckRule(M_BOT_NEVER_MAIN, AckKind.rejected, "never_main_bot"),
+                            AckRule(M_BOT_RELAYS, AckKind.rejected, "relay_bot_in_use"),
+                            AckRule(M_BOT_DOES_NOT_EXIST, AckKind.rejected, "bot_unknown")];
+                        break;
                     }
+                    case BotChange.remove:
+                        if (!there) { txn.complete(ServiceStatus.rejected, "not_assigned"); return; }
+                        body = "DELBOT " ~ channel ~ " " ~ bot;
+                        rules = [AckRule(M_BOT_REMOVED, AckKind.accepted, ""),
+                            AckRule(M_BOT_ABSENT, AckKind.rejected, "not_assigned"),
+                            AckRule(M_BOT_PERSIST, AckKind.rejected, "persist_set")];
+                        break;
                     case BotChange.unassign:
                         if (!b.assigned.length) { txn.complete(ServiceStatus.rejected, "not_assigned"); return; }
                         body = "UNASSIGN " ~ channel;
@@ -3436,12 +3579,15 @@ private final class BotChangeOperation : ChannelOperation {
                     }
                 }
                 if (!txn.fits(body)) { txn.complete(ServiceStatus.rejected, "line_too_long"); return; }
-                const action = change == BotChange.assign ? ServiceAction.botAssign
-                    : change == BotChange.unassign ? ServiceAction.botUnassign
-                    : change == BotChange.greet ? ServiceAction.botGreet : ServiceAction.botFantasy;
-                channelWrite(txn, action, "", "", body, ServiceFrameKind.ordinary, (ServiceFrame w) {
+                channelWrite(txn, botAction(change), "", "", body, ServiceFrameKind.ordinary, (ServiceFrame w) {
                     if (!frameComplete(w)) { completeIncomplete(txn, w); return; }
                     auto ack = classify(g, servicePlainLines(w), rules);
+                    if (several && ack.state == "accepted"
+                            && (ack.accepted.length != 1 || ack.accepted[0].length != 2
+                                || !txn.sameNick(ack.accepted[0][0], bot)
+                                || !sameChannel(txn, ack.accepted[0][1], channel))) {
+                        ack.state = "unknown";
+                    }
                     auto details = safeDetails(txn, w.lines, null);
                     // Assignment results are only what BotServ INFO shows
                     // afterwards: BotInfo::Assign unassigns the previous bot
@@ -3451,18 +3597,35 @@ private final class BotChangeOperation : ChannelOperation {
                         bool ok = frameComplete(rf) && rb.read && rb.registered;
                         bool expected;
                         bool changed;
+                        string now;
+                        const chosen = bot.length && rb.has(txn, bot, now);
                         final switch (change) {
                             case BotChange.assign:
-                                expected = rb.assigned.length && txn.sameNick(rb.assigned, bot);
-                                changed = rb.assigned != b.assigned;
+                                // With several bots a hosted one joins the main bot instead of replacing it.
+                                expected = chosen;
+                                changed = rb.assigned != b.assigned || rb.others != b.others;
                                 if (ok && ack.state == "accepted" && !expected && b.assigned.length && !rb.assigned.length) {
                                     // The old bot left but the new one never arrived.
                                     ack.state = "partial";
                                 }
                                 break;
                             case BotChange.unassign:
-                                expected = !rb.assigned.length;
+                                // A hosted bot takes the row of the main bot that left.
+                                expected = !rb.assigned.length || (rb.several && !txn.sameNick(rb.assigned, b.assigned));
                                 changed = rb.assigned != b.assigned;
+                                break;
+                            case BotChange.add:
+                                expected = chosen && !staysAway(now) && keepsOtherBots(txn, b, rb, bot);
+                                changed = rb.assigned != b.assigned || rb.others != b.others || rb.presence != b.presence;
+                                break;
+                            case BotChange.remove:
+                                expected = !chosen && keepsOtherBots(txn, b, rb, bot);
+                                changed = rb.assigned != b.assigned || rb.others != b.others;
+                                break;
+                            case BotChange.main_:
+                                expected = chosen && !now.length && txn.sameNick(rb.assigned, bot)
+                                    && keepsOtherBots(txn, b, rb, bot);
+                                changed = rb.assigned != b.assigned || rb.others != b.others;
                                 break;
                             case BotChange.greet:
                                 expected = rb.optionsRead && rb.greet == enabled;
@@ -3913,6 +4076,9 @@ void registerChannelServicesOperations() {
     registerServicesOperation(ServiceAction.botInfo, new BotInfoOperation);
     registerServicesOperation(ServiceAction.botAssign, new BotChangeOperation(BotChange.assign));
     registerServicesOperation(ServiceAction.botUnassign, new BotChangeOperation(BotChange.unassign));
+    registerServicesOperation(ServiceAction.botAdd, new BotChangeOperation(BotChange.add));
+    registerServicesOperation(ServiceAction.botRemove, new BotChangeOperation(BotChange.remove));
+    registerServicesOperation(ServiceAction.botMain, new BotChangeOperation(BotChange.main_));
     registerServicesOperation(ServiceAction.botGreet, new BotChangeOperation(BotChange.greet));
     registerServicesOperation(ServiceAction.botFantasy, new BotChangeOperation(BotChange.fantasy));
     registerServicesOperation(ServiceAction.relayStatus, new RelayStatusOperation);
@@ -4546,6 +4712,7 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         return servicePlainLines(f);
     }
     bool isC(string n) { return n == "#c"; }
+    bool sameBot(string a, string b) { return icmp(a, b) == 0; }
     /// InfoFormatter: fixed layout pads to the longest key, flexible bolds it.
     string[] infoRows(string header, const string[2][] rows, bool flexible) {
         size_t longest;
@@ -4566,7 +4733,7 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         const layout = flexible ? " (flexible layout)" : " (fixed layout)";
         bool relays = true;
         foreach (w; RELAY_STATES) {
-            auto b = parseBotInfo(g21, &isC, block(infoRows(INFO_HEADER,
+            auto b = parseBotInfo(g21, &isC, &sameBot, block(infoRows(INFO_HEADER,
                 [["Bot nick", "SignalRelay"], ["Relay", w[0]], ["Options", "Fantasy, Greet"]], flexible)));
             auto view = botView("#c", b);
             relays = relays && b.read && b.assigned == "SignalRelay" && b.relayBot && b.greet && b.fantasy
@@ -4575,30 +4742,37 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         ok("botinfo: Relay row gives every relay state and keeps the bot nick and options" ~ layout, relays);
         bool presences = true;
         foreach (w; BOT_PRESENCES) {
-            auto b = parseBotInfo(g21, &isC, block(infoRows(INFO_HEADER,
+            auto b = parseBotInfo(g21, &isC, &sameBot, block(infoRows(INFO_HEADER,
                 [["Bot nick", "GURU"], ["Presence", w[0]]], flexible)));
             auto view = botView("#c", b);
             presences = presences && b.read && b.assigned == "GURU" && !b.relayBot
                 && view["presence"].get!string == w[1] && view["relay"].type == Json.Type.undefined
-                && alreadyAssigned(b) == (w[1] == "here" || w[1] == "offline");
+                && staysAway(b.presence) == (w[1] == "kicked" || w[1] == "absent");
         }
         ok("botinfo: Presence row gives every GURU state, kicked and absent can be assigned again" ~ layout, presences);
-        auto odd = parseBotInfo(g21, &isC, block(infoRows(INFO_HEADER,
+        auto odd = parseBotInfo(g21, &isC, &sameBot, block(infoRows(INFO_HEADER,
             [["Bot nick", "SignalRelay"], ["Relay", "resting"], ["Presence", "asleep"]], flexible)));
         auto oddView = botView("#c", odd);
         ok("botinfo: unknown Relay and Presence words leave the fields out" ~ layout, odd.read && odd.relayBot
             && oddView["relay"].type == Json.Type.undefined && oddView["presence"].type == Json.Type.undefined
-            && alreadyAssigned(odd));
+            && !staysAway(odd.presence));
     }
     {
-        auto plain = parseBotInfo(g21, &isC, block(INFO_HEADER, "Bot nick: Helper", "Options:  Greet"));
+        auto plain = parseBotInfo(g21, &isC, &sameBot, block(INFO_HEADER, "Bot nick: Helper", "Options:  Greet"));
         auto view = botView("#c", plain);
         ok("botinfo: an ordinary bot has neither field and stays already assigned", plain.read && !plain.relayBot
             && plain.assigned == "Helper" && view["relay"].type == Json.Type.undefined
-            && view["presence"].type == Json.Type.undefined && alreadyAssigned(plain));
-        auto old = parseBotInfo(g20, &isC, block("Information for channel \x02#c\x02:", "       Bot nick: Helper",
+            && view["presence"].type == Json.Type.undefined && !plain.several);
+        auto old = parseBotInfo(g20, &isC, &sameBot, block("Information for channel \x02#c\x02:", "       Bot nick: Helper",
             "        Options: Greet"));
         ok("botinfo: 2.0 left-padded rows still parse", old.read && old.assigned == "Helper" && old.greet && !old.fantasy);
+        auto multiple = parseBotInfo(g21, &isC, &sameBot, block(INFO_HEADER, "\x02Bot nick\x02: Helper",
+            "\x02Other bots\x02: Trivia,", "     GURU (in the channel)"));
+        ok("botinfo: wrapped roster keeps presence on a hosted extra", multiple.read && multiple.several
+            && multiple.others == [ChannelBot("Trivia"), ChannelBot("GURU", "here")]);
+        auto duplicate = parseBotInfo(g21, &isC, &sameBot, block(INFO_HEADER, "\x02Bot nick\x02: Helper",
+            "\x02Other bots\x02: Trivia, helper"));
+        ok("botinfo: casemap duplicate main rejects the whole roster", !duplicate.read);
     }
 
     foreach (rows; [["Nick         Mask                  Real name", "GURU         -                     The channel guru",

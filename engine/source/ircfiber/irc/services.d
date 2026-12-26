@@ -1,6 +1,6 @@
 /**
- * Actual-user IRC services transport (Anope NickServ, ChanServ, BotServ,
- * MemoServ, HostServ, OperServ, Global).
+ * Actual-user IRC services transport (NickServ, ChanServ, BotServ,
+ * MemoServ, HostServ, OperServ, Global) for Anope and Atheme.
  *
  * Every service operation runs over the network owner's own live IRC
  * connection, addressed to `ServiceNick@verified.services.server`, as that
@@ -56,7 +56,7 @@ import ircfiber.services.config : ServiceId, ServicesConfig, ServicesProvider, S
 import ircfiber.services.protocol : ServicesRequest, ServicesResult, ServiceAction, ServiceStatus,
     ServicesKeys, serviceFor, isAuthentication, permitsUnauthenticated, enforceServiceWireLimit;
 import ircfiber.services.privacy : serviceTarget, sensitiveServiceMessage;
-import ircfiber.irc.services_grammar : AnopeRelease, anopeCandidateRelease;
+import ircfiber.irc.services_grammar : ServicesFamily, servicesFamily;
 public import ircfiber.engine.session_snapshot : NativeQuietMarker;
 
 // ── Limits ─────────────────────────────────────────────────────────────────
@@ -101,15 +101,23 @@ enum string SERVICES_FENCE_PREFIX = "ifsvc";
 /// saturates the ledger: structured authentication then waits for a new
 /// socket rather than guess which verdict belonged to which request.
 enum size_t SERVICES_LEGACY_AUTH_MAX = 8;
+/// Atheme ignores a user for 30 s after `flood_msgs` (7) lines to its services
+/// within `flood_time` (10 s), and bans them at the third offence. These are the
+/// lines which may leave at once and the wait before each further one; the rest
+/// of its allowance is for what the person types.
+enum long SERVICES_PACE_BURST = 5;
+enum long SERVICES_PACE_STEP_MS = 1_600;
+/// How long nothing is sent after services said they ignore us.
+enum long SERVICES_FLOOD_IGNORE_MS = 35_000;
 /// Unresolved `+reply` lines one frame keeps while its own echo is pending.
 enum size_t SERVICES_FRAME_MAX_UNRESOLVED = 64;
 
-/// Pure classifier for UNTAGGED legacy-auth verdicts (Anope 2.0, no
+/// Pure classifier for UNTAGGED legacy-auth verdicts (Anope 2.0, Atheme, no
 /// echo-message, ircd aliases such as `ID <pass>`): given the NickServ
 /// endpoint's CTCP VERSION text ("" unknown) and one formatting-stripped
 /// NickServ→us line, true iff it is the terminal reply (acknowledgement or
-/// any refusal) of IDENTIFY/GROUP/RECOVER/GHOST/RELEASE/REGISTER/CONFIRM in
-/// any shipped locale. Supplied by the identity adapters; without it an
+/// any refusal) of a command `isLegacyAuthCommand` knows, in any shipped
+/// locale. Supplied by the identity adapters; without it an
 /// untagged legacy request stays pending until the socket is replaced.
 alias LegacyAuthTerminal = bool function(string versionText, string plainLine);
 
@@ -349,13 +357,21 @@ interface ServicesOperation {
     void run(ServicesTransaction txn);
 }
 
-private ServicesOperation[ServiceAction] gServicesOperations;
+private ServicesOperation[][ServiceAction] gServicesOperations;
 
-/// Registers the adapter for `action` (not `discover`, which is built in).
+/// Adds an adapter for `action` (not `discover`, which is built in). Each
+/// services package has its own; the newest one which supports the observed
+/// version runs.
 void registerServicesOperation(ServiceAction action, ServicesOperation op) {
     enforce(action != ServiceAction.discover, "discover is built into the transport");
     enforce(op !is null, "null services operation");
-    gServicesOperations[action] = op;
+    gServicesOperations[action] ~= op;
+}
+
+private ServicesOperation operationFor(ServiceAction action, const ref ServicesEndpoint endpoint) {
+    foreach_reverse (op; gServicesOperations.get(action, null))
+        if (op.supports(endpoint)) return op;
+    return null;
 }
 
 /// Removes every registered adapter (tests).
@@ -544,6 +560,11 @@ final class ServicesTransaction {
         });
     }
 
+    /// Something about the network which only changes when its services
+    /// restart (role templates, the commands it offers): kept for the epoch.
+    string[] serviceFact(string name) { return transport.facts.get(name, null); }
+    void rememberServiceFact(string name, string[] value) { transport.facts[name] = value; }
+
     /// Bounded formatting/control-free details. Credential operations omit
     /// raw replies entirely: Anope may wrap an echoed password/code across
     /// lines, where whole-string redaction cannot remove every fragment.
@@ -647,6 +668,9 @@ private struct ServiceSlot {
     ServicesTransaction txn;
     /// Late replies of a dead frame on this service stay private.
     LateQuarantine late;
+    /// The last frame's end fence came back and nothing was sent there since:
+    /// the service owes no reply.
+    bool heardOut;
 }
 
 private struct QueuedLine {
@@ -656,6 +680,8 @@ private struct QueuedLine {
     /// Owning transaction ("" for probes).
     ServicesTransaction txn;
     bool isBody;
+    /// Services server this line goes to; "" for one the ircd answers itself.
+    string server;
 }
 
 private struct WhoisProbe {
@@ -712,6 +738,12 @@ final class ServicesTransport {
     private string[] dedupOrder;
     private long[string] privateMsgids;
     private string[] privateMsgidOrder;
+    private string[][string] facts;
+    /// When the whole burst may leave again (see SERVICES_PACE_BURST).
+    private long paceFullAt;
+    private long floodedUntil;
+    /// Only the verified Atheme server uses the extra services flood budget.
+    private string pacedServer;
     private ServicesQuietMarker quiet;
     private NativeQuietMarker nativeQuiet;
     private ServicesRequest nativeRequest;
@@ -1167,8 +1199,8 @@ final class ServicesTransport {
             return;
         }
 
-        auto op = req.action in gServicesOperations;
-        if (op is null) return answer(ServiceStatus.unavailable, "adapter_unavailable");
+        if (req.action !in gServicesOperations) return answer(ServiceStatus.unavailable, "adapter_unavailable");
+        if (host.nowMs() < floodedUntil) return answer(ServiceStatus.unavailable, "services_flood");
         const service = serviceFor(req.action);
         auto slot = &slots[service];
         syncNativeSocket();
@@ -1190,12 +1222,12 @@ final class ServicesTransport {
         auto txn = new ServicesTransaction(this, req, service, epoch, actor, complete, capAt);
         slot.txn = txn;
         host.markerChanged();
-        auto operation = *op;
         resolveEndpoint(txn, service, cfg, (bool ok, string reason, ServicesEndpoint endpoint) {
             if (txn.finished) return;
             if (!ok) return txn.complete(ServiceStatus.unavailable, reason);
             txn.ep = endpoint;
-            if (!operation.supports(endpoint)) return txn.complete(ServiceStatus.unavailable, "version_unsupported");
+            auto operation = operationFor(txn.req.action, endpoint);
+            if (operation is null) return txn.complete(ServiceStatus.unavailable, "version_unsupported");
             try operation.run(txn);
             catch (Exception) {
                 txn.complete(txn.bodiesWritten ? ServiceStatus.unconfirmed : ServiceStatus.unavailable,
@@ -1244,6 +1276,16 @@ final class ServicesTransport {
         foreach (ref p; whoisProbes)
             foreach (n; splitTargets(nicks))
                 if (host.sameNick(n, p.nick)) p.shared_ = true;
+    }
+
+    /// A line from outside this transport is about to be written. Its replies
+    /// can arrive at any time, and services count it like ours.
+    void noteOutgoing(string line) {
+        if (!pacedServer.length) return;
+        foreach (id; lineServiceTargets(line, host.servicesConfig())) {
+            slots[id].heardOut = false;
+            chargePace(host.nowMs());
+        }
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────
@@ -1475,7 +1517,12 @@ final class ServicesTransport {
     void onConfigChanged() {
         invalidateCapabilities();
         cancelAll("config_changed");
-        foreach (ref s; slots) s.pin = PinState.unknown;
+        pacedServer = "";
+        facts = null;
+        foreach (ref s; slots) {
+            s.pin = PinState.unknown;
+            s.heardOut = false;
+        }
     }
 
     /// Authoritative own operator transition (MODE, 381 or 221).
@@ -1491,8 +1538,18 @@ final class ServicesTransport {
         foreach (ref s; slots) {
             auto txn = s.txn;
             if (txn is null) continue;
-            if (isAuthentication(txn.req.action)) {
-                if (auto f = txn.frameState) {
+            auto f = txn.frameState;
+            // Atheme SET ACCOUNTNAME logs the sessions out and back in
+            // before acknowledging the end fence. Only that dispatched write
+            // may collect the named transition instead of losing its review.
+            const renaming = f !is null && f.bodySent && f.spec.mutating
+                && txn.req.action == ServiceAction.accountSet
+                && servicesFamily(txn.ep.version_) == ServicesFamily.atheme
+                && txn.req.params["option"].get!string == "display"
+                && (actor.state == ServicesActorState.none || (actor.state == ServicesActorState.account
+                    && host.sameNick(actor.account, txn.req.params["value"].get!string)));
+            if (isAuthentication(txn.req.action) || renaming) {
+                if (f !is null) {
                     if (f.frame.accountChanges.length < SERVICES_FRAME_MAX_LINES
                             && retainFrameBytes(f, ServicesActor.sizeof + actor.account.length))
                         f.frame.accountChanges ~= actor;
@@ -1620,9 +1677,28 @@ final class ServicesTransport {
                     }
                 }
             }
+            if (mustWait(queue[0], now)) return "";
             return queue[0].line;
         }
         return "";
+    }
+
+    private bool mustWait(const ref QueuedLine line, long now) const {
+        return pacedServer.length && line.server.length && icmp(line.server, pacedServer) == 0
+            && (now < floodedUntil || now < paceFullAt - (SERVICES_PACE_BURST - 1) * SERVICES_PACE_STEP_MS);
+    }
+
+    /// How long the last of `lines` further lines to `server` waits for its turn.
+    private long paceDelay(string server, size_t lines, long now) const {
+        if (!pacedServer.length || icmp(server, pacedServer) != 0) return 0;
+        foreach (ref q; queue) if (q.server.length) ++lines;
+        const at = (paceFullAt > now ? paceFullAt : now)
+            + (cast(long) lines - SERVICES_PACE_BURST) * SERVICES_PACE_STEP_MS;
+        return at > now ? at - now : 0;
+    }
+
+    private void chargePace(long now) {
+        paceFullAt = (paceFullAt > now ? paceFullAt : now) + SERVICES_PACE_STEP_MS;
     }
 
     /// The line `nextWrite` returned was written to the socket.
@@ -1636,6 +1712,7 @@ final class ServicesTransport {
         if (!queue.length) return;
         auto q = queue[0];
         queue = queue[1 .. $];
+        if (q.server.length) chargePace(host.nowMs());
         if (q.isBody && q.txn !is null) {
             q.txn.bodiesWritten = true;
             if (auto f = q.txn.frameState) f.bodySent = true;
@@ -1693,6 +1770,16 @@ final class ServicesTransport {
         if (id == ServiceId.nickServ && host.isOwnNick(target)
                 && (slot.pin != PinState.verified || matchesEndpoint(ev, slot.endpoint)))
             observeLegacyAuthReply(ev, text, slot.endpoint);
+        if (host.isOwnNick(target) && slot.pin == PinState.verified && matchesEndpoint(ev, slot.endpoint)
+                && servicesFamily(slot.endpoint.version_) == ServicesFamily.atheme
+                && isFloodNotice(stripIrcFormatting(text))
+                // A memo can say anything.
+                && (slot.txn is null || slot.txn.req.action != ServiceAction.memoRead)) {
+            floodedUntil = host.nowMs() + SERVICES_FLOOD_IGNORE_MS;
+            // They dropped lines without a word, so nothing under way can still be told.
+            foreach (ref s; slots) if (s.txn !is null) cancelTransaction(s.txn, "services_flood");
+            return false;
+        }
         // Late private replies of a frame that timed out or was cancelled
         // after its command left, or of a previous engine's in-flight
         // transaction (holder marker): private until bounded expiry.
@@ -1811,12 +1898,16 @@ final class ServicesTransport {
     private void resetEpochState(string epoch) {
         invalidateCapabilities();
         stateEpoch = epoch;
+        facts = null;
+        paceFullAt = floodedUntil = 0;
+        pacedServer = "";
         foreach (ref s; slots) {
             s.pin = PinState.unknown;
             s.endpoint = ServicesEndpoint.init;
             s.authAmbiguous = false;
             // A new socket carries no late replies of the old one.
             s.late = LateQuarantine.init;
+            s.heardOut = false;
         }
         queue = null;
         // Fail outstanding probes so every waiter (a request still being
@@ -1866,6 +1957,13 @@ final class ServicesTransport {
             if (state == PinState.absent) return then(false, "service_absent", ServicesEndpoint.init);
             if (state != PinState.verified) return then(false, state == PinState.unpinned
                 ? "untrusted_endpoint" : "pin_mismatch", ServicesEndpoint.init);
+            // All Atheme services are one program: what one of them answered counts for the rest.
+            foreach (ref other; slots)
+                if (other.pin == PinState.verified && icmp(other.endpoint.server, w.server) == 0
+                        && servicesFamily(other.endpoint.version_) == ServicesFamily.atheme) {
+                    slots[id].endpoint.version_ = other.endpoint.version_;
+                    return then(true, "", slots[id].endpoint);
+                }
             const ep = slots[id].endpoint;
             requestVersion(ep, txn.capAt, (string version_) {
                 // Cache the version only for the same epoch and the very
@@ -1938,9 +2036,8 @@ final class ServicesTransport {
             foreach (body; spec.bodies)
                 if (body != "HELP" && !(body.length > 5 && body[0 .. 5] == "HELP "))
                     helpOnly = false;
-            const primary = anopeCandidateRelease(txn.ep.version_);
-            if (!helpOnly && (primary == AnopeRelease.unknown
-                    || anopeCandidateRelease(ep.version_) != primary))
+            const primary = servicesFamily(txn.ep.version_);
+            if (!helpOnly && (primary == ServicesFamily.unknown || servicesFamily(ep.version_) != primary))
                 return refuse("adapter_unavailable");
             startFrame(txn, ep, spec, done);
         });
@@ -2010,8 +2107,10 @@ final class ServicesTransport {
         }
         if (!affected) return;
         invalidateCapabilities();
+        facts = null;
         slots[id].pin = PinState.unknown;
         slots[id].endpoint = ServicesEndpoint.init;
+        slots[id].heardOut = false;
         if (auto txn = slots[id].txn) cancelTransaction(txn, "service_changed");
     }
 
@@ -2033,14 +2132,21 @@ final class ServicesTransport {
         f.startToken = fenceToken();
         f.endToken = fenceToken();
         f.deadlineMs = f.frame.dispatchedAtMs + (spec.kind == ServiceFrameKind.asyncAuth
-            ? SERVICES_ASYNC_DEADLINE_MS : SERVICES_ORDINARY_DEADLINE_MS);
+            ? SERVICES_ASYNC_DEADLINE_MS : SERVICES_ORDINARY_DEADLINE_MS)
+            + paceDelay(ep.server, spec.bodies.length + 2, f.frame.dispatchedAtMs);
         if (f.deadlineMs > txn.capAt) f.deadlineMs = txn.capAt;
         txn.frameState = f;
         string reason;
         if (!spec.bodies.length || spec.bodies.length > SERVICES_FRAME_MAX_BODIES) reason = "invalid_command";
         if (spec.mutating && spec.bodies.length != 1) reason = "invalid_command";
         foreach (b; spec.bodies) if (!fitsTo(ep, b)) reason = "invalid_command";
-        if (!reason.length && !enqueue(fenceLine(ep, f.startToken), txn, false, f.deadlineMs))
+        // Atheme counts every line it gets, so the start fence is saved when no
+        // older reply can arrive.
+        auto slot = &slots[ep.service];
+        const heardOut = slot.heardOut && servicesFamily(ep.version_) == ServicesFamily.atheme;
+        slot.heardOut = false;
+        if (!reason.length && !(heardOut ? openFrame(f)
+                : enqueue(fenceLine(ep, f.startToken), txn, false, f.deadlineMs, ep.server)))
             reason = "queue_full";
         if (reason.length) {
             closeFrame(f, ServiceFrameOutcome.unavailable, reason);
@@ -2064,10 +2170,22 @@ final class ServicesTransport {
         }
     }
 
-    private bool enqueue(string line, ServicesTransaction txn, bool isBody, long deadline) {
+    private bool enqueue(string line, ServicesTransaction txn, bool isBody, long deadline, string server) {
         if (queue.length >= SERVICES_QUEUE_MAX) return false;
-        queue ~= QueuedLine(line, stateEpoch, deadline, txn, isBody);
+        queue ~= QueuedLine(line, stateEpoch, deadline, txn, isBody, server);
         return true;
+    }
+
+    /// Everything after this point on the service belongs to the frame: its
+    /// commands and the end fence. False when the queue is full.
+    private bool openFrame(PendingFrame* f) {
+        f.frame.startFenced = true;
+        f.phase = FramePhase.collecting;
+        foreach (b; f.spec.bodies) {
+            if (!enqueue("PRIVMSG " ~ f.frame.target ~ " :" ~ b, f.txn, true, f.deadlineMs, f.ep.server)) return false;
+            f.unechoed ~= b;
+        }
+        return enqueue(fenceLine(f.ep, f.endToken), f.txn, false, f.deadlineMs, f.ep.server);
     }
 
     private void fenceObserved(ref IRCRawEvent ev, string token) {
@@ -2092,20 +2210,8 @@ final class ServicesTransport {
                 // Services answer in order: everything of an older frame on
                 // this service came before this fence.
                 slots[f.ep.service].late = LateQuarantine.init;
-                f.frame.startFenced = true;
-                f.phase = FramePhase.collecting;
-                foreach (b; f.spec.bodies) {
-                    if (!enqueue("PRIVMSG " ~ f.frame.target ~ " :" ~ b, txn, true, f.deadlineMs)) {
-                        closeFrame(f, ServiceFrameOutcome.unavailable, "queue_full");
-                        return;
-                    }
-                    f.unechoed ~= b;
-                }
-                if (!enqueue(fenceLine(f.ep, f.endToken), txn, false, f.deadlineMs)) {
-                    closeFrame(f, ServiceFrameOutcome.unavailable, "queue_full");
-                    return;
-                }
-                host.wake();
+                if (openFrame(f)) host.wake();
+                else closeFrame(f, ServiceFrameOutcome.unavailable, "queue_full");
             } else {
                 f.frame.endFenced = true;
                 if (f.spec.kind != ServiceFrameKind.ordinary && f.spec.terminal !is null) {
@@ -2212,9 +2318,11 @@ final class ServicesTransport {
         // Replies we could not place keep the frame from confirming anything.
         if (f.unresolved.length) f.frame.ambiguous = true;
         f.unresolved = null;
-        if (outcome == ServiceFrameOutcome.completed && !f.frame.truncated && !f.frame.ambiguous)
+        if (outcome == ServiceFrameOutcome.completed && !f.frame.truncated && !f.frame.ambiguous) {
             ++txn.framesCompleted;
-        else txn.frameIncomplete = true;
+            slots[f.ep.service].heardOut = f.spec.kind == ServiceFrameKind.ordinary
+                && servicesFamily(f.ep.version_) == ServicesFamily.atheme;
+        } else txn.frameIncomplete = true;
         if (outcome != ServiceFrameOutcome.completed) quarantineLate(f);
         // Drop this frame's unwritten lines (fences, bodies).
         QueuedLine[] keep;
@@ -2329,7 +2437,7 @@ final class ServicesTransport {
         p.deadlineMs = deadline;
         p.result.nick = nick;
         p.waiters ~= done;
-        if (!enqueue("WHOIS " ~ nick, null, false, deadline)) {
+        if (!enqueue("WHOIS " ~ nick, null, false, deadline, "")) {
             done(ServicesWhois.init);
             return;
         }
@@ -2400,9 +2508,10 @@ final class ServicesTransport {
                 p.waiters ~= done;
                 return;
             }
-        long deadline = host.nowMs() + SERVICES_VERSION_WAIT_MS;
+        const now = host.nowMs();
+        long deadline = now + SERVICES_VERSION_WAIT_MS + paceDelay(ep.server, 1, now);
         if (notAfter > 0 && deadline > notAfter) deadline = notAfter;
-        if (!enqueue("PRIVMSG " ~ ep.target() ~ " :\x01VERSION\x01", null, false, deadline)) {
+        if (!enqueue("PRIVMSG " ~ ep.target() ~ " :\x01VERSION\x01", null, false, deadline, ep.server)) {
             done("");
             return;
         }
@@ -2428,6 +2537,8 @@ final class ServicesTransport {
     private void finishVersion(size_t i, string version_) {
         auto probe = versionProbes[i];
         versionProbes = versionProbes[0 .. i] ~ versionProbes[i + 1 .. $];
+        if (servicesFamily(version_) == ServicesFamily.atheme)
+            pacedServer = probe.endpoint.server;
         foreach (w; probe.waiters) {
             try w(version_);
             catch (Exception) {}
@@ -2540,7 +2651,10 @@ final class ServicesTransport {
             queue = keep;
         }
         foreach (ref s; slots)
-            if (s.txn is txn) s.txn = null;
+            if (s.txn is txn) {
+                s.txn = null;
+                s.heardOut = false;
+            }
         remember(r);
         host.markerChanged();
         deliverSafely(txn.deliver, r);
@@ -2641,6 +2755,14 @@ bool peerAllowed(ServiceId primary, ServiceId peer) @safe pure nothrow @nogc {
         || (primary == ServiceId.chanServ && peer == ServiceId.botServ);
 }
 
+/// Atheme's own words when it starts or keeps ignoring a user (`flood_msgs`, OperServ IGNORE).
+private bool isFloodNotice(string plain) @safe pure nothrow @nogc {
+    foreach (start; ["You have triggered services flood protection.",
+            "You are on services ignore. You may not use any service."])
+        if (plain.length >= start.length && plain[0 .. start.length] == start) return true;
+    return false;
+}
+
 /// One line of NickServ text is an authentication command whose verdict
 /// can log this session in or out, or arrive asynchronously (formatting
 /// ignored, as services tokenise the raw body).
@@ -2657,7 +2779,7 @@ bool isLegacyAuthCommand(string text) @safe pure nothrow {
     foreach (k, c; plain[i .. j]) buf[k] = toUpper(c);
     switch (buf[0 .. j - i]) {
         case "IDENTIFY": case "ID": case "LOGIN": case "GROUP": case "RECOVER": case "GHOST":
-        case "RELEASE": case "REGISTER": case "CONFIRM":
+        case "RELEASE": case "REGISTER": case "CONFIRM": case "REGAIN": case "VERIFY":
             return true;
         default:
             return false;
