@@ -142,6 +142,11 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.botInfo: return servicesReadSyntax(ServiceReadSyntax.botInfo, v21);
         case ServiceAction.botAssign: return [syntax("ASSIGN", "channel nick")];
         case ServiceAction.botUnassign: return [syntax("UNASSIGN", "channel")];
+        // Our own Anope 2.1 module, as the relay below.
+        case ServiceAction.botAdd:
+        case ServiceAction.botMain:
+            return v21 ? [syntax("ADDBOT", "channel nick [MAIN]", ServiceSyntaxKind.literal)] : null;
+        case ServiceAction.botRemove: return v21 ? [syntax("DELBOT", "channel nick", ServiceSyntaxKind.literal)] : null;
         case ServiceAction.botGreet: return [syntax("SET GREET", "channel {ON|OFF}")];
         case ServiceAction.botFantasy: return [syntax("SET FANTASY", "channel {ON|OFF}")];
         // Our own Anope 2.1 module: none of these forms is in a shipped catalog.

@@ -16702,7 +16702,7 @@ private void processEvents() {
             noncriticalWriting = true;
             scope(exit) noncriticalWriting = false;
             try {
-                writeRaw(line);
+                writeRaw(line, AwaySource.manual, true);
                 chargeUserFlood(unixMsNow());
             }
             catch (Exception e) {
@@ -19030,8 +19030,10 @@ private void processEvents() {
         catch (Exception) {}
     }
 
-    private void writeRaw(string line, AwaySource source = AwaySource.manual) {
+    /// `fromServices`: the services transport's own line, which it already counted.
+    private void writeRaw(string line, AwaySource source = AwaySource.manual, bool fromServices = false) {
         if (isDalnet()) line = dalnetServiceLine(line);
+        if (!fromServices) services.noteOutgoing(line);
         // A popped paced read can fail before noteRawWrite starts its response
         // deadline. Retire it at the transport boundary on every failed write.
         scope (failure) forgetOptionalRead(line);
