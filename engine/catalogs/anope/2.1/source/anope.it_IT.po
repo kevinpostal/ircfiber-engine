@@ -2279,6 +2279,29 @@ msgstr ""
 "\n"
 "I flag disponibili sono:"
 
+#: modules/chanserv/cs_flags.cpp
+#, c-format
+msgid ""
+"%s is another way to modify the channel access list, similar to the XOP and ACCESS methods.\n"
+"\n"
+"The \002MODIFY\002 command allows you to modify the access list. If the mask is not already on the access list it is added, then the changes are applied. If the mask has no more flags, then the mask is removed from the access list. Additionally, you may use +* or -* to add or remove all flags, respectively. You are only able to modify the access list if you have the proper permission on the channel, and even then you can only give other people access to the equivalent of what your access is. The description can be set to * to clear the current description if you are updating an existing entry.\n"
+"\n"
+"The \002LIST\002 command allows you to list existing entries on the channel access list. If a mask is given, the mask is wildcard matched against all existing entries on the access list, and only those entries are returned. If a set of flags is given, only those on the access list with the specified flags are returned. The \002ALL\002 option allows listing entries from other access systems as well as flags.\n"
+"\n"
+"The \002CLEAR\002 command clears the channel access list. This requires channel founder access.\n"
+"\n"
+"The available flags are:"
+msgstr ""
+"%s è un altro modo per modificare la lista di accesso del canale, simile ai metodi XOP e ACCESS.\n"
+"\n"
+"Il comando \002MODIFY\002 ti permette di modificare la lista di accesso. Se la maschera non è già presente nella lista di accesso viene aggiunta, quindi vengono applicate le modifiche. Se alla maschera non rimane alcun flag, viene rimossa dalla lista di accesso. Inoltre, puoi usare +* o -* rispettivamente per aggiungere o rimuovere tutti i flag. Puoi modificare la lista di accesso solo se hai i permessi necessari sul canale e, anche in tal caso, puoi concedere ad altri soltanto un accesso equivalente al tuo. Se stai aggiornando una voce esistente, imposta la descrizione a * per cancellarla.\n"
+"\n"
+"Il comando \002LIST\002 ti permette di elencare le voci presenti nella lista di accesso. Se specifichi una maschera, questa viene confrontata, caratteri jolly inclusi, con tutte le voci della lista di accesso e vengono mostrate solo quelle corrispondenti. Se specifichi un insieme di flag, vengono mostrate solo le voci della lista di accesso che hanno quei flag. L'opzione \002ALL\002 permette di elencare, oltre ai flag, anche le voci degli altri sistemi di accesso.\n"
+"\n"
+"Il comando \002CLEAR\002 svuota la lista di accesso del canale. Richiede l'accesso da fondatore del canale.\n"
+"\n"
+"I flag disponibili sono:"
+
 #: modules/nickserv/ns_info.cpp
 #, c-format
 msgid "%s is currently online."

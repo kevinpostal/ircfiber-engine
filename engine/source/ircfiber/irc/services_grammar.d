@@ -10,8 +10,8 @@
  * the exact source message, per supported release:
  *
  *  - upstream Anope 2.0.20 (tag commit 12f1ebee), and
- *  - the managed fork 2.1.27-git (commit f6e46425, pinned in
- *    site/deploy/roles/ircd/files/Containerfile.anope).
+ *  - the Anope 2.1 decoder baseline (2.1.27-git, commit f6e46425), also
+ *    used for the managed 2.1.29 fork pinned in Containerfile.anope.
  *
  * The catalogs are the releases' own `language/anope.*.po`, compiled
  * unmodified with `msgfmt -c` exactly like Anope's build (fuzzy and
@@ -53,6 +53,7 @@ module ircfiber.irc.services_grammar;
 
 import std.algorithm : canFind;
 import std.array : split;
+import std.ascii : isDigit, toLower;
 import std.concurrency : initOnce;
 import std.exception : enforce;
 
@@ -65,7 +66,7 @@ enum AnopeRelease : ubyte {
     unknown,
     /// Upstream 2.0.20 (12f1ebee1c03c1a71ecb7f6c3a1d853f97625bea).
     v2_0_20,
-    /// Managed fork 2.1.27-git (f6e46425b6747e1b34ff939ca5e8d6028cd4dae3).
+    /// Anope 2.1 decoder (baseline: 2.1.27-git at f6e46425).
     v2_1_pinned
 }
 
@@ -75,6 +76,9 @@ enum string ANOPE_21_VERSION = "Anope-2.1.27-git";
 /// `VERSION_GIT` (7 hex) a build from a checked-out branch would append.
 enum string ANOPE_20_GIT = "12f1ebe";
 enum string ANOPE_21_GIT = "f6e4642";
+
+private enum string MANAGED_ANOPE_VERSION = "Anope-2.1.29";
+private enum string MANAGED_ANOPE_GIT = "1935155eafe8c3e9aec91f41f5b49cb33c044e92";
 
 /**
  * Classifies a pseudoclient's CTCP VERSION text.
@@ -88,9 +92,56 @@ AnopeRelease anopeRelease(string versionText) @safe pure nothrow @nogc {
     string s = trimSpaces(versionText);
     enum head = "VERSION ";
     if (s.length >= head.length && s[0 .. head.length] == head) s = trimSpaces(s[head.length .. $]);
-    if (releaseHead(s, ANOPE_21_VERSION, ANOPE_21_GIT)) return AnopeRelease.v2_1_pinned;
+    if (managedAnopeVersion(s) || releaseHead(s, ANOPE_21_VERSION, ANOPE_21_GIT))
+        return AnopeRelease.v2_1_pinned;
     if (releaseHead(s, ANOPE_20_VERSION, ANOPE_20_GIT)) return AnopeRelease.v2_0_20;
     return AnopeRelease.unknown;
+}
+
+/// Match the managed Linux build's CTCP reply (`bots.cpp` and `version.cpp`).
+private bool managedAnopeVersion(string s) @safe pure nothrow @nogc {
+    if (!startsWithBytes(s, MANAGED_ANOPE_VERSION)) return false;
+    s = s[MANAGED_ANOPE_VERSION.length .. $];
+    if (startsWithBytes(s, " (")) {
+        const close = findBytes(s, ")", 2);
+        if (close < 9 || close > MANAGED_ANOPE_GIT.length + 2) return false;
+        foreach (i, char c; s[2 .. close])
+            if (toLower(c) != MANAGED_ANOPE_GIT[i]) return false;
+        s = s[close + 1 .. $];
+    }
+    if (!s.length) return true;
+
+    enum build = " build #";
+    enum protocol = " -- InspIRCd 4+ -- enc_bcrypt";
+    if (s.length <= build.length + protocol.length
+            || !startsWithBytes(s, build) || !endsWithBytes(s, protocol)) return false;
+    s = s[build.length .. $ - protocol.length];
+    size_t digits;
+    while (digits < s.length && isDigit(s[digits])) ++digits;
+    if (!digits) return false;
+    s = s[digits .. $];
+
+    enum compiled = ", compiled ";
+    if (startsWithBytes(s, compiled)) {
+        // Debian builder dates are formatted as "%a %b %e %Y %T %Z".
+        enum shape = "Aaa Aaa _9 9999 99:99:99 UTC";
+        if (s.length < compiled.length + shape.length) return false;
+        foreach (i, mask; shape) {
+            const c = s[compiled.length + i];
+            if (!(mask == '9' ? isDigit(c) : mask == '_' ? c == ' ' || isDigit(c)
+                    : mask == 'A' ? c >= 'A' && c <= 'Z'
+                    : mask == 'a' ? c >= 'a' && c <= 'z' : c == mask)) return false;
+        }
+        s = s[compiled.length + shape.length .. $];
+    }
+    if (!s.length) return true;
+
+    enum flags = ", flags ";
+    if (s.length <= flags.length || !startsWithBytes(s, flags)) return false;
+    s = s[flags.length .. $];
+    foreach (flag; "DGR")
+        if (s.length && s[0] == flag) s = s[1 .. $];
+    return !s.length;
 }
 
 /// Selects a decoder family, not an exact source identity or capability.
@@ -1354,6 +1405,21 @@ version (ServicesWireHarness) {
             anopeRelease("Anope-2.1.27-git (f6e4642) build #3 -- inspircd -- enc_bcrypt") == AnopeRelease.v2_1_pinned);
         ok("grammar: other 2.1 commit is unknown",
             anopeRelease("Anope-2.1.27-git (deadbee) build #3 -- inspircd -- enc_bcrypt") == AnopeRelease.unknown);
+        enum wireSuffix = " build #1, compiled Sun Jan  3 2027 09:02:03 UTC, flags G -- InspIRCd 4+ -- enc_bcrypt";
+        foreach (valid; ["Anope-2.1.29", "VERSION Anope-2.1.29 (1935155)" ~ wireSuffix,
+                "Anope-2.1.29 (1935155EAFE8C3E9AEC91F41F5B49CB33C044E92) build #12, flags GR -- InspIRCd 4+ -- enc_bcrypt",
+                "Anope-2.1.29 build #1 -- InspIRCd 4+ -- enc_bcrypt"])
+            ok("grammar: accepts managed " ~ valid, anopeRelease(valid) == AnopeRelease.v2_1_pinned);
+        foreach (invalid; ["Anope-2.1.2", "Anope-2.1.28 (7ffb520)" ~ wireSuffix, "Anope-2.1.290" ~ wireSuffix,
+                "Anope-2.1.29-git" ~ wireSuffix, "Anope-2.1.29 (193515)" ~ wireSuffix,
+                "Anope-2.1.29 (1935156)" ~ wireSuffix,
+                "Anope-2.1.29 (1935155eafe8c3e9aec91f41f5b49cb33c044e920)" ~ wireSuffix,
+                "Anope-2.1.29 (1935155" ~ wireSuffix, "prefix Anope-2.1.29" ~ wireSuffix,
+                "Anope-2.1.29" ~ wireSuffix ~ "\r\nNOTICE", "Anope-2.1.29 (1935155) extra",
+                "Anope-2.1.29 build #1", "Anope-2.1.29 build #1, spoof -- InspIRCd 4+ -- enc_bcrypt",
+                "Anope-2.1.29 build #1 -- InspIRCd 3 -- enc_bcrypt",
+                "Anope-2.1.29 build #1 -- InspIRCd 4+ -- enc_sha256"])
+            ok("grammar: rejects managed lookalike " ~ invalid, anopeRelease(invalid) == AnopeRelease.unknown);
         ok("grammar: other releases are unknown",
             anopeRelease("Anope-2.0.21 x :y") == AnopeRelease.unknown
             && anopeRelease("Anope-2.0.200 x :y") == AnopeRelease.unknown
