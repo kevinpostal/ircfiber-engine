@@ -1,8 +1,8 @@
 Anope IRC Services message catalogs (data only)
 ===============================================
 
-This directory holds unmodified translation catalogs from Anope IRC Services
-and their compiled form. They are data that the IRC Fiber engine reads to
+This directory holds translation catalogs from Anope IRC Services and their
+compiled form. They are data that the IRC Fiber engine reads to
 recognise service replies in every shipped language
 (engine/source/ircfiber/irc/services_grammar.d embeds the .mo files and the
 English source template <version>/source/anope.en_US.po with D string
@@ -32,16 +32,23 @@ Provenance
                     https://github.com/anope/anope.git
                     tag 2.0.20, commit 12f1ebee1c03c1a71ecb7f6c3a1d853f97625bea
 
-The .po files are byte-for-byte copies (corresponding source). Every .mo file
-was produced from the .po beside it with the same command Anope's own build
-uses (language/CMakeLists.txt), which drops fuzzy and untranslated entries and
-keeps every plural form:
+The .po files are byte-for-byte copies except 2.1/source/anope.it_IT.po. That
+catalog includes IRC Fiber's complete Italian translation for the patched
+2.1.28 service sources at 7ffb520e8a37d3ca18ef470c31aaff0235b4e5c4
+(site/deploy/roles/ircd/files/anope.it_IT.po), plus older Italian keys retained
+for replies from older Anope 2.1 peers. Every .mo file was produced from the
+.po beside it with the same command Anope uses, which drops fuzzy and
+untranslated entries and keeps every plural form:
 
     msgfmt -c <version>/source/anope.<locale>.po -o <version>/anope.<locale>.mo
 
-Compiled with GNU gettext-tools msgfmt 1.0. To update, replace the .po files
-from the exact upstream commit, re-run the command for every locale, and
-update the checksums below and the locale lists in services_grammar.d.
+Compiled with GNU gettext-tools msgfmt 1.0. When updating Italian, mirror the
+current services translations and retain older keys not present there.
+Keep distinct reply labels distinct in Italian too (e.g. Nick and Nick
+riservati), since the engine refuses ambiguous reply matches. For other
+locales, replace the .po files from the exact upstream commit. Then
+recompile and update the checksums below and any changed locale lists in
+services_grammar.d.
 
 SHA-256 of the source catalogs
 ------------------------------
@@ -51,7 +58,7 @@ c3275ac4054bbd10f2252277c3c730c03e6224fd77733b63d407c61f6fcb0883  anope.de_DE.po
 71cdb50bffd25e04d6e5ec94862d90ee407f211af286f5759032c3a33038b678  anope.en_US.po
 2c42c7bbf90b8a99457d93f874700a458e0ff53ae716da51af77807f501b7f94  anope.es_ES.po
 ac1305bd1967f05fb846d3b7bf251994b8a74aa2f5ff25754ed4f5b504f428ae  anope.fr_FR.po
-a8c38d9074c0d892bb7cb37cb20b57b0d97b9bb3f739dc32e6830b17642e81d5  anope.it_IT.po
+8d78cfc21b9e742b3e4e00c6eaef753b3d989564cc96e06cf421aea27a042c0d  anope.it_IT.po
 3bce082498ee738a9c959a93e1ac1d8ecea87d52eef2adffdffb07f8ff292937  anope.nl_NL.po
 2c3d02cf74d2298ad896c6d767852a0de8d639562ec4fa878d4f0c5705aa6f58  anope.pl_PL.po
 fb51c2cdbc5df2c58c1598b946f8b249c18d0671be35086d1b90f2f492550b72  anope.pt_PT.po
