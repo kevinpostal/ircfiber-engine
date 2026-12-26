@@ -384,4 +384,4 @@ remain mandatory.
 
 You can read, run and change this engine under the [PolyForm Shield License 1.0.0](LICENSE.md). The license doesn't allow using it in a product that competes with IRC Fiber. To ask about anything else, [contact support](https://ircfiber.com/support).
 
-Third-party code keeps its own license, including the patched vibe.d packages in `patches/`.
+Third-party material keeps its own license: the patched vibe.d packages in `patches/` are MIT, and Anope's language files in [`engine/catalogs/anope/`](engine/catalogs/anope/SOURCE.txt) are GPL-2.
