@@ -229,6 +229,52 @@ void runIRCv3Tests() {
     }
 }
 
+void runSharedLineTests() {
+    import vibe.data.json : parseJsonString;
+
+    auto cfg = mkConfig();
+    auto other = mkConfig();
+    other.name = "Other \"network\"";
+    const raw = "@time=2026-12-25T00:18:34.000Z;msgid=old;msgid=art;bot "
+        ~ ":GURU!guru@guru.example PRIVMSG #support :\x0302,05▀";
+    auto first = parseIRCLinePublic(raw, cfg);
+    auto second = parseIRCLinePublic(raw.idup, other);
+    check!("shared channel line has distinct delivery identities")(
+        first.network == cfg.name && first.networkId == cfg.id.toString()
+        && second.network == other.name && second.networkId == other.id.toString()
+        && first.id.length && second.id.length && first.id != second.id);
+    auto expected = first;
+    expected.network = other.name;
+    expected.networkId = other.id.toString();
+    expected.id = second.id;
+    check!("shared channel line has the same body on both networks")(second == expected);
+    check!("last repeated tag wins; looking up an absent key does not insert it")(
+        first.getMsgid() == "art" && first.hasTag("bot")
+        && first.getTag("missing") == "" && !second.hasTag("missing"));
+
+    auto params = first.getParams();
+    params[0] = "#different";
+    check!("retargeting returned params does not change another copy")(
+        second.getParams() == ["#support", "\x0302,05▀"]);
+    check!("the same msgid on different wire bytes is not a parse hit")(
+        parseIRCLinePublic(raw ~ "!", other).text == "\x0302,05▀!");
+
+    first.eid = 100;
+    second.eid = 101;
+    first.addTag("from_mode", "@");
+    second.addTag("from_mode", "@");
+    check!("cached compact body keeps each delivery's escaped name, ids and eid")(
+        parseJsonString(first.toCompactText()) == first.toCompactJson()
+        && parseJsonString(second.toCompactText()) == second.toCompactJson());
+    second.addTag("from_mode", "+");
+    check!("session-specific author status stays with its delivery")(
+        parseJsonString(second.toCompactText())["fm"].get!string == "+"
+        && parseJsonString(first.toCompactText())["fm"].get!string == "@");
+    second.bncSession = "only-here";
+    check!("routed bouncer envelope keeps its session")(
+        parseJsonString(second.toCompactText()) == second.toCompactJson());
+}
+
 /// Runs the squashed numeric+ERROR parse test scenarios.
 void runSquashedErrorTests() {
     stderr.writeln("\n[SuperNets-pattern] squashed numeric+ERROR line");
@@ -596,6 +642,7 @@ int main() {
     runLineBoundTests();
     runRFC2812Tests();
     runIRCv3Tests();
+    runSharedLineTests();
     runSquashedErrorTests();
     runIsupportTests();
     runBatchTests();

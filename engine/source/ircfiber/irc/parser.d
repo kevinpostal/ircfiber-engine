@@ -22,8 +22,7 @@ import ircfiber.models.network : NetworkConfig;
 /// engine applies business logic on top (channel user lists, realname
 /// caching, msgid correlation, etc.).
 ///
-/// Pure function — no global state, no I/O. Safe to call from any
-/// fiber.
+/// Parsed wire data is independent of the receiving session.
 
 /// Extract the prefix symbols from an ISUPPORT PREFIX value.
 ///
@@ -135,7 +134,27 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
     import std.algorithm : filter, min;
     import std.array : array;
     import std.conv : to;
+    import std.uuid : randomUUID;
+    import vibe.data.json : Json;
     import ircfiber.logging : logJsonMap;
+
+    enum MAX_LINE_LEN = 8 * 1024;
+    enum MAX_TAGS_LEN = 8191; // the leading '@' and trailing space included
+    const wireLine = line;
+    struct CachedLine { string line; IRCRawEvent event; }
+    static CachedLine[256] cache;
+    CachedLine* slot;
+    // Only tagged lines can carry a msgid. Never retain over-limit input.
+    if (line.length && line[0] == '@' && line.length <= MAX_LINE_LEN + MAX_TAGS_LEN) {
+        slot = &cache[hashOf(line) % cache.length];
+        if (slot.line == line) {
+            auto event = slot.event;
+            event.network = config.name;
+            event.networkId = config.id.toString();
+            event.id = randomUUID().toString();
+            return event;
+        }
+    }
 
     IRCRawEvent event = IRCRawEvent(config.name, "");
     event.networkId = config.id.toString();
@@ -150,6 +169,7 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
     // dchar[] as UTF-8 (a `cast(string)` reinterpret would treat each
     // dchar's 32-bit code unit as raw bytes, corrupting the data).
     if (line.indexOf('\0') >= 0) {
+        slot = null;
         line = to!string(line.filter!(c => c != '\0').array);
     }
 
@@ -165,11 +185,10 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
     // Tags have a limit of their own and never use up the rest's: a server's
     // LINELEN (8192 on IRC Fiber's) is the line without them, so counting
     // them here would cut the end off every message that fills it.
-    enum MAX_LINE_LEN = 8 * 1024;
-    enum MAX_TAGS_LEN = 8191; // the leading '@' and trailing space included
     const tagsLen = line.startsWith("@") ? line.indexOf(' ') + 1 : 0;
     const limit = MAX_LINE_LEN + min(tagsLen, MAX_TAGS_LEN);
     if (line.length > limit) {
+        slot = null;
         logJsonMap("warn", "protocol",
             "IRC line exceeded defensive cap — truncating",
             [
@@ -193,16 +212,18 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
         if (space > 0) {
             auto tagStr = line[1 .. space];
             line        = line[space + 1 .. $];
+            auto tags = Json.emptyObject;
             foreach (tag; tagStr.split(";")) {
                 if (tag.length == 0) continue;
                 auto eq = tag.indexOf("=");
                 if (eq > 0) {
-                    event.addTag(tag[0 .. eq], unescapeTagValue(tag[eq + 1 .. $]));
+                    tags[tag[0 .. eq]] = unescapeTagValue(tag[eq + 1 .. $]);
                 } else {
                     // Valueless tag — record as present with empty value.
-                    event.addTag(tag, "");
+                    tags[tag] = "";
                 }
             }
+            event.tagsJson = tags.toString();
         } else {
             // Malformed tag block ("@" with no terminating space). Drop
             // the tag entirely and continue — better than throwing or
@@ -245,6 +266,7 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
     }
 
     auto parts = line.split(" ");
+    string[] params;
     if (parts.length > 0) {
         // Verbs are case-insensitive (RFC 2812 §2.3.1): fold post-parse
         // so every `switch (event.command)` sees one spelling. The scan
@@ -257,33 +279,28 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
         if (parts.length > 1) {
             // Runs of spaces are one separator on the wire, never empty
             // middle params.
-            string[] middles;
-            middles.reserve(parts.length - 1);
-            foreach (p; parts[1 .. $]) if (p.length) middles ~= p;
-            event.setParams(middles);
+            params.reserve(parts.length - 1 + event.hasTrailingParam);
+            foreach (p; parts[1 .. $]) if (p.length) params ~= p;
         }
     }
 
     if (event.hasTrailingParam) {
-        auto params = event.getParams();
         params ~= trailing;
-        event.setParams(params);
         event.text = trailing;
     }
+    if (params.length) event.setParams(params);
 
     // Display only ISUPPORT tokens: the recipient and any wire trailing
     // parameter are not tokens, regardless of the trailer's contents.
     // 105 shares the grammar for display but is never applied (it
     // describes another server; see the 105 case in processEvent).
     if (event.command == "005" || event.command == "105") {
-        auto p = event.getParams();
-        auto end = p.length;
+        auto end = params.length;
         if (event.hasTrailingParam && end > 0) --end;
-        event.text = end > 1 ? p[1 .. end].join(" ") : "";
+        event.text = end > 1 ? params[1 .. end].join(" ") : "";
     }
 
     // ── Channel derivation ───────────────────────────────────────────
-    auto params = event.getParams();
     if (params.length > 0 && params[0].startsWith("#")) {
         event.channel = params[0];
     }
@@ -312,6 +329,7 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
         }
     }
 
+    if (slot !is null && event.sharedLine()) *slot = CachedLine(wireLine, event);
     return event;
 }
 

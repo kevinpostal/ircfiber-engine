@@ -15959,21 +15959,6 @@ private void processEvents() {
             case "PRIVMSG":
                 if (handlePrivmsg(event)) return; // consumed; don't publish
                 maybeAutoreply(event);
-                // Non-CTCP channel-target PRIVMSGs only — query PRIVMSGs are
-                // skipped to avoid logging the content of every DM.
-                {
-                    auto mp = event.getParams();
-                    auto to = mp.length > 0 ? mp[0] : "";
-                    if (to.length > 0 && (to[0] == '#' || to[0] == '&')) {
-                        logJsonMap("debug", "protocol",
-                            "PRIVMSG",
-                            ["network": config.name,
-                             "from": event.nick,
-                             "to": to,
-                             "isQuery": "false",
-                             "event": "privmsg"]);
-                    }
-                }
                 break;
 
             // ── NOTICE ─────────────────────────────────────────────────────────

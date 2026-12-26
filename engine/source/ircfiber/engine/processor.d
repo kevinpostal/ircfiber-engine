@@ -766,7 +766,7 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
         // already-queued tail until the final processor barrier.
         if (!userIdStr.length && ctx.archiveControl !is null)
             userIdStr = ctx.archiveControl.movingOwner(event.networkId);
-        auto json = event.toCompactJson();
+        const compact = event.toCompactText();
         if (userIdStr.length > 0 && !publishOnly
                 && !isTransientServerLogPhase(event) && event.getTag("archive_gap").length == 0) {
             auto admission = ArchiveAdmission.unavailable;
@@ -779,7 +779,7 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
                 if (admittedOwner.length || pendingOwner.length)
                     admission = ctx.archiveSpool.tryAppend(serverId, event.networkId,
                         event.channel.length ? normalizeChannelName(event.channel) : "_server",
-                        event.eid, json.toString(), admittedOwner.length ? admittedOwner : pendingOwner,
+                        event.eid, compact, admittedOwner.length ? admittedOwner : pendingOwner,
                         pendingOwner.length != 0);
                 else ctx.archiveSpool.reportAdmissionUnavailable();
             }
@@ -787,11 +787,8 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
         }
 
         // Only the live/user-stream envelope gets publication fields.
-        json["y"] = "irc_event";
-        json["serverId"] = serverId;
-        auto msg = json.toString();
-
         if (userIdStr.length > 0) {
+            const msg = compact[0 .. $ - 1] ~ `,"y":"irc_event","serverId":` ~ Json(serverId).toString() ~ "}";
             if (publishOnly) ctx.redis.publish(RedisKeys.events(userIdStr), msg);
             else publishAndStream(ctx, userIdStr, msg);
         }
