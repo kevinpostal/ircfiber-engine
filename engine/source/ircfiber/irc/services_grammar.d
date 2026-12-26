@@ -1392,6 +1392,9 @@ version (ServicesWireHarness) {
 
         ok("grammar: translated ack captures its argument",
             g21.matches("Memo sent to \x02%s\x02.", "Memo wurde an bob versandt.", caps) && caps == ["bob"]);
+        ok("grammar: Italian SET LANGUAGE reply captures the selected language",
+            g21.matches("Language changed to \x02%s\x02.", "Lingua cambiata in \x02Italiano\x02.", caps)
+            && caps == ["Italiano"]);
         // de_DE marks its "Access for %s on %s:" msgstr fuzzy (a wrong
         // "access level changed" sentence): Anope never sends it.
         enum ACCESS_FOR = "Access for \x02%s\x02 on \x02%s\x02:";

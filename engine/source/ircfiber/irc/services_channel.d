@@ -4165,6 +4165,11 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
         BotEntry[] wrong;
         ok("botlist: count mismatch is not a complete inventory", !parseBotList(g21, ["Bot list:",
             "Nick  Mask  Real name", "Helper  h@s  Helper", "2 bots available."], wrong));
+        BotEntry[] italian;
+        ok("botlist: Italian table header is not counted as a bot",
+            parseBotList(g21, ["Lista dei bot disponibili:", "Nick  Maschera  Nome reale",
+                "Helper  h@s  Assistente", "Relay  r@s  Ponte", "2 bot disponibili."], italian)
+            && italian.length == 2 && italian[0].nick == "Helper" && italian[0].realName == "Assistente");
     }
 
     relayServicesChecks(ok, g21, g20);
