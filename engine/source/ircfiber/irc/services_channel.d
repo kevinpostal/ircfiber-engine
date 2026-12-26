@@ -258,13 +258,13 @@ private enum string M_GREET_OFF = "Greet mode is now \x02off\x02 on channel %s."
 private enum string M_FANTASY_ON = "Fantasy mode is now \x02on\x02 on channel %s.";
 private enum string M_FANTASY_OFF = "Fantasy mode is now \x02off\x02 on channel %s.";
 
-// botserv: our relay, hosted-bot and multi-bot modules. Never in a shipped
-// catalog, so always English.
+// botserv: our relay, hosted-bot and multi-bot modules. InfoFormatter translates
+// every key and value which is in the catalog, whichever module put it there.
 private enum string K_RELAY = "Relay";
 private enum string K_PRESENCE = "Presence";
 private enum string K_OTHER_BOTS = "Other bots";
 private enum string M_OTHER_BOTS_NONE = "none yet";
-/// The rows of a channel's BotServ INFO which no catalog has.
+/// The rows of a channel's BotServ INFO which upstream's catalogs do not have.
 private immutable string[] OWN_BOT_ROWS = [K_RELAY, K_PRESENCE, K_OTHER_BOTS];
 private enum string M_BOT_ADDED = "Bot \x02%s\x02 has been added to %s.";
 private enum string M_BOT_MAIN = "Bot \x02%s\x02 is now the main bot of %s.";
@@ -779,10 +779,18 @@ private bool flexibleRow(AnopeGrammar g, string tmpl, string line, out string[] 
     return g.v21 && g.matches(tmpl, line, caps);
 }
 
-/// First token of a fixed table's header row is the translated first column.
+/// A fixed table's header row starts with the translated title of its first
+/// column. On 2.1 a title may be several words or a word another message uses
+/// too: where the row stands says what it is, and two spaces end the title.
 private bool isHeaderRow(AnopeGrammar g, string firstColumn, string line) {
-    auto t = tokens(line);
-    return t.length && isVariant(g, firstColumn, t[0]);
+    if (!g.v21) {
+        auto t = tokens(line);
+        return t.length && isVariant(g, firstColumn, t[0]);
+    }
+    const l = line.stripLeft;
+    foreach (v; g.variants(firstColumn))
+        if (v.length && l.startsWith(v) && (l.length == v.length || l[v.length .. $].startsWith("  "))) return true;
+    return false;
 }
 
 // ── Body parsers ──────────────────────────────────────────────────────────
@@ -3132,13 +3140,14 @@ private struct ChannelBot {
 }
 
 /// `none yet`, or `Trivia, GURU (kicked)`. Reject an incomplete roster.
-private bool parseOtherBots(bool delegate(string, string) sameNick, string row, string assigned, out ChannelBot[] bots) {
-    if (row.strip == M_OTHER_BOTS_NONE) return true;
+private bool parseOtherBots(AnopeGrammar g, bool delegate(string, string) sameNick, string row, string assigned,
+        out ChannelBot[] bots) {
+    if (isVariant(g, M_OTHER_BOTS_NONE, row)) return true;
     foreach (entry; row.split(',')) {
         auto bot = ChannelBot(entry.strip);
         const at = bot.nick.indexOf(" (");
         if (at > 0 && bot.nick[$ - 1] == ')') {
-            bot.presence = wordValue(BOT_PRESENCES, bot.nick[at + 2 .. $ - 1]);
+            bot.presence = wordValue(g, BOT_PRESENCES, bot.nick[at + 2 .. $ - 1]);
             if (!bot.presence.length) return false;
             bot.nick = bot.nick[0 .. at];
         }
@@ -3185,9 +3194,11 @@ private bool isBotListNone(AnopeGrammar g, const string[] lines, size_t i, out s
     return multiLineAt(g, g.v21 ? M_BOTLIST_NONE_21 : M_BOTLIST_NONE_20, lines, i, used);
 }
 
-/// The browser's value for one service word, "" for an unknown word.
-private string wordValue(const string[2][] words, string text) {
+/// The browser's value for one service word in any language, "" for an unknown
+/// word.
+private string wordValue(AnopeGrammar g, const string[2][] words, string text) {
     foreach (w; words) if (w[0] == text) return w[1];
+    foreach (w; words) if (isVariant(g, w[0], text)) return w[1];
     return "";
 }
 
@@ -3236,10 +3247,10 @@ private BotState parseBotInfo(AnopeGrammar g, bool delegate(string) isChannel,
         b.problem = "botinfo_unrecognised";
         return b;
     }
-    b.relay = wordValue(RELAY_STATES, g.infoValue(K_RELAY, block, b.relayBot, OWN_BOT_ROWS));
-    b.presence = wordValue(BOT_PRESENCES, g.infoValue(K_PRESENCE, block, found, OWN_BOT_ROWS));
+    b.relay = wordValue(g, RELAY_STATES, g.infoValue(K_RELAY, block, b.relayBot, OWN_BOT_ROWS));
+    b.presence = wordValue(g, BOT_PRESENCES, g.infoValue(K_PRESENCE, block, found, OWN_BOT_ROWS));
     const others = g.infoValue(K_OTHER_BOTS, block, b.several, OWN_BOT_ROWS);
-    if (b.several ? !parseOtherBots(sameNick, others, b.assigned, b.others)
+    if (b.several ? !parseOtherBots(g, sameNick, others, b.assigned, b.others)
             : seg.any!((line) {
                 const l = line.stripLeft;
                 return l.startsWith(K_OTHER_BOTS) && l[K_OTHER_BOTS.length .. $].stripLeft.startsWith(":");
@@ -3748,10 +3759,10 @@ private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, c
         return found ? value.strip : "";
     }
     auto nick = row(K_RELAY_BOT);
-    r.network = wordValue(RELAY_NETWORKS, row(K_RELAY_NETWORK));
-    r.connection = wordValue(RELAY_CONNECTIONS, row(K_RELAY_CONNECTION));
-    r.state = wordValue(RELAY_STATES, row(K_RELAY_STATE));
-    auto replies = wordValue(RELAY_REPLIES, row(K_RELAY_REPLIES));
+    r.network = wordValue(g, RELAY_NETWORKS, row(K_RELAY_NETWORK));
+    r.connection = wordValue(g, RELAY_CONNECTIONS, row(K_RELAY_CONNECTION));
+    r.state = wordValue(g, RELAY_STATES, row(K_RELAY_STATE));
+    auto replies = wordValue(g, RELAY_REPLIES, row(K_RELAY_REPLIES));
     if (!nick.length || !r.network.length || !r.connection.length || !r.state.length || !replies.length) {
         r.problem = "relay_unrecognised";
         return;
@@ -3760,8 +3771,8 @@ private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, c
     r.replies = replies == "available";
     r.room = row(K_RELAY_ROOM);
     r.pairedBy = row(K_RELAY_PAIRED_BY);
-    r.direction = wordValue(RELAY_DIRECTIONS, row(K_RELAY_DIRECTION));
-    r.bothRequested = wordValue(RELAY_DIRECTIONS, row(K_RELAY_REQUESTED)) == "both";
+    r.direction = wordValue(g, RELAY_DIRECTIONS, row(K_RELAY_DIRECTION));
+    r.bothRequested = wordValue(g, RELAY_DIRECTIONS, row(K_RELAY_REQUESTED)) == "both";
     r.approvedThere = row(K_RELAY_APPROVED_THERE);
     r.approvedHere = row(K_RELAY_APPROVED_HERE);
     r.code = row(K_RELAY_CODE);
@@ -3778,7 +3789,7 @@ private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, c
     r.lastOut = parseUtc(row(K_RELAY_LAST_OUT));
     r.waitingKnown = parseCount(row(K_RELAY_WAITING), "", r.waiting);
     auto trouble = row(K_RELAY_PROBLEM);
-    auto known = wordValue(RELAY_PROBLEMS, trouble);
+    auto known = wordValue(g, RELAY_PROBLEMS, trouble);
     r.trouble = known.length ? known : trouble;
     r.read = true;
 }
@@ -4350,6 +4361,16 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
                 "Helper  h@s  Assistente", "Relay  r@s  Ponte", "2 bot disponibili."], italian)
             && italian.length == 2 && italian[0].nick == "Helper" && italian[0].realName == "Assistente");
     }
+    {
+        ok("ack: the FLAGS removal text is no ACCESS DEL acknowledgement",
+            classify(g21, ["bob removed from the #c access list."], accessDelRules("access")).state == "unknown");
+        // "Modalità" is also the title of another table.
+        ChannelSnapshot locks;
+        parseModeLocks(g21, ["Modalità bloccate per #c:", "Modalità  Parametro  Autore   Creato",
+            "+n           alice    Nov 06 2026", "+l    50     alice    Nov 06 2026"], locks);
+        ok("mode locks: a translated title shared with another table is still the header", locks.locksRead
+            && locks.locks.length == 2 && !locks.locks[0].param.length && locks.locks[1].param == "50");
+    }
 
     relayServicesChecks(ok, g21, g20);
 
@@ -4786,6 +4807,16 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         auto duplicate = parseBotInfo(g21, &isC, &sameBot, block(INFO_HEADER, "\x02Bot nick\x02: Helper",
             "\x02Other bots\x02: Trivia, helper"));
         ok("botinfo: casemap duplicate main rejects the whole roster", !duplicate.read);
+        // The roster row stays English among translated ones.
+        enum ITALIAN_HEADER = "Informazioni sul canale \x02#c\x02:";
+        auto italian = parseBotInfo(g21, &isC, &sameBot, block(ITALIAN_HEADER, "\x02Nickname del bot\x02: GURU",
+            "\x02Presenza\x02: espulso", "\x02Other bots\x02: Trivia,", "     Botty (in the channel)"));
+        ok("botinfo: translated rows keep the main bot, its presence and the roster", italian.read
+            && italian.assigned == "GURU" && italian.presence == "kicked" && italian.several
+            && italian.others == [ChannelBot("Trivia"), ChannelBot("Botty", "here")]);
+        auto unknownPresence = parseBotInfo(g21, &isC, &sameBot, block(ITALIAN_HEADER,
+            "\x02Nickname del bot\x02: Helper", "\x02Other bots\x02: GURU (altrove)"));
+        ok("botinfo: an unknown presence in the roster still rejects it among translated rows", !unknownPresence.read);
     }
 
     foreach (rows; [["Nick         Mask                  Real name", "GURU         -                     The channel guru",
@@ -4952,6 +4983,17 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
             ~ (flexible ? " (flexible layout)" : " (fixed layout)"), wrapped.read && v["pairedBy"].get!string == NAME
             && v["room"].get!string == "Night Owls" && v["direction"].get!string == "in"
             && v["approvedThere"].get!string == "Maya R.");
+    }
+    {
+        // InfoFormatter translates the values as well as the keys.
+        ok("botinfo: a translated Presence value keeps its meaning",
+            wordValue(g21, BOT_PRESENCES, "nel canale") == "here"
+            && wordValue(g21, BOT_PRESENCES, "non nel canale") == "absent"
+            && !wordValue(g21, BOT_PRESENCES, "altrove").length);
+        auto relay = status(infoRows("Relay del canale \x02#c\x02:", [["Bot", "SignalRelay"], ["Rete", "Signal"],
+            ["Connection", "non connesso"], ["Stato operativo", "on"], ["Replies", "available"]], true));
+        ok("relay status: a translated connection value keeps its meaning", relay.read
+            && relayView("#c", relay)["connection"].get!string == "disconnected");
     }
     ok("relay status: another channel's reply is refused",
         status(infoRows("Relay for channel \x02#d\x02:", ON, false)).problem == "relay_unrecognised");
