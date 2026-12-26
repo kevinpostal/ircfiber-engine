@@ -15824,8 +15824,14 @@ private void processEvents() {
             case "AWAY":
                 // event.text is the away message (empty = returned from away).
                 if (event.nick.length > 0) {
-                    if (event.text.length > 0) recordIdentity(away, event.nick, event.text);
-                    else removeIdentityKey(away, event.nick);
+                    if (event.text.length > 0) {
+                        // Some clients resend their AWAY every few seconds and
+                        // the server relays each one. The same message again is
+                        // no news, and would fill the history of every channel.
+                        if (auto current = identityCacheKey(away, event.nick) in away)
+                            if (*current == event.text) return;
+                        recordIdentity(away, event.nick, event.text);
+                    } else removeIdentityKey(away, event.nick);
                 }
                 foreach (chan, users; channelUsers) {
                     foreach (u; users) {
@@ -26267,7 +26273,7 @@ unittest {
 
 @("IRCv3 registry: away, WHOX, CHGHOST, ACCOUNT *, batches, ACK, RENAME, FAIL CHATHISTORY, CAP")
 unittest {
-    import std.algorithm : count, filter;
+    import std.algorithm : count, filter, map;
     import std.array : array;
     import std.typecons : tuple;
 
@@ -26303,6 +26309,16 @@ unittest {
     assert(("a" in awNick[0].getAway()) is null && awNick[0].getAway()["b"] == "lunch");
     auto awQuit = run([":a!u@h AWAY :lunch", ":a!u@h QUIT :x"]);
     assert(("a" in awQuit[0].getAway()) is null);
+    // A client resending the same AWAY is published once; a new message, the
+    // return and going away again after it are published.
+    {
+        auto t = make();
+        t[0].channelUsers["#c"] = ["a"];
+        foreach (l; [":a!u@h AWAY :lunch", ":a!u@h AWAY :lunch", ":a!u@h AWAY :dinner", ":a!u@h AWAY",
+                ":a!u@h AWAY :dinner"])
+            t[0].processLine(l);
+        assert(drain(t).filter!(e => e.command == "AWAY").map!(e => e.text).array == ["lunch", "dinner", "", "dinner"]);
+    }
 
     // Our own 306 keeps the message we set, not the server's text.
     {
