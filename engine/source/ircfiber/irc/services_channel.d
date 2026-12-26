@@ -264,8 +264,10 @@ private enum string K_RELAY = "Relay";
 private enum string K_PRESENCE = "Presence";
 private enum string K_OTHER_BOTS = "Other bots";
 private enum string M_OTHER_BOTS_NONE = "none yet";
-/// The rows of a channel's BotServ INFO which upstream's catalogs do not have.
-private immutable string[] OWN_BOT_ROWS = [K_RELAY, K_PRESENCE, K_OTHER_BOTS];
+/// The relay bot `ADDBOT … EXTRA` accepts; without the row services lack that form.
+private enum string K_EXTRA_RELAY = "Extra relay";
+/// Locally defined BotServ INFO rows, written as stable keys.
+private immutable string[] OWN_BOT_ROWS = [K_RELAY, K_PRESENCE, K_OTHER_BOTS, K_EXTRA_RELAY];
 private enum string M_BOT_ADDED = "Bot \x02%s\x02 has been added to %s.";
 private enum string M_BOT_MAIN = "Bot \x02%s\x02 is now the main bot of %s.";
 private enum string M_BOT_REMOVED = "Bot \x02%s\x02 has been removed from %s.";
@@ -3107,8 +3109,14 @@ private struct BotState {
     bool optionsRead;
     bool greet;
     bool fantasy;
-    /// INFO has a `Relay` row: the assigned bot is a relay.
+    /// INFO has a `Relay` row: one of the channel's bots is a relay.
     bool relayBot;
+    /// That bot: the extra relay when it is among `others`, else the main bot.
+    string relayNick;
+    /// The main bot is the relay, so it cannot be replaced as main.
+    bool mainRelays;
+    /// The relay bot services can add next to any main bot; "" = none.
+    string extraRelay;
     /// `RELAY_STATES` value; "" without the row or for an unknown word.
     string relay;
     /// `BOT_PRESENCES` value (hosted bot only); "" as above. Such a bot is
@@ -3137,6 +3145,11 @@ private struct BotState {
 private struct ChannelBot {
     string nick;
     string presence;
+}
+
+/// `bot` is an ordinary bot next to the main one, not a hosted client.
+private bool isExtraBot(bool delegate(string, string) sameNick, const ChannelBot[] others, string bot) {
+    return others.any!(o => !o.presence.length && sameNick(o.nick, bot));
 }
 
 /// `none yet`, or `Trivia, GURU (kicked)`. Reject an incomplete roster.
@@ -3249,14 +3262,33 @@ private BotState parseBotInfo(AnopeGrammar g, bool delegate(string) isChannel,
     }
     b.relay = wordValue(g, RELAY_STATES, g.infoValue(K_RELAY, block, b.relayBot, OWN_BOT_ROWS));
     b.presence = wordValue(g, BOT_PRESENCES, g.infoValue(K_PRESENCE, block, found, OWN_BOT_ROWS));
+    /// A row which is there but which `infoValue` refused.
+    bool unusable(string key) {
+        return seg.any!((line) {
+            const l = line.stripLeft;
+            return l.startsWith(key) && l[key.length .. $].stripLeft.startsWith(":");
+        });
+    }
     const others = g.infoValue(K_OTHER_BOTS, block, b.several, OWN_BOT_ROWS);
-    if (b.several ? !parseOtherBots(g, sameNick, others, b.assigned, b.others)
-            : seg.any!((line) {
-                const l = line.stripLeft;
-                return l.startsWith(K_OTHER_BOTS) && l[K_OTHER_BOTS.length .. $].stripLeft.startsWith(":");
-            })) {
+    if (b.several ? !parseOtherBots(g, sameNick, others, b.assigned, b.others) : unusable(K_OTHER_BOTS)) {
         b.problem = "botinfo_unrecognised";
         return b;
+    }
+    b.extraRelay = g.infoValue(K_EXTRA_RELAY, block, found, OWN_BOT_ROWS).strip;
+    if (found ? !b.several || !isValidServiceNick(b.extraRelay) : unusable(K_EXTRA_RELAY)) {
+        b.problem = "botinfo_unrecognised";
+        return b;
+    }
+    if (b.relayBot) {
+        if (b.extraRelay.length && isExtraBot(sameNick, b.others, b.extraRelay)) b.relayNick = b.extraRelay;
+        else if (b.assigned.length && !b.presence.length) {
+            b.relayNick = b.assigned;
+            b.mainRelays = true;
+        } else {
+            // A relay which no bot of the channel can be.
+            b.problem = "botinfo_unrecognised";
+            return b;
+        }
     }
     auto options = g.infoValue(K_OPTIONS, block, found, OWN_BOT_ROWS);
     b.optionsRead = true;
@@ -3373,6 +3405,8 @@ private Json botView(string channel, const ref BotState b) {
             j["fantasy"] = Json(b.fantasy);
         }
         if (b.relay.length) j["relay"] = Json(b.relay);
+        if (b.relayNick.length) j["relayBot"] = Json(b.relayNick);
+        if (b.extraRelay.length) j["extraRelay"] = Json(b.extraRelay);
         if (b.presence.length) j["presence"] = Json(b.presence);
         if (b.several) {
             auto others = Json.emptyArray;
@@ -3405,7 +3439,7 @@ private Json botCapabilities(const ref ChannelSnapshot s, const ref Authority a,
     const single = b.read && b.registered && !b.several;
     putCap(caps, ServiceAction.botAdd, single ? Cap("unsupported", "one_bot_only") : assign);
     putCap(caps, ServiceAction.botMain, single ? Cap("unsupported", "one_bot_only")
-        : b.relayBot ? Cap("unsupported", "relay_bot_in_use") : assign);
+        : b.mainRelays ? Cap("unsupported", "relay_bot_in_use") : assign);
     putCap(caps, ServiceAction.botRemove, single ? Cap("unsupported", "one_bot_only")
         : none && !b.others.length ? Cap("unsupported", "no_bot_assigned") : assign);
     auto set = botPriv(s, a, b, "SET");
@@ -3528,8 +3562,11 @@ private final class BotChangeOperation : ChannelOperation {
                 if (change == BotChange.main_) {
                     if (!there) { txn.complete(ServiceStatus.rejected, "not_assigned"); return; }
                     if (presence.length) { txn.complete(ServiceStatus.rejected, "never_main_bot"); return; }
-                    if (b.relayBot && !isMain) { txn.complete(ServiceStatus.rejected, "relay_bot_in_use"); return; }
+                    if (b.mainRelays && !isMain) { txn.complete(ServiceStatus.rejected, "relay_bot_in_use"); return; }
                 }
+                const extra = change == BotChange.add && b.extraRelay.length && txn.sameNick(b.extraRelay, bot);
+                // A channel has one relay.
+                if (extra && !there && b.relayBot) { txn.complete(ServiceStatus.rejected, "relay_bot_in_use"); return; }
                 if ((arrives || change == BotChange.main_) && (isMain || (there && !staysAway(presence)
                         && (change == BotChange.add || (change == BotChange.assign && presence.length))))) {
                     txn.complete(ServiceStatus.rejected, "already_assigned");
@@ -3549,12 +3586,14 @@ private final class BotChangeOperation : ChannelOperation {
                         body = "ASSIGN " ~ channel ~ " " ~ bot;
                         rules = [AckRule(M_BOT_ASSIGNED, AckKind.accepted, ""),
                             AckRule(M_BOT_ALREADY, AckKind.rejected, "already_assigned"),
+                            AckRule(M_BOT_RELAYS, AckKind.rejected, "relay_bot_in_use"),
                             AckRule(M_BOT_DOES_NOT_EXIST, AckKind.rejected, "bot_unknown")];
                         break;
                     case BotChange.add:
                     case BotChange.main_: {
                         const lead = change == BotChange.main_;
-                        body = "ADDBOT " ~ channel ~ " " ~ bot ~ (lead ? " MAIN" : "");
+                        // Without EXTRA services make a relay bot the main one.
+                        body = "ADDBOT " ~ channel ~ " " ~ (extra ? b.extraRelay ~ " EXTRA" : bot ~ (lead ? " MAIN" : ""));
                         rules = [AckRule(lead ? M_BOT_MAIN : M_BOT_ADDED, AckKind.accepted, ""),
                             AckRule(M_BOT_THERE, AckKind.rejected, "already_assigned"),
                             AckRule(M_BOT_NEVER_MAIN, AckKind.rejected, "never_main_bot"),
@@ -3627,6 +3666,8 @@ private final class BotChangeOperation : ChannelOperation {
                                 break;
                             case BotChange.add:
                                 expected = chosen && !staysAway(now) && keepsOtherBots(txn, b, rb, bot);
+                                if (extra) expected = expected && isExtraBot(&txn.sameNick, rb.others, bot)
+                                    && (b.assigned.length ? txn.sameNick(rb.assigned, b.assigned) : !rb.assigned.length);
                                 changed = rb.assigned != b.assigned || rb.others != b.others || rb.presence != b.presence;
                                 break;
                             case BotChange.remove:
@@ -3672,7 +3713,7 @@ private ServiceAction relayAction(RelayChange change) {
     }
 }
 
-/// `INFO #c` and, when a relay bot is assigned, `RELAY #c STATUS`.
+/// `INFO #c` and, when the channel has a relay bot, `RELAY #c STATUS`.
 private struct RelayState {
     BotState bot;
     /// Everything asked for was answered and understood.
@@ -3681,7 +3722,7 @@ private struct RelayState {
     bool denied;
     /// `HELP RELAY` did not prove the STATUS form, so it was never sent.
     Cap blocked;
-    /// Relay bot nick; "" = none assigned (only meaningful when `read`).
+    /// Relay bot nick, main or extra; "" = none (only meaningful when `read`).
     string nick;
     string network;
     string connection;
@@ -3810,8 +3851,14 @@ private void readRelay(ServicesTransaction txn, AnopeGrammar g, string channel,
         }
         void status() {
             txn.frame(readSpec(["RELAY " ~ channel ~ " STATUS"]), (ServiceFrame sf) {
-                if (frameComplete(sf))
+                if (frameComplete(sf)) {
                     parseRelayStatus(g, (string n) => sameChannel(txn, n, channel), sf, r);
+                    if (r.nick.length && !txn.sameNick(r.nick, b.relayNick)) {
+                        // Another relay than the one INFO showed.
+                        r.read = false;
+                        r.problem = "relay_unrecognised";
+                    }
+                }
                 done(r, sf);
             });
         }
@@ -4056,7 +4103,9 @@ private final class RelayChangeOperation : ChannelOperation {
                             : safeDetails(txn, w.lines, relaySecrets(change, ack, r, rb));
                         // A refusal changes nothing, and the other room can move
                         // the state at any time: a difference is not a partial write.
-                        completeWrite(txn, ack, ok, ok && relayShows(rb, change, both), false,
+                        // Another relay's state proves nothing about this one.
+                        completeWrite(txn, ack, ok,
+                            ok && txn.sameNick(r.nick, rb.nick) && relayShows(rb, change, both), false,
                             relayView(channel, rb), servicesRevision(txn, relayBasis(channel, rb)),
                             relayCapabilities(s, a, rb), details);
                     });
@@ -4814,9 +4863,66 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         ok("botinfo: translated rows keep the main bot, its presence and the roster", italian.read
             && italian.assigned == "GURU" && italian.presence == "kicked" && italian.several
             && italian.others == [ChannelBot("Trivia"), ChannelBot("Botty", "here")]);
+        auto localizedSignal = parseBotInfo(g21, &isC, &sameBot, block(ITALIAN_HEADER,
+            "\x02Nickname del bot\x02: FIBERSERV", "\x02Other bots\x02: SignalRelay, GURU (nel canale)",
+            "\x02Extra relay\x02: SignalRelay", "\x02Relay\x02: on"));
+        ok("botinfo: a translated roster keeps Signal separate from its main bot", localizedSignal.read
+            && localizedSignal.assigned == "FIBERSERV" && localizedSignal.relayNick == "SignalRelay"
+            && !localizedSignal.mainRelays
+            && localizedSignal.others == [ChannelBot("SignalRelay"), ChannelBot("GURU", "here")]);
         auto unknownPresence = parseBotInfo(g21, &isC, &sameBot, block(ITALIAN_HEADER,
             "\x02Nickname del bot\x02: Helper", "\x02Other bots\x02: GURU (altrove)"));
         ok("botinfo: an unknown presence in the roster still rejects it among translated rows", !unknownPresence.read);
+    }
+    foreach (flexible; [false, true]) {
+        const layout = flexible ? " (flexible layout)" : " (fixed layout)";
+        BotState info(const string[2][] rows...) {
+            return parseBotInfo(g21, &isC, &sameBot, block(infoRows(INFO_HEADER, rows, flexible)));
+        }
+        ChannelSnapshot reg;
+        reg.registered = reg.infoRead = true;
+        Authority founder;
+        founder.identified = founder.founder = true;
+        string mainReason(const BotState b) {
+            return botCapabilities(reg, founder, b)["botMain"]["reasonCode"].opt!string;
+        }
+        auto idle = info(["Bot nick", "FIBERSERV"], ["Other bots", "none yet"], ["Extra relay", "SignalRelay"],
+            ["Options", "Greet"]);
+        auto view = botView("#c", idle);
+        ok("botinfo: Extra relay is offered without a relay in the channel" ~ layout, idle.read && idle.greet
+            && !idle.relayBot && !idle.others.length && view["extraRelay"].get!string == "SignalRelay"
+            && view["relayBot"].type == Json.Type.undefined && view["relay"].type == Json.Type.undefined);
+        auto without = info(["Bot nick", "FIBERSERV"], ["Other bots", "none yet"], ["Options", "Greet"]);
+        ok("botinfo: Extra relay is part of what is reviewed" ~ layout, without.read
+            && botView("#c", without)["extraRelay"].type == Json.Type.undefined && botView("#c", without) != view);
+        foreach (main_; ["FIBERSERV", "not assigned yet"]) {
+            auto active = info(["Bot nick", main_], ["Other bots", "Trivia, signalrelay"], ["Relay", "on"],
+                ["Extra relay", "SignalRelay"]);
+            view = botView("#c", active);
+            ok("botinfo: an extra relay is the relay and leaves the main place free, main " ~ main_ ~ layout,
+                active.read && view["relay"].get!string == "on" && view["relayBot"].get!string == "SignalRelay"
+                && active.assigned == (main_ == "FIBERSERV" ? main_ : "") && mainReason(active) != "relay_bot_in_use");
+        }
+        foreach (offered; ["SignalRelay", "DiscordRelay"]) {
+            auto legacy = info(["Bot nick", "DiscordRelay"], ["Other bots", "Trivia"], ["Relay", "on"],
+                ["Extra relay", offered]);
+            ok("botinfo: a relay as the main bot keeps its place, extra " ~ offered ~ layout, legacy.read
+                && botView("#c", legacy)["relayBot"].get!string == "DiscordRelay"
+                && mainReason(legacy) == "relay_bot_in_use");
+        }
+        bool refused = true;
+        foreach (bad; ["", "Signal Relay", "SignalRelay, DiscordRelay", "SignalRelay (offline)", "#c"])
+            refused = refused && !info(["Bot nick", "FIBERSERV"], ["Other bots", "SignalRelay"], ["Relay", "on"],
+                ["Extra relay", bad]).read;
+        ok("botinfo: an unusable Extra relay never makes the main bot the relay" ~ layout, refused
+            && !info(["Bot nick", "FIBERSERV"], ["Other bots", "SignalRelay"], ["Extra relay", "SignalRelay"],
+                ["Extra relay", "SignalRelay"]).read
+            && !info(["Bot nick", "FIBERSERV"], ["Extra relay", "SignalRelay"]).read);
+        ok("botinfo: a Relay row which no bot can own is refused" ~ layout,
+            !info(["Bot nick", "not assigned yet"], ["Other bots", "Trivia"], ["Relay", "on"],
+                ["Extra relay", "SignalRelay"]).read
+            && !info(["Bot nick", "GURU"], ["Presence", "in the channel"], ["Other bots", "SignalRelay (offline)"],
+                ["Relay", "on"], ["Extra relay", "SignalRelay"]).read);
     }
 
     foreach (rows; [["Nick         Mask                  Real name", "GURU         -                     The channel guru",

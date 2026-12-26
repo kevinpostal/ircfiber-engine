@@ -146,7 +146,8 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         // Our own Anope 2.1 module, as the relay below.
         case ServiceAction.botAdd:
         case ServiceAction.botMain:
-            return v21 ? [syntax("ADDBOT", "channel nick [MAIN]", ServiceSyntaxKind.literal)] : null;
+            return v21 ? [syntax("ADDBOT", "channel nick [MAIN]", ServiceSyntaxKind.literal),
+                syntax("ADDBOT", "channel nick [MAIN | EXTRA]", ServiceSyntaxKind.literal)] : null;
         case ServiceAction.botRemove: return v21 ? [syntax("DELBOT", "channel nick", ServiceSyntaxKind.literal)] : null;
         case ServiceAction.botGreet: return [syntax("SET GREET", "channel {ON|OFF}")];
         case ServiceAction.botFantasy: return [syntax("SET FANTASY", "channel {ON|OFF}")];

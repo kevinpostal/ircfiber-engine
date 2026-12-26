@@ -1350,6 +1350,203 @@ void fingerprintChecks() {
         ok(label ~ " will not confirm Add if the old main disappeared",
             r.last.status == ServiceStatus.unconfirmed);
     }
+    // ── SignalRelay next to an independent main bot ──
+    {
+        import ircfiber.irc.services_channel : RELAY_CHECK_VERSION;
+        import std.algorithm : filter;
+        import std.array : array, join;
+
+        auto r = Rig.make();
+        size_t cursor;
+        string mainBot = "FIBERSERV";
+        string[] others;
+        string relayState;
+        string offered = "SignalRelay";
+        string statusBot = "SignalRelay";
+        string[] extraReply;
+        bool promotes;
+        bool swaps;
+        // A plain ADDBOT keeps the nick as it was asked for.
+        enum PLAIN = "ADDBOT #c signalrelay";
+        string[] botReply(string service, string body) {
+            if (service != "BotServ") return channelReply(service, body);
+            if (body == "INFO #c") {
+                string[] info = ["Information about channel \x02#c\x02:",
+                    "\x02Bot nick\x02: " ~ (mainBot.length ? mainBot : "not assigned yet")];
+                if (relayState.length) info ~= "\x02Relay\x02: " ~ relayState;
+                info ~= "\x02Other bots\x02: " ~ (others.length ? others.join(", ") : "none yet");
+                if (offered.length) info ~= "\x02Extra relay\x02: " ~ offered;
+                return info;
+            }
+            if (body == "BOTLIST") return ["Bot list:", "\x02FIBERSERV\x02 (-) [Main]", "\x02SignalRelay\x02 (-) [Signal]",
+                "\x02Trivia\x02 (-) [Quiz]", "3 bots available."];
+            if (body == "HELP ADDBOT") return ["Syntax: \x02ADDBOT \x1fchannel\x1f \x1fnick\x1f [MAIN | EXTRA]\x02"];
+            if (body == "HELP DELBOT") return ["Syntax: \x02DELBOT \x1fchannel\x1f \x1fnick\x1f\x02"];
+            if (body == "HELP RELAY") return ["Syntax: \x02RELAY \x1Fchannel\x1F PAIR [IN | BOTH]\x02",
+                "        \x02RELAY \x1Fchannel\x1F STATUS\x02"];
+            if (body == "ADDBOT #c SignalRelay EXTRA") {
+                if (extraReply.length) return extraReply;
+                if (promotes) {
+                    if (mainBot.length) others ~= mainBot;
+                    mainBot = "SignalRelay";
+                } else others ~= "SignalRelay";
+                relayState = "not linked";
+                return ["Bot \x02SignalRelay\x02 has been added to #c."];
+            }
+            if (body == PLAIN) {
+                others ~= mainBot;
+                mainBot = "SignalRelay";
+                relayState = "not linked";
+                return ["Bot \x02SignalRelay\x02 has been added to #c."];
+            }
+            if (body == "ADDBOT #c Trivia MAIN") {
+                others = others.filter!(o => o != "Trivia").array ~ mainBot;
+                mainBot = "Trivia";
+                return ["Bot \x02Trivia\x02 is now the main bot of #c."];
+            }
+            if (body == "DELBOT #c Trivia") {
+                mainBot = "";
+                return ["Bot \x02Trivia\x02 has been removed from #c."];
+            }
+            if (body == "RELAY #c STATUS") return ["Relay for channel \x02#c\x02:", "\x02Bot\x02: " ~ statusBot,
+                "\x02Network\x02: Signal", "\x02Connection\x02: connected", "\x02State\x02: " ~ relayState,
+                "\x02Replies\x02: available"] ~ (relayState == "waiting for the code" ? ["\x02Code\x02: 8N3-K7P"] : null);
+            if (body == "RELAY #c PAIR IN") {
+                relayState = "waiting for the code";
+                if (swaps) {
+                    mainBot = statusBot = "DiscordRelay";
+                    others = null;
+                }
+                return ["The code for \x02#c\x02 is \x028N3-K7P\x02. It works once, for 10 minutes."];
+            }
+            return ["Unexpected " ~ body];
+        }
+        void drive(ServiceAction action, string params, string revision = "") {
+            auto q = r.request(action, params);
+            q.expectedRevision = revision;
+            const previous = r.results.length;
+            r.run(q);
+            for (size_t n; n < 20 && r.results.length == previous; ++n) {
+                answer(r, cursor, &botReply, RELAY_CHECK_VERSION, false, RELAY_CHECK_VERSION);
+                if (r.results.length != previous) break;
+                r.host.now += SERVICES_PACE_STEP_MS;
+                r.t.tick();
+                r.host.drain();
+            }
+        }
+        enum channel = `{"channel":"#c"}`;
+        enum relay = `{"channel":"#c","bot":"signalrelay"}`;
+        enum trivia = `{"channel":"#c","bot":"Trivia"}`;
+        enum EXTRA = "ADDBOT #c SignalRelay EXTRA";
+        string reviewed() {
+            drive(ServiceAction.botInfo, channel);
+            return r.last.revision;
+        }
+
+        offered = "";
+        const unoffered = reviewed();
+        offered = "SignalRelay";
+        drive(ServiceAction.botAdd, relay, unoffered);
+        ok("extra relay wire: a review from before the offer is stale and sends nothing",
+            r.last.status == ServiceStatus.stale && countBody(r, EXTRA) == 0);
+        const before = reviewed();
+        ok("extra relay wire: INFO offers SignalRelay while FIBERSERV is the main bot",
+            r.last.data["extraRelay"].get!string == "SignalRelay"
+            && r.last.data["relayBot"].type == Json.Type.undefined
+            && requestable(r.last.capabilities, ServiceAction.botAdd));
+        drive(ServiceAction.botAdd, relay, before);
+        ok("extra relay wire: EXTRA adds the relay and FIBERSERV stays the main bot",
+            r.last.status == ServiceStatus.confirmed && countBody(r, EXTRA) == 1
+            && r.last.data["assignedBot"].get!string == "FIBERSERV"
+            && r.last.data["otherBots"][0]["nick"].get!string == "SignalRelay"
+            && r.last.data["relayBot"].get!string == "SignalRelay" && r.last.data["relay"].get!string == "unlinked"
+            && requestable(r.last.capabilities, ServiceAction.relayStatus));
+        drive(ServiceAction.botAdd, relay, r.last.revision);
+        ok("extra relay wire: a present relay is not added again",
+            r.last.reasonCode == "already_assigned" && countBody(r, EXTRA) == 1);
+        drive(ServiceAction.relayStatus, channel);
+        const status = r.last.revision;
+        ok("extra relay wire: STATUS is about SignalRelay, not the main bot",
+            r.last.status == ServiceStatus.confirmed && r.last.data["bot"].get!string == "SignalRelay"
+            && requestable(r.last.capabilities, ServiceAction.relayPair));
+
+        others ~= "Trivia";
+        drive(ServiceAction.botMain, trivia, reviewed());
+        ok("extra relay wire: another bot can become the main one", r.last.status == ServiceStatus.confirmed
+            && r.last.data["assignedBot"].get!string == "Trivia"
+            && r.last.data["relayBot"].get!string == "SignalRelay");
+        drive(ServiceAction.botRemove, trivia, r.last.revision);
+        ok("extra relay wire: removing the main bot keeps the relay", r.last.status == ServiceStatus.confirmed
+            && r.last.data["assignedBot"].type == Json.Type.null_
+            && r.last.data["relayBot"].get!string == "SignalRelay");
+        drive(ServiceAction.relayStatus, channel);
+        ok("extra relay wire: changes of the main bot do not outdate a relay review",
+            r.last.status == ServiceStatus.confirmed && r.last.revision == status);
+        statusBot = "DiscordRelay";
+        drive(ServiceAction.relayStatus, channel);
+        ok("extra relay wire: STATUS of another bot than INFO shows is not used",
+            r.last.status == ServiceStatus.unconfirmed && r.last.reasonCode == "relay_unrecognised");
+        statusBot = "SignalRelay";
+        foreach (swap; [false, true]) {
+            swaps = swap;
+            relayState = "not linked";
+            drive(ServiceAction.relayPair, `{"channel":"#c","direction":"in"}`, status);
+            ok(swap ? "extra relay wire: PAIR is not confirmed by the code of a relay that took its place"
+                    : "extra relay wire: PAIR of the extra relay is confirmed",
+                r.last.status == (swap ? ServiceStatus.unconfirmed : ServiceStatus.confirmed)
+                && r.last.reasonCode == (swap ? "readback_mismatch" : "")
+                && r.last.data["bot"].get!string == (swap ? "DiscordRelay" : "SignalRelay")
+                && countBody(r, "RELAY #c PAIR IN") == (swap ? 2 : 1));
+        }
+        mainBot = "";
+        statusBot = "SignalRelay";
+
+        others = null;
+        relayState = "";
+        drive(ServiceAction.botAdd, relay, reviewed());
+        ok("extra relay wire: without a main bot the place stays empty", r.last.status == ServiceStatus.confirmed
+            && countBody(r, EXTRA) == 2 && r.last.data["assignedBot"].type == Json.Type.null_
+            && r.last.data["relayBot"].get!string == "SignalRelay");
+
+        promotes = true;
+        foreach (main_; ["FIBERSERV", ""]) {
+            mainBot = main_;
+            others = null;
+            relayState = "";
+            drive(ServiceAction.botAdd, relay, reviewed());
+            ok("extra relay wire: a relay which became the main bot is not confirmed, main '" ~ main_ ~ "'",
+                r.last.status == ServiceStatus.unconfirmed && r.last.reasonCode == "readback_mismatch");
+        }
+        mainBot = "FIBERSERV";
+        others = null;
+        relayState = "";
+        extraReply = ["Channel \x02#c\x02 relays with \x02DiscordRelay\x02. Remove it first."];
+        drive(ServiceAction.botAdd, relay, reviewed());
+        ok("extra relay wire: a refusal by services is reported",
+            r.last.status == ServiceStatus.rejected && r.last.reasonCode == "relay_bot_in_use");
+        extraReply = ["Syntax: \x02ADDBOT \x1fchannel\x1f \x1fnick\x1f [MAIN]\x02"];
+        drive(ServiceAction.botAdd, relay, reviewed());
+        ok("extra relay wire: services without EXTRA are never asked for a promotion instead",
+            r.last.status == ServiceStatus.unconfirmed && countBody(r, PLAIN) == 0);
+
+        const sent = countBody(r, EXTRA);
+        mainBot = "DiscordRelay";
+        relayState = "on";
+        drive(ServiceAction.botAdd, relay, reviewed());
+        ok("extra relay wire: a second relay is refused without sending it",
+            r.last.status == ServiceStatus.rejected && r.last.reasonCode == "relay_bot_in_use"
+            && countBody(r, EXTRA) == sent);
+
+        offered = "";
+        mainBot = "FIBERSERV";
+        relayState = "";
+        drive(ServiceAction.botAdd, relay, reviewed());
+        ok("extra relay wire: without the offer a plain ADDBOT still makes the relay the main bot",
+            r.last.status == ServiceStatus.confirmed && countBody(r, EXTRA) == sent
+            && r.last.data["assignedBot"].get!string == "SignalRelay"
+            && r.last.data["relayBot"].get!string == "SignalRelay"
+            && r.last.data["extraRelay"].type == Json.Type.undefined);
+    }
     {
         auto r = Rig.make();
         size_t cursor;
