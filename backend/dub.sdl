@@ -2,7 +2,7 @@ name "irc-fiber-backend"
 description "IRC Fiber backend — vibe.d REST API + WebSocket + Admin"
 authors "IRC Fiber Team"
 copyright "Copyright © 2026 IRC Fiber"
-license "MIT"
+license "PolyForm-Shield-1.0.0"
 
 compiler "ldc2"
 
