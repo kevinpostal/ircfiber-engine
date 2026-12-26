@@ -2301,6 +2301,72 @@ void accountHubChecks() {
         ok("account hub: LOGOUT is confirmed by the server-stated logout, never cancelled by it",
             r.last.status == ServiceStatus.confirmed && r.last.data["kind"].get!string == "loggedOut");
     }
+
+    // SET LANGUAGE is acknowledged in the new language already, and so is every
+    // reply after it. Texts are those of Anope's own catalogs.
+    static struct Localized {
+        string code;
+        string ack;
+        string[] info;
+        string[] help;
+    }
+    foreach (l; [
+        Localized("de_DE", "Die Sprache wurde auf \x02Deutsch\x02 geändert."),
+        Localized("el_GR", "Η γλώσσα άλλαξε σε \x02Ελληνικά\x02."),
+        Localized("es_ES", "El idioma se ha cambiado a \x02Español\x02."),
+        Localized("fr_FR", "Votre langue est maintenant \x02Français\x02."),
+        Localized("it_IT", "Lingua cambiata in \x02Italiano\x02."),
+        Localized("nl_NL", "Taal gewijzigd naar \x02Nederlands\x02."),
+        Localized("pl_PL", "Zmieniono język na \x02Polski\x02."),
+        Localized("pt_PT", "Idioma alterado para \x02Português\x02.",
+            // Fixed layout: keys padded by characters, not bytes.
+            ["Informação sobre o nick \x02acct\x02:", "Conta:             acct (ID: 1)",
+                "Endereço de email: acct@example.org", "Opções:            Auto op, Proteção"],
+            ["Sintaxe: \x02SET \x1Fopção\x1F \x1Fparâmetros\x1F\x02"]),
+        Localized("ro_RO", "Limba a fost schimbată în \x02Română\x02.",
+            ["Informațiile despre pseudonimul \x02acct\x02 sunt după cum urmează:",
+                "\x02Cont\x02: acct (Identificator: 1)", "\x02Adresa de email\x02: acct@example.org",
+                "\x02Opțiuni\x02: Operare Automată, Protecție"],
+            ["Sintaxă: \x02SET \x1Fopțiune\x1F \x1Fparametri\x1F\x02"]),
+        Localized("tr_TR", "Dil \x02Türkçe\x02 olarak değiştirildi."),
+    ]) {
+        protect = false;
+        bool changed;
+        string[] localized(string body) {
+            if (body == "SET LANGUAGE " ~ l.code) {
+                changed = true;
+                return [l.ack];
+            }
+            if (changed && l.info.length && body == "INFO acct") return l.info;
+            if (changed && l.help.length && body == "HELP SET")
+                return l.help ~ [" ", "    SET\x1BPROTECT      -", "    SET\x1BLANGUAGE     -"];
+            return reply(body);
+        }
+        {
+            auto r = Rig.make();
+            size_t cursor;
+            r.run(r.request(ServiceAction.accountSettings, `{}`));
+            drive(r, cursor, &localized);
+            auto q = r.request(ServiceAction.accountSet, `{"option":"language","value":"` ~ l.code ~ `"}`);
+            q.expectedRevision = r.last.revision;
+            r.run(q);
+            drive(r, cursor, &localized);
+            // INFO never shows the language: accepted is all there is to know.
+            ok("account hub: SET LANGUAGE " ~ l.code ~ " is acknowledged in its own language",
+                changed && r.last.reasonCode == "language_unverified"
+                && r.last.data["verification"].get!string == "acceptedOnly");
+        }
+        if (!l.info.length) continue;
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.accountSettings, `{}`));
+        drive(r, cursor, &localized);
+        auto d = r.last.data;
+        ok("account hub: own settings are read in " ~ l.code ~ " after the change",
+            r.last.status == ServiceStatus.confirmed && d["email"].get!string == "acct@example.org"
+            && d["autoop"].get!bool && d["protect"].get!bool && !d["keepmodes"].get!bool
+            && d["availableOptions"].length == 2);
+    }
 }
 
 int main() {

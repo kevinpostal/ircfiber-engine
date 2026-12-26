@@ -45,7 +45,7 @@ import vibe.data.json : Json;
 import ircfiber.irc.services;
 import ircfiber.irc.services_grammar : AnopeGrammar, candidateAnopeGrammar, ANOPE_20_VERSION, ANOPE_21_VERSION, normalizeServiceText;
 import ircfiber.irc.services_operation : HelpEvidence, readServicesActionHelp, servicesRevision,
-    requireServicesRevision, verifyServicesTarget, putServiceCapability, serviceParam;
+    requireServicesRevision, verifyServicesTarget, putServiceCapability, serviceParam, HELP_LIMIT_21;
 static import ircfiber.irc.services_operation;
 import ircfiber.services.config : ServiceId;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus;
@@ -276,13 +276,10 @@ private enum M_INFO_NO_LIMIT = "You have no limit on the number of memos you may
 private enum M_LIMIT_SET = "Your memo limit has been set to \x02%d\x02.";
 private enum M_LIMIT_ZERO = "You will no longer be able to receive memos.";
 /// `HELP SET LIMIT` for a non-oper; the trailing `%d` is `memoserv maxmemos`.
-private enum M_HELP_LIMIT_21 = "Syntax: \x02LIMIT [\x1fchannel\x1f] \x1flimit\x1f\x02\n\n"
-    ~ "Sets the maximum number of memos you (or the given channel) are allowed to have. If you set this to 0, "
-    ~ "no one will be able to send any memos to you. However, you cannot set this any higher than %d.";
 private enum M_HELP_LIMIT_20 = "Syntax: \x02LIMIT [\x1fchannel\x1f] \x1flimit\x1f\x02\n \n"
     ~ "Sets the maximum number of memos you (or the given channel)\nare allowed to have. If you set this to 0, no one will be\n"
     ~ "able to send any memos to you.  However, you cannot set\nthis any higher than %d.";
-private static immutable string[] MEMO_HELP_LIMIT = [M_HELP_LIMIT_21, M_HELP_LIMIT_20];
+private static immutable string[] MEMO_HELP_LIMIT = [HELP_LIMIT_21, M_HELP_LIMIT_20];
 private static immutable string[] MEMO_INFO_LIMITS = [M_INFO_LIMIT, M_INFO_LIMIT_LOCKED, M_INFO_LIMIT_ZERO,
     M_INFO_LIMIT_ZERO_LOCKED, M_INFO_NO_LIMIT];
 

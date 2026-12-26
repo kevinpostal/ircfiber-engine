@@ -1524,17 +1524,15 @@ version (ServicesWireHarness) {
                 "Bot will now kick for caps (they must constitute at least 10 characters and 25% of the entire message).", caps)
             && caps == ["10", "25"]);
 
+        // Frozen 2.0.20 catalogs: a corrected 2.1 translation is no longer contested.
         ok("grammar: contested translation never matches",
-            !g21.matches("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.", caps)
-            && !g21.has("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.")
-            && !g21.matches("\x02%s\x02 has been invited to \x02%s\x02.", "bob wurde nach #c eingeladen.", caps));
+            !g20.matches("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.", caps)
+            && !g20.has("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.")
+            && !g20.matches("\x02%s\x02 has been invited to \x02%s\x02.", "bob wurde nach #c eingeladen.", caps));
         size_t which;
         ok("grammar: equivalent messages do not contest each other",
-            g21.matchesAny(["You need to be identified to use this command.",
-                "You must be logged into an account to use that command."],
-                "Vous devez être identifié(e) pour utiliser cette commande.", caps, which) && which == 0
-            && !g21.matches("You need to be identified to use this command.",
-                "Vous devez être identifié(e) pour utiliser cette commande.", caps));
+            g20.matchesAny(["\x02%s\x02 has no access on \x02%s\x02.", "\x02%s\x02 has been invited to \x02%s\x02."],
+                "bob wurde nach #c eingeladen.", caps, which) && which == 0 && caps == ["bob", "#c"]);
 
         ok("grammar: several readings are ambiguous, not guessed",
             !g20.matches("%s is %s", "a is b is c", caps) && g20.has("%s is %s", "a is b is c")

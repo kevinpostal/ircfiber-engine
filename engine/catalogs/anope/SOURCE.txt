@@ -23,7 +23,8 @@ of the rest of IRC Fiber.
 
 Provenance
 ----------
-2.1/source/*.po     language/anope.*.po of the managed fork
+2.1 English and legacy keys:
+                    language/anope.*.po of the managed fork
                     https://github.com/kevinpostal/anope.git
                     commit f6e46425b6747e1b34ff939ca5e8d6028cd4dae3
                     (the Anope-2.1.27-git decoder baseline)
@@ -31,38 +32,38 @@ Provenance
                     https://github.com/anope/anope.git
                     tag 2.0.20, commit 12f1ebee1c03c1a71ecb7f6c3a1d853f97625bea
 
-The .po files are byte-for-byte copies except 2.1/source/anope.it_IT.po. That
-catalog includes IRC Fiber's complete Italian translation for the patched
-2.1.29 service sources at 1935155eafe8c3e9aec91f41f5b49cb33c044e92
-(site/deploy/roles/ircd/files/anope.it_IT.po), plus older Italian keys retained
-for replies from older Anope 2.1 peers. Every .mo file was produced from the
-.po beside it with the same command Anope uses, which drops fuzzy and
-untranslated entries and keeps every plural form:
+The managed non-English catalogs mirror site/deploy/roles/ircd/files/anope.*.po
+for patched Anope 2.1.28 (7ffb520e8a37d3ca18ef470c31aaff0235b4e5c4) and 2.1.29
+(1935155eafe8c3e9aec91f41f5b49cb33c044e92), including the additional BotServ
+multi-bot help keys. Exact upstream translations were retained where available;
+missing or misleading translations were filled in by IRC Fiber. Older 2.1
+translations are retained for other servers unless they conflict with current
+reply wording. The English and 2.0.20 source catalogs are unchanged.
+
+Each .mo was produced from the .po beside it, excluding fuzzy or untranslated
+entries and retaining every plural form:
 
     msgfmt -c <version>/source/anope.<locale>.po -o <version>/anope.<locale>.mo
 
-Compiled with GNU gettext-tools msgfmt 1.0. When updating Italian, mirror the
-current services translations and retain older keys not present there.
-Keep distinct reply labels distinct in Italian too (e.g. Nick and Nick
-riservati), since the engine refuses ambiguous reply matches. For other
-locales, replace the .po files from the exact upstream commit. Then
-recompile and update the checksums below and any changed locale lists in
-services_grammar.d.
+Compiled with GNU gettext-tools msgfmt 1.0. When updating a managed language,
+mirror the current services translations, retain compatible older keys, then
+recompile and update the checksums below. Keep replies with different meanings
+distinct; the decoder refuses ambiguous wording.
 
 SHA-256 of the source catalogs
 ------------------------------
 2.1:
-c3275ac4054bbd10f2252277c3c730c03e6224fd77733b63d407c61f6fcb0883  anope.de_DE.po
-17114ed1a40d823ba15ec0c46b5d946e44dfcff19c26192a9ba58c9f571832cc  anope.el_GR.po
+01587220f3d5f9960c8401a29656428f18ae8317b0901bbeb0da88fb4e3d70f7  anope.de_DE.po
+57e831f5db5552d9a211e08572e8373f8109ff192cd6bcfff552c0591457ba82  anope.el_GR.po
 71cdb50bffd25e04d6e5ec94862d90ee407f211af286f5759032c3a33038b678  anope.en_US.po
-2c42c7bbf90b8a99457d93f874700a458e0ff53ae716da51af77807f501b7f94  anope.es_ES.po
-ac1305bd1967f05fb846d3b7bf251994b8a74aa2f5ff25754ed4f5b504f428ae  anope.fr_FR.po
-32279dac2de0bef29dbdb89176baac8e07ee537b01b90953ac1b983c999587be  anope.it_IT.po
-3bce082498ee738a9c959a93e1ac1d8ecea87d52eef2adffdffb07f8ff292937  anope.nl_NL.po
-2c3d02cf74d2298ad896c6d767852a0de8d639562ec4fa878d4f0c5705aa6f58  anope.pl_PL.po
-fb51c2cdbc5df2c58c1598b946f8b249c18d0671be35086d1b90f2f492550b72  anope.pt_PT.po
-b7157d83fe5f166acb404271a5bc3d79061ebc428de1a9afce5cfd0fcfdf5bf0  anope.ro_RO.po
-647b8aff060d9127e842f7b14e5b708d80be4bfcf53ee257cd75a97f8762cc28  anope.tr_TR.po
+1498045fcd912ba7127570b6aa2e9a5c9428f309529509ea5c57c670029b3f87  anope.es_ES.po
+f838f8172b6b70ba4b5bee33fc5ae3a76115ca96c5ae43d4c92987c5f4c6dc5c  anope.fr_FR.po
+48cbf91efa3ab55c0774fdf3cad0d9a0747ac98b1d13e442b053be01387acb4d  anope.it_IT.po
+475ea1161af78493e0480e1c43cb923d53a0ffb1a963ecad7d19f54926972497  anope.nl_NL.po
+d7c5abffaebc2e0bdb6297b442364c8578f00d6931f1c7f0cccb5e106d945fef  anope.pl_PL.po
+5ae7416c1930a13be9056e166ac102399de03ca80f83b339ef70953467c8e982  anope.pt_PT.po
+3746a672a782b1aa73050923a4d4c20d2d165e5139e4cfef4dc387e039442f8d  anope.ro_RO.po
+e93b7c8a6496582aaaeb974a2c3500d293e1634d25e44d96e3d4861e1ffd58b9  anope.tr_TR.po
 
 2.0.20:
 9b48375e98f3832ed4743a28a74ce81392dea350f5aac0a1bdf8d583903f8418  anope.ca_ES.po
