@@ -26,15 +26,14 @@ Provenance
 2.1/source/*.po     language/anope.*.po of the managed fork
                     https://github.com/kevinpostal/anope.git
                     commit f6e46425b6747e1b34ff939ca5e8d6028cd4dae3
-                    (the commit pinned in site/deploy/roles/ircd/files/Containerfile.anope;
-                    VERSION reports Anope-2.1.27-git)
+                    (the Anope-2.1.27-git decoder baseline)
 2.0.20/source/*.po  language/anope.*.po of upstream Anope
                     https://github.com/anope/anope.git
                     tag 2.0.20, commit 12f1ebee1c03c1a71ecb7f6c3a1d853f97625bea
 
 The .po files are byte-for-byte copies except 2.1/source/anope.it_IT.po. That
 catalog includes IRC Fiber's complete Italian translation for the patched
-2.1.28 service sources at 7ffb520e8a37d3ca18ef470c31aaff0235b4e5c4
+2.1.29 service sources at 1935155eafe8c3e9aec91f41f5b49cb33c044e92
 (site/deploy/roles/ircd/files/anope.it_IT.po), plus older Italian keys retained
 for replies from older Anope 2.1 peers. Every .mo file was produced from the
 .po beside it with the same command Anope uses, which drops fuzzy and
@@ -58,7 +57,7 @@ c3275ac4054bbd10f2252277c3c730c03e6224fd77733b63d407c61f6fcb0883  anope.de_DE.po
 71cdb50bffd25e04d6e5ec94862d90ee407f211af286f5759032c3a33038b678  anope.en_US.po
 2c42c7bbf90b8a99457d93f874700a458e0ff53ae716da51af77807f501b7f94  anope.es_ES.po
 ac1305bd1967f05fb846d3b7bf251994b8a74aa2f5ff25754ed4f5b504f428ae  anope.fr_FR.po
-8d78cfc21b9e742b3e4e00c6eaef753b3d989564cc96e06cf421aea27a042c0d  anope.it_IT.po
+32279dac2de0bef29dbdb89176baac8e07ee537b01b90953ac1b983c999587be  anope.it_IT.po
 3bce082498ee738a9c959a93e1ac1d8ecea87d52eef2adffdffb07f8ff292937  anope.nl_NL.po
 2c3d02cf74d2298ad896c6d767852a0de8d639562ec4fa878d4f0c5705aa6f58  anope.pl_PL.po
 fb51c2cdbc5df2c58c1598b946f8b249c18d0671be35086d1b90f2f492550b72  anope.pt_PT.po
