@@ -3931,7 +3931,9 @@ void registerChannelServicesOperations() {
 enum string CHANNEL_CHECK_VERSION_21 = "Anope-2.1.27-git build #1, compiled Thu Nov 5 2026, flags R -- inspircd -- enc_bcrypt";
 enum string CHANNEL_CHECK_VERSION_20 = "VERSION Anope-2.0.20 services.test :inspircd3 - (enc_bcrypt) -- build #1";
 
-/// Production: 2.1.28 is not one of the exactly trusted releases.
+private enum string MANAGED_CHECK_VERSION = "Anope-2.1.29 (1935155) build #1, flags GR -- InspIRCd 4+ -- enc_bcrypt";
+
+/// Older managed 2.1.28 peers remain decoder candidates.
 enum string RELAY_CHECK_VERSION = "Anope-2.1.28 (7ffb520) build #1, compiled Thu Dec 24 2026, flags R -- InspIRCd 4+ -- enc_bcrypt";
 
 /// Entry `i` of a parsed snapshot, or a sentinel so a failed parse reports
@@ -3951,6 +3953,17 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
     auto g21 = grammarFor(CHANNEL_CHECK_VERSION_21);
     auto g20 = grammarFor(CHANNEL_CHECK_VERSION_20);
     ok("channel grammar: 2.1 and 2.0.20 supported", g21.supported && g21.v21 && g20.supported && !g20.v21);
+
+    {
+        ChannelSnapshot s;
+        s.channel = "#c";
+        auto managed = grammarFor(MANAGED_CHECK_VERSION);
+        parseAccess(managed, ["Access list for #c:", "Number  Level  Mask   Description",
+            "1       SOP    alice", "End of access list"], s);
+        ok("managed 2.1.29 decodes a saved SOP grant",
+            anopeRelease(MANAGED_CHECK_VERSION) == AnopeRelease.v2_1_pinned
+            && s.accessRead && entryAt(s, 0).mask == "alice" && entryAt(s, 0).value == "SOP");
+    }
 
     // 2.1 ACCESS LIST * ALL (fixed layout), FLAGS LIST, XOP tier lists.
     {
